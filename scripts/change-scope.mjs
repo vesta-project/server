@@ -41,11 +41,12 @@ export function classifyChanges(files) {
   return { rust_scope: full ? 'full' : setup && update ? 'setup-update' : setup ? 'setup' : update ? 'update' : 'none', server_release: server, installer_release: installer };
 }
 
-export function changedFiles({ event, base, before, head }, git = args => execFileSync('git', args)) {
+export function changedFiles({ event, base, before, head, modifiedOnly }, git = args => execFileSync('git', args)) {
   if (!['push', 'pull_request'].includes(event)) return null;
   const from = event === 'pull_request' ? base : before;
   if (!/^[0-9a-f]{40}$/i.test(from ?? '') || /^0+$/.test(from) || !/^[0-9a-f]{40}$/i.test(head ?? '')) return null;
-  return git(['diff', '--name-only', '--no-renames', '-z', from, head, '--']).toString('utf8').split('\0').filter(Boolean);
+  const filter = modifiedOnly ? ['--diff-filter=M'] : [];
+  return git(['diff', '--name-only', '--no-renames', ...filter, '-z', from, head, '--']).toString('utf8').split('\0').filter(Boolean);
 }
 
 export function cargoArgs(scope) {
@@ -97,12 +98,22 @@ export function prRustSelection(files) {
   };
 }
 
-export function prRustShards(scope, selection) {
+// These standalone integration tests are not shared source for other harnesses.
+// Shared modules, fixtures, additions, removals and mixed changes use package scope.
+export function prIntegrationCandidate(files) {
+  if (files.length !== 1) return '';
+  const [file] = files;
+  return /^(?:crates\/vesta-(?:protocol|control|state)\/tests\/[a-z][a-z0-9_]*\.rs|crates\/vesta-transport\/tests\/https\.rs|apps\/vesta-setup\/tests\/setup\.rs)$/.test(file) ? file : '';
+}
+
+export function prRustShards(scope, selection, testFile = '') {
+  const httpsOnly = testFile === 'crates/vesta-transport/tests/https.rs';
+  if (testFile && !httpsOnly) return [];
   const roots = selection.pr_rust_packages.split(',');
   const slow = roots.some(root => root === 'vesta-control' || root === 'vesta-transport'
     || (root.endsWith('+') && !['vesta-agent+', 'vesta-setup+', 'vesta-dev+'].includes(root)));
   if (!(scope === 'full' && !selection.pr_rust_packages) && !slow) return [];
-  return [['linux', 'ubuntu-24.04', 8], ['windows', 'windows-2025', 12]]
+  return [['linux', 'ubuntu-24.04', httpsOnly ? 4 : 8], ['windows', 'windows-2025', httpsOnly ? 4 : 12]]
     .filter(([platform]) => selection.pr_rust_platform === 'both' || selection.pr_rust_platform === platform)
     .flatMap(([, os, count]) => Array.from({length: count}, (_, shard) => ({os, shard})));
 }
@@ -150,6 +161,18 @@ export function affectedCargoArgs(selection, workspace) {
     return `-p ${name}`;
   }).join(' ');
 }
+
+export function integrationCargoArgs(file, selection, workspace) {
+  if (!file) return '';
+  if (prIntegrationCandidate([file]) !== file) throw new Error(`Unreviewed integration test path: ${file}`);
+  const absolute = path.resolve(file);
+  const target = workspace.packages.find(pkg => pkg.name === selection)?.targets.find(
+    target => target.kind.includes('test') && target.test && path.resolve(target.src_path) === absolute);
+  if (!target || !/^[a-z][a-z0-9_-]*$/.test(target.name)) {
+    throw new Error(`PR integration test is not a recognized Cargo target: ${file}`);
+  }
+  return `--test ${target.name}`;
+}
 export function planPublications(scope, releases, {commit, serverVersion, installerVersion}, releaseCommit = r => r.target_commitish) {
   if (!Array.isArray(releases) || typeof scope.server_release !== 'boolean' || typeof scope.installer_release !== 'boolean') throw new Error('Invalid publication scope.');
   const exists = (prefix, tag) => releases.some(r => !r.draft && typeof r.tag_name === 'string' && r.tag_name.startsWith(prefix) && (r.tag_name === tag || releaseCommit(r) === commit));
@@ -196,25 +219,35 @@ export function planFromHistory(pages, options, git = args => execFileSync('git'
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv[2] === '--cargo-args') {
+  if (['--cargo-args', '--github-cargo-args'].includes(process.argv[2])) {
     const selection = process.argv[4];
-    const args = selection
-      ? affectedCargoArgs(selection, JSON.parse(execFileSync('cargo', ['metadata', '--no-deps', '--format-version', '1', '--locked'])))
-      : cargoArgs(process.argv[3]);
-    process.stdout.write(args + '\n');
+    const workspace = selection
+      ? JSON.parse(execFileSync('cargo', ['metadata', '--no-deps', '--format-version', '1', '--locked']))
+      : null;
+    const args = workspace ? affectedCargoArgs(selection, workspace) : cargoArgs(process.argv[3]);
+    if (process.argv[2] === '--github-cargo-args') {
+      const testArgs = integrationCargoArgs(process.argv[5], selection, workspace);
+      process.stdout.write(`args=${args}\ntest_args=${testArgs}\nclippy_args=${testArgs || '--all-targets'}\n`);
+    } else {
+      process.stdout.write(args + '\n');
+    }
   } else if (process.argv[2] === '--release-plan') {
     const result = planFromHistory(JSON.parse(fs.readFileSync(process.argv[3],'utf8')), {commit:process.env.COMMIT,serverVersion:process.env.RELEASE_VERSION,installerVersion:process.env.INSTALLER_VERSION});
     const output = Object.entries(result).map(([key,value])=>`${key}=${value}\n`).join('');
     fs.appendFileSync(process.env.GITHUB_OUTPUT, output);
     process.stdout.write(output);
   } else {
-  const files = changedFiles({ event: process.env.CI_EVENT, base: process.env.CI_BASE, before: process.env.CI_BEFORE, head: process.env.CI_HEAD });
+  const revision = {event: process.env.CI_EVENT, base: process.env.CI_BASE, before: process.env.CI_BEFORE, head: process.env.CI_HEAD};
+  const files = changedFiles(revision);
   const result = files === null ? { rust_scope: 'full', server_release: true, installer_release: true } : classifyChanges(files);
   result.rust_scope=mergeRustScopes(result.rust_scope,process.env.CI_RELEASE_SCOPE || 'none');
   if (process.env.CI_EVENT === 'pull_request' && files !== null && (process.env.CI_RELEASE_SCOPE || 'none') === 'none') {
     const selection = prRustSelection(files);
-    const shards = prRustShards(result.rust_scope, selection);
+    const candidate = prIntegrationCandidate(files);
+    const testFile = candidate && changedFiles({...revision, modifiedOnly: true}).includes(candidate) ? candidate : '';
+    const shards = prRustShards(result.rust_scope, selection, testFile);
     Object.assign(result, selection, legacyRustCacheKeys(process.env.CI_BASE, files), {
+      pr_rust_test_file: testFile,
       pr_rust_shard: shards.length > 0,
       pr_rust_shard_matrix: JSON.stringify({include: shards}),
       pr_rust_linux_shard_count: shards.filter(shard => shard.os === 'ubuntu-24.04').length,

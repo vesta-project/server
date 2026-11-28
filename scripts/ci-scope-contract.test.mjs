@@ -38,22 +38,24 @@ test('required job names remain; no Rust change is explicit, classifier failure 
 test('platform routing affects PR test execution only; both runners keep strict all-target Clippy', () => {
   const tests = workflowStep('Run Rust tests');
   assert.match(tests, /if: steps.packages.outputs.test_mode == 'serial'/);
+  assert.match(tests, /steps\.packages\.outputs\.test_args/);
   assert.match(tests, /--test-threads=1/);
   const lint = workflowStep('Run strict all-target Clippy');
   assert.doesNotMatch(lint, /pr_rust_platform/);
-  assert.match(lint, /--all-targets --locked -- -D warnings/);
+  assert.match(lint, /steps\.packages\.outputs\.clippy_args \}\} --locked -- -D warnings/);
   assert.match(lint, /needs\.scope\.outputs\.pr_rust_shard != 'true'/);
   const check = workflowStep('Check all targets');
   assert.match(check, /github\.event_name != 'pull_request'/);
 });
 test('full-scope PRs build test executables once per OS, run doctests, and require every shard', () => {
   assert.match(ci, /pr_rust_shard: \$\{\{ steps.scope.outputs.pr_rust_shard \}\}/);
-  assert.match(ci, /cargo test \$\{\{ steps.packages.outputs.args \}\} --locked --no-run --message-format=json/);
+  assert.match(ci, /cargo test \$\{\{ steps.packages.outputs.args \}\} \$\{\{ steps.packages.outputs.test_args \}\} --locked --no-run --message-format=json/);
   assert.match(ci, /cargo test \$\{\{ steps.packages.outputs.args \}\} --locked --doc -- --test-threads=1/);
   assert.match(ci, /rust-shards:\n\s+needs: \[scope, rust\]\n\s+if: needs.scope.outputs.pr_rust_shard == 'true'/);
   assert.match(ci, /matrix: \$\{\{ fromJSON\(needs.scope.outputs.pr_rust_shard_matrix\) \}\}/);
   assert.match(ci, /rust-pr-checks:\n\s+needs: scope\n\s+if: needs.scope.outputs.pr_rust_shard == 'true'/);
-  assert.match(workflowStep('Run parallel strict all-target Clippy'), /--all-targets --locked -- -D warnings/);
+  assert.match(workflowStep('Run parallel strict all-target Clippy'), /steps\.packages\.outputs\.clippy_args \}\} --locked -- -D warnings/);
+  assert.match(workflowStep('Run Rust documentation tests'), /test_args == ''/);
   assert.match(ci, /rust-required:\n\s+needs: \[scope, rust, rust-pr-checks, rust-shards\]\n\s+if: \$\{\{ !cancelled\(\) \}\}/);
   assert.match(ci, /if \[\[ \$SHARDED == true \]\]; then\s+test "\$CHECK_RESULT" = success\s+test "\$SHARD_RESULT" = success\s+else\s+test "\$CHECK_RESULT" = skipped\s+test "\$SHARD_RESULT" = skipped/);
 });
@@ -73,6 +75,7 @@ test('cache writes require successful protected main, never PR writes, cache err
   assert.match(profile, /ubuntu-24\.04-X64\) echo "legacy_key=\$LEGACY_LINUX"/);
   assert.match(profile, /windows-2025-X64\) echo "legacy_key=\$LEGACY_WINDOWS"/);
   assert.match(workflowStep('Restore trusted main Rust cache'), /restore-keys: \|\s+\$\{\{ steps.cache-profile.outputs.prefix \}\}\s+\$\{\{ steps.cache-profile.outputs.legacy_key \}\}/);
+  assert.match(workflowStep('Restore trusted main Rust cache'), /!startsWith\(needs\.scope\.outputs\.pr_rust_test_file, 'crates\/vesta-protocol\/tests\/'\)/);
 });
 test('actual scope shell selects bounded package arguments, unknown values fall back to workspace', async t => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'vesta-ci-scope-'));
@@ -92,9 +95,9 @@ test('actual scope shell selects bounded package arguments, unknown values fall 
     const file = path.join(temp, `output-${expected.length}-${scope.length}.txt`).replaceAll('\\','/');
     await rm(file, {force:true});
     const result = spawnSync(bash, ['-e','-c',run], {encoding:'utf8',env:{
-      ...process.env, SCOPE:scope, PR_PACKAGES:'', GITHUB_OUTPUT:file, RUNNER_OS:runner, TEST_PLATFORM:platform, SHARD_COUNT:shards,
+      ...process.env, SCOPE:scope, PR_PACKAGES:'', PR_TEST_FILE:'', GITHUB_OUTPUT:file, RUNNER_OS:runner, TEST_PLATFORM:platform, SHARD_COUNT:shards,
     },timeout:5000});
     assert.equal(result.status, 0, result.stderr);
-    assert.equal((await readFile(file,'utf8')).trim(), `args=${expected}\ntest_mode=${mode}`);
+    assert.equal((await readFile(file,'utf8')).trim(), `args=${expected}\ntest_args=\nclippy_args=--all-targets\ntest_mode=${mode}`);
   }
 });

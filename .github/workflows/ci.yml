@@ -29,6 +29,7 @@ jobs:
       rust_scope: ${{ steps.scope.outputs.rust_scope }}
       pr_rust_platform: ${{ steps.scope.outputs.pr_rust_platform }}
       pr_rust_packages: ${{ steps.scope.outputs.pr_rust_packages }}
+      pr_rust_test_file: ${{ steps.scope.outputs.pr_rust_test_file }}
       pr_rust_shard: ${{ steps.scope.outputs.pr_rust_shard }}
       pr_rust_shard_matrix: ${{ steps.scope.outputs.pr_rust_shard_matrix }}
       pr_rust_linux_shard_count: ${{ steps.scope.outputs.pr_rust_linux_shard_count }}
@@ -146,7 +147,7 @@ jobs:
 
       - &rust-cache
         name: Restore trusted main Rust cache
-        if: needs.scope.outputs.rust_scope != 'none'
+        if: needs.scope.outputs.rust_scope != 'none' && !startsWith(needs.scope.outputs.pr_rust_test_file, 'crates/vesta-protocol/tests/')
         id: rust-cache
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -167,19 +168,26 @@ jobs:
         env:
           SCOPE: ${{ needs.scope.outputs.rust_scope }}
           PR_PACKAGES: ${{ needs.scope.outputs.pr_rust_packages }}
+          PR_TEST_FILE: ${{ needs.scope.outputs.pr_rust_test_file }}
           TEST_PLATFORM: ${{ needs.scope.outputs.pr_rust_platform }}
           SHARD_COUNT: ${{ runner.os == 'Windows' && needs.scope.outputs.pr_rust_windows_shard_count || needs.scope.outputs.pr_rust_linux_shard_count }}
         run: |
-          args=$(node scripts/change-scope.mjs --cargo-args "$SCOPE" "$PR_PACKAGES")
+          node scripts/change-scope.mjs --github-cargo-args "$SCOPE" "$PR_PACKAGES" "$PR_TEST_FILE" >> "$GITHUB_OUTPUT"
           test_mode=serial
           if [[ $RUNNER_OS == Linux && $TEST_PLATFORM == windows || $RUNNER_OS == Windows && $TEST_PLATFORM == linux ]]; then
             test_mode=skip
           elif [[ ${SHARD_COUNT:-0} -gt 0 ]]; then
             test_mode=sharded
           fi
-          echo "Selected Cargo arguments: $args"
-          echo "args=$args" >> "$GITHUB_OUTPUT"
           echo "test_mode=$test_mode" >> "$GITHUB_OUTPUT"
+
+      - name: Report selected Rust checks
+        if: needs.scope.outputs.rust_scope != 'none'
+        env:
+          PACKAGES: ${{ steps.packages.outputs.args }}
+          TEST_TARGET: ${{ steps.packages.outputs.test_args }}
+          TEST_MODE: ${{ steps.packages.outputs.test_mode }}
+        run: echo "Cargo selection is $PACKAGES $TEST_TARGET ($TEST_MODE)."
 
       - name: Check formatting
         if: needs.scope.outputs.rust_scope != 'none' && needs.scope.outputs.pr_rust_shard != 'true'
@@ -193,7 +201,7 @@ jobs:
 
       - name: Run strict all-target Clippy
         if: needs.scope.outputs.rust_scope != 'none' && needs.scope.outputs.pr_rust_shard != 'true'
-        run: rustup run 1.96.0 cargo clippy ${{ steps.packages.outputs.args }} --all-targets --locked -- -D warnings
+        run: rustup run 1.96.0 cargo clippy ${{ steps.packages.outputs.args }} ${{ steps.packages.outputs.clippy_args }} --locked -- -D warnings
 
       - name: Run Rust tests
         if: steps.packages.outputs.test_mode == 'serial'
@@ -202,14 +210,14 @@ jobs:
           # Native onboarding fixtures package the real setup executable. Embedded
           # Linux debug symbols can exceed its unchanged 64 MiB artifact bound.
           CARGO_PROFILE_TEST_DEBUG: "0"
-        run: rustup run 1.96.0 cargo test ${{ steps.packages.outputs.args }} --locked -- --test-threads=1
+        run: rustup run 1.96.0 cargo test ${{ steps.packages.outputs.args }} ${{ steps.packages.outputs.test_args }} --locked -- --test-threads=1
 
       - name: Build Rust test executables once for this platform
         if: steps.packages.outputs.test_mode == 'sharded'
         env:
           SHARD_COUNT: ${{ runner.os == 'Windows' && needs.scope.outputs.pr_rust_windows_shard_count || needs.scope.outputs.pr_rust_linux_shard_count }}
         run: |
-          if ! rustup run 1.96.0 cargo test ${{ steps.packages.outputs.args }} --locked --no-run --message-format=json > "$RUNNER_TEMP/vesta-test-build.json"; then
+          if ! rustup run 1.96.0 cargo test ${{ steps.packages.outputs.args }} ${{ steps.packages.outputs.test_args }} --locked --no-run --message-format=json > "$RUNNER_TEMP/vesta-test-build.json"; then
             cat "$RUNNER_TEMP/vesta-test-build.json"
             exit 1
           fi
@@ -272,10 +280,10 @@ jobs:
         run: rustup run 1.96.0 cargo fmt --all -- --check
 
       - name: Run parallel strict all-target Clippy
-        run: rustup run 1.96.0 cargo clippy ${{ steps.packages.outputs.args }} --all-targets --locked -- -D warnings
+        run: rustup run 1.96.0 cargo clippy ${{ steps.packages.outputs.args }} ${{ steps.packages.outputs.clippy_args }} --locked -- -D warnings
 
       - name: Run Rust documentation tests
-        if: steps.packages.outputs.test_mode == 'sharded'
+        if: steps.packages.outputs.test_mode == 'sharded' && steps.packages.outputs.test_args == ''
         run: rustup run 1.96.0 cargo test ${{ steps.packages.outputs.args }} --locked --doc -- --test-threads=1
 
   rust-shards:

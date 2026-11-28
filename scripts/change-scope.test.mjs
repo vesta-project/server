@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import test from 'node:test';
 import { classifyChanges, changedFiles, planPublications, mergeRustScopes } from './change-scope.mjs';
 import * as scopeModule from './change-scope.mjs';
@@ -48,9 +49,38 @@ test('shards cover whole-workspace and slow affected suites on the selected plat
   assert.ok(plan(['crates/vesta-control/src/shutdown_signal_windows.rs']).every(shard => shard.os === 'windows-2025'));
   assert.equal(plan(['crates/vesta-control/src/shutdown_signal_windows.rs']).length, 12);
   assert.equal(plan(['crates/vesta-transport/tests/https.rs']).length, 20);
+  const https = 'crates/vesta-transport/tests/https.rs';
+  const httpsShards = scopeModule.prRustShards('full', scopeModule.prRustSelection([https]), https);
+  assert.equal(httpsShards.filter(shard => shard.os === 'ubuntu-24.04').length, 4);
+  assert.equal(httpsShards.filter(shard => shard.os === 'windows-2025').length, 4);
+  const file = 'crates/vesta-control/tests/backups.rs';
+  assert.deepEqual(scopeModule.prRustShards('full', scopeModule.prRustSelection([file]), file), []);
   assert.deepEqual(plan(['apps/vesta-setup/src/linux_acl.rs']), []);
   assert.deepEqual(plan(['crates/vesta-protocol/tests/discovery.rs']), []);
   assert.deepEqual(plan(['README.md']), []);
+});
+
+test('single integration test routing validates the target source path against Cargo metadata', () => {
+  const file = 'crates/vesta-protocol/tests/discovery.rs';
+  assert.equal(scopeModule.prIntegrationCandidate([file]), file);
+  assert.equal(scopeModule.prIntegrationCandidate([file, 'README.md']), '');
+  for (const mixed of ['crates/vesta-protocol/src/discovery.rs', 'crates/vesta-transport/tests/support/realtime.rs',
+    'crates/vesta-host-client/tests/pake_vectors.rs', 'crates/vesta-control/tests/shared/helper.rs']) {
+    assert.equal(scopeModule.prIntegrationCandidate([mixed]), '');
+  }
+  const target = {kind: ['test'], test: true, src_path: path.resolve(file), name: 'discovery'};
+  const workspace = {packages: [{name: 'vesta-protocol', targets: [target]}]};
+  assert.equal(scopeModule.integrationCargoArgs(file, 'vesta-protocol', workspace), '--test discovery');
+  assert.equal(scopeModule.integrationCargoArgs('', '', null), '');
+  assert.throws(() => scopeModule.integrationCargoArgs(file, 'vesta-control', workspace), /not a recognized Cargo target/);
+  assert.throws(() => scopeModule.integrationCargoArgs(file, 'vesta-protocol', {
+    packages: [{name: 'vesta-protocol', targets: [{...target, kind: ['bin']}]}],
+  }), /not a recognized Cargo target/);
+  const from = 'a'.repeat(40), head = 'b'.repeat(40);
+  assert.deepEqual(changedFiles({event: 'pull_request', base: from, head, modifiedOnly: true}, args => {
+    assert.ok(args.includes('--diff-filter=M'));
+    return Buffer.from(`${file}\0`);
+  }), [file]);
 });
 
 test('legacy cache restores require the known main baseline and matching Cargo inputs', () => {
