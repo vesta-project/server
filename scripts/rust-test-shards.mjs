@@ -1,6 +1,8 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 function inside(root, file) {
@@ -118,7 +120,26 @@ function prepare(messagesFile, target, count) {
   console.error(`Estimated seconds per shard: ${estimates.join(', ')}`);
 }
 
-function run(manifest, index) {
+export function libtestResultCases(line) {
+  const result = line.match(/^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;/);
+  return result ? result.slice(1).reduce((total, count) => total + Number(count), 0) : undefined;
+}
+
+async function runBatch(executable, args, cwd) {
+  const child = spawn(path.resolve(executable), args, {cwd, stdio: ['inherit', 'pipe', 'inherit']});
+  const output = createInterface({input: child.stdout, crlfDelay: Infinity});
+  let cases;
+  async function relay() {
+    for await (const line of output) {
+      console.log(line);
+      cases = libtestResultCases(line) ?? cases;
+    }
+  }
+  const [[status]] = await Promise.all([once(child, 'close'), relay()]);
+  return {status, cases};
+}
+
+async function run(manifest, index) {
   const {commit, workspace, shards} = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   if (commit !== gitHead() || workspace !== process.cwd()) {
     throw new Error('Test archive source or checkout path differs from the build runner');
@@ -128,9 +149,13 @@ function run(manifest, index) {
   for (const suite of shards[index]) {
     console.log(`=== ${suite.executable} (${suite.names.length} selected cases) ===`);
     for (const args of testArguments(suite.names)) {
-      const result = spawnSync(path.resolve(suite.executable), args, {cwd: suite.cwd, stdio: 'inherit'});
-      if (result.error) throw result.error;
-      success &&= result.status === 0;
+      const {status, cases} = await runBatch(suite.executable, args, suite.cwd);
+      const expected = args.length - 2;
+      if (cases !== expected) {
+        console.error(`Expected ${expected} completed cases in ${suite.executable}, got ${cases ?? 'no libtest result'}`);
+        success = false;
+      }
+      success &&= status === 0;
     }
   }
   if (!success) process.exitCode = 1;
@@ -139,6 +164,6 @@ function run(manifest, index) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , command, input, target, count] = process.argv;
   if (command === 'prepare') prepare(input, path.resolve(target), Number(count));
-  else if (command === 'run') run(input, Number(target));
+  else if (command === 'run') await run(input, Number(target));
   else throw new Error('Expected prepare or run');
 }

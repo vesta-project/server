@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
-import { cargoExecutables, parseLibtestList, partitionSuites, testArguments } from './rust-test-shards.mjs';
+import { cargoExecutables, libtestResultCases, parseLibtestList, partitionSuites, testArguments } from './rust-test-shards.mjs';
 
 test('Cargo artifacts retain each test harness with its package directory and the binaries it can invoke', () => {
   const workspace = path.resolve('server');
@@ -58,4 +58,10 @@ test('batches are serial and use exact names within the Windows command-line bud
     assert.ok(batch.join(' ').length < 16000);
   }
   assert.deepEqual(testArguments([]), [['--test-threads=1', '--exact']]);
+});
+
+test('libtest totals count selected cases, including ignored, and exclude filtered cases', () => {
+  assert.equal(libtestResultCases('test result: ok. 2 passed; 0 failed; 1 ignored; 1 measured; 100 filtered out; finished in 0.00s'), 4);
+  assert.equal(libtestResultCases('test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 99 filtered out'), 1);
+  assert.equal(libtestResultCases('exited before test summary'), undefined);
 });
