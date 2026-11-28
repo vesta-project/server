@@ -101,14 +101,10 @@ function prepare(messagesFile, target, count) {
   }));
   if (suites.length === 0) throw new Error('Cargo reported no test executables');
   const timings = JSON.parse(fs.readFileSync(new URL('./fixtures/ci-rust-test-timings.json', import.meta.url), 'utf8'));
-  const platform = timings.platforms.indexOf(process.platform);
+  const profile = timings.profiles[process.platform];
   const estimate = (suite, name) => {
-    const measured = timings.seconds[name]?.[platform];
-    if (typeof measured === 'number' && measured > 0) return measured;
-    const executable = path.posix.basename(suite.executable);
-    if (executable.startsWith('https-')) return 2.2;
-    if (executable.startsWith('vesta_transport-')) return 1.1;
-    return 0.5;
+    const executable = path.posix.basename(suite.executable).replace(/-[0-9a-f]+(?:\.exe)?$/, '');
+    return profile?.tests[`${executable}:${name}`] ?? profile?.suites[executable] ?? 0.5;
   };
   const shards = partitionSuites(suites, count, estimate);
   fs.writeFileSync(archive, JSON.stringify({commit: gitHead(), workspace, shards}));
