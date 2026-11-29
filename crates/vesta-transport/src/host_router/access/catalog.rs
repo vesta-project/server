@@ -30,6 +30,11 @@ fn metadata(capability: Capability) -> (&'static str, &'static str, &'static str
         ),
         HostServersRemove => ("Host", "Remove servers", "Remove servers from the Host."),
         HostPresetsManage => ("Host", "Manage role presets", "Manage Host role presets."),
+        HostUpdatesManage => (
+            "Host",
+            "Manage Host updates",
+            "Check, apply, cancel, and configure Vesta Host updates.",
+        ),
         LifecycleEnable => (
             "Lifecycle",
             "Enable or disable server",

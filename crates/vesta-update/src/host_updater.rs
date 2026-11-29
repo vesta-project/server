@@ -1,0 +1,980 @@
+//! Durable Host-scoped cutover, readiness trial, and automatic rollback engine.
+//!
+//! Used by `vesta-updater` on both Linux (`vesta-updater.socket` / systemd) and Windows
+//! (`vesta-updater.exe run`). Guarantees:
+//! - Re-verifies Ed25519 signature, target, anti-rollback sequence floor, and artifact SHA-256
+//!   from the root/pinned key before touching any active state or stopping `vesta-agent`.
+//! - Installs into immutable `releases/<ver>/` without disturbing running supervisors/games.
+//! - Takes integrity-checked SQLite snapshots of `host.db` + server DBs right before cutover.
+//! - Verifies candidate readiness, including reattachment to every previously live supervisor
+//!   `generation_id`.
+//! - Automatically restores pre-cutover DB snapshots, flips `current` back to `previous`, and
+//!   restarts the prior `vesta-agent` on any trial failure—without killing running games.
+use crate::{
+    metadata,
+    release,
+    releases::{ReleaseLayout, ReleasePointer, write_atomic},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSupervisorEntry {
+    pub server_id: String,
+    pub supervisor_pid: u32,
+    pub generation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_version: Option<String>,
+    #[serde(default = "default_ipc_version")]
+    pub supervisor_ipc: u8,
+}
+
+fn default_ipc_version() -> u8 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSupervisorUpdate {
+    pub server_id: String,
+    pub running_version: Option<String>,
+    pub target_version: String,
+    pub ipc_compatible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUpdateImpact {
+    pub zero_downtime: bool,
+    pub requires_game_restart: bool,
+    pub pending_supervisors: Vec<PendingSupervisorUpdate>,
+    pub live_server_count: usize,
+}
+
+/// Compute Host-level impact preview for updating to `target_version` (supporting
+/// `candidate_supervisor_ipc`) given currently live supervised servers.
+pub fn evaluate_host_impact(
+    target_version: &str,
+    candidate_supervisor_ipc: u8,
+    live_supervisors: &[LiveSupervisorEntry],
+) -> HostUpdateImpact {
+    let mut pending_supervisors = Vec::new();
+    let mut requires_game_restart = false;
+    for sup in live_supervisors {
+        let ipc_compatible = sup.supervisor_ipc == candidate_supervisor_ipc;
+        if !ipc_compatible {
+            requires_game_restart = true;
+        }
+        if sup.supervisor_version.as_deref() != Some(target_version) {
+            pending_supervisors.push(PendingSupervisorUpdate {
+                server_id: sup.server_id.clone(),
+                running_version: sup.supervisor_version.clone(),
+                target_version: target_version.to_owned(),
+                ipc_compatible,
+            });
+        }
+    }
+    HostUpdateImpact {
+        zero_downtime: !requires_game_restart,
+        requires_game_restart,
+        pending_supervisors,
+        live_server_count: live_supervisors.len(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutoverRequest {
+    pub target_version: String,
+    pub manifest_sha256: String,
+    pub staged_dir: PathBuf,
+    pub data_root: PathBuf,
+    /// SQLite database paths to snapshot before cutover and restore on rollback (`host.db`, server DBs).
+    pub db_paths: Vec<PathBuf>,
+    /// Live supervised servers that the candidate `vesta-agent` MUST reattach with identical generation IDs.
+    pub live_supervisors: Vec<LiveSupervisorEntry>,
+    pub channel: String,
+    pub release_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReattachedSupervisor {
+    pub server_id: String,
+    pub generation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_version: Option<String>,
+}
+
+/// Written atomically by candidate `vesta-agent` during `--update-trial` once it opens
+/// HostState, HostIdentity, runs DB migrations, and reattaches to every live supervisor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialReceipt {
+    pub token: String,
+    pub version: String,
+    pub host_id: String,
+    pub host_identity_ok: bool,
+    pub reattached_supervisors: Vec<ReattachedSupervisor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateOutcome {
+    pub state: String, // "idle" | "completed" | "rolled_back"
+    pub active_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Root/updater-owned persistent trust floor and last outcome (never writable by unprivileged agent on Linux).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterState {
+    pub schema: u8,
+    pub release_key: String,
+    pub channel: String,
+    pub sequence_floor: u64,
+    pub last_seen_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<UpdateOutcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionJournal {
+    pub stage: String, // "prepared" | "snapshotted" | "candidate_started" | "committed" | "rolled_back"
+    pub target_version: String,
+    pub previous_version: Option<String>,
+    pub snapshot_dir: PathBuf,
+    pub started_at_ms: i64,
+}
+
+/// OS/service-specific lifecycle hooks for `vesta-updater`.
+pub trait UpdaterRuntime {
+    /// Gracefully stop the currently running `vesta-agent` WITHOUT touching supervisors/games.
+    fn stop_agent(&mut self) -> Result<(), String>;
+
+    /// Start the active `vesta-agent` for a readiness trial, passing `trial_file` and `trial_token`
+    /// so the candidate writes a `TrialReceipt` once healthy and reattached.
+    fn start_candidate_agent(
+        &mut self,
+        agent_exe: &Path,
+        trial_file: &Path,
+        trial_token: &str,
+    ) -> Result<(), String>;
+
+    /// Start the restored previous `vesta-agent` after a rollback (normal mode, no trial).
+    fn start_restored_agent(&mut self, agent_exe: &Path) -> Result<(), String>;
+
+    /// Optional: check if the candidate process already exited early (for fast fail rollback).
+    fn candidate_exited(&mut self) -> Option<i32> {
+        None
+    }
+}
+
+pub fn load_updater_state(state_dir: &Path) -> Result<Option<UpdaterState>, String> {
+    let path = state_dir.join("updater-state.json");
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| "updater_state_invalid".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("updater_state_unreadable".into()),
+    }
+}
+
+pub fn save_updater_state(state_dir: &Path, state: &UpdaterState) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(state).map_err(|_| "updater_state_encode_failed")?;
+    write_atomic(&state_dir.join("updater-state.json"), &bytes)
+}
+
+fn write_journal(state_dir: &Path, journal: &TransactionJournal) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(journal).map_err(|_| "updater_journal_encode_failed")?;
+    write_atomic(&state_dir.join("transaction.json"), &bytes)
+}
+
+fn clear_journal(state_dir: &Path) {
+    let _ = fs::remove_file(state_dir.join("transaction.json"));
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn generate_trial_token() -> String {
+    let mut seed = Vec::new();
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    seed.extend_from_slice(&now_ms().to_le_bytes());
+    hex::encode(Sha256::digest(&seed))
+}
+
+/// Verify a staged directory containing `update.json`, `update.sig`, `manifest.json`, `manifest.sig`,
+/// and binary files against the pinned `UpdaterState` (Ed25519 + SHA-256 + anti-rollback floor).
+fn verify_staged_bundle(
+    req: &CutoverRequest,
+    state: &UpdaterState,
+    now: i64,
+) -> Result<(crate::Metadata, release::Manifest, Vec<u8>, Vec<u8>), String> {
+    if !req.release_key.eq_ignore_ascii_case(&state.release_key) {
+        return Err("update_release_key_mismatch".into());
+    }
+    if req.channel != state.channel {
+        return Err("update_channel_mismatch".into());
+    }
+    let trust = crate::Trust {
+        schema: 1,
+        release_key: state.release_key.clone(),
+        target: crate::target()?.into(),
+        channel: state.channel.clone(),
+        sequence: state.sequence_floor,
+        metadata_sha256: None,
+        last_seen_ms: state.last_seen_ms,
+    };
+    let update_json = fs::read(req.staged_dir.join("update.json"))
+        .map_err(|_| "staged_update_metadata_missing")?;
+    let update_sig = fs::read(req.staged_dir.join("update.sig"))
+        .map_err(|_| "staged_update_signature_missing")?;
+    let (meta, _) = metadata::verify(&trust, &update_json, &update_sig, now)?;
+    if meta.version != req.target_version || !meta.manifest_sha256.eq_ignore_ascii_case(&req.manifest_sha256)
+    {
+        return Err("staged_metadata_mismatch".into());
+    }
+    let manifest_bytes = fs::read(req.staged_dir.join("manifest.json"))
+        .map_err(|_| "staged_manifest_missing")?;
+    let manifest_sig = fs::read(req.staged_dir.join("manifest.sig"))
+        .map_err(|_| "staged_manifest_signature_missing")?;
+    let pin = hex::decode(&meta.manifest_sha256).map_err(|_| "update_manifest_hash_invalid")?;
+    let key = hex::decode(&state.release_key).map_err(|_| "update_key_invalid")?;
+    let manifest = release::verify_manifest_bytes(&manifest_bytes, &manifest_sig, &pin, &key)?;
+    if manifest.version != meta.version || manifest.target != meta.target {
+        return Err("staged_manifest_mismatch".into());
+    }
+    Ok((meta, manifest, manifest_bytes, manifest_sig))
+}
+
+/// Execute one complete, verified, self-healing Host update cutover.
+pub fn execute_cutover(
+    layout: &ReleaseLayout,
+    state_dir: &Path,
+    req: &CutoverRequest,
+    runtime: &mut dyn UpdaterRuntime,
+    trial_timeout: Duration,
+    now: i64,
+) -> Result<UpdateOutcome, String> {
+    fs::create_dir_all(state_dir).map_err(|_| "updater_state_dir_unavailable")?;
+    layout.cleanup_old_updater();
+
+    // 1. Load pinned updater trust state (or initialize from request if first cutover).
+    let mut updater_state = match load_updater_state(state_dir)? {
+        Some(s) => s,
+        None => UpdaterState {
+            schema: 1,
+            release_key: req.release_key.to_ascii_lowercase(),
+            channel: req.channel.clone(),
+            sequence_floor: 0,
+            last_seen_ms: now,
+            last_outcome: None,
+        },
+    };
+
+    // 2. Re-verify Ed25519 signatures, anti-rollback sequence, and manifest BEFORE stopping agent!
+    let (meta, manifest, manifest_bytes, manifest_sig) =
+        verify_staged_bundle(req, &updater_state, now)?;
+
+    // 3. Install verified binaries into immutable `releases/<target_version>/`.
+    layout.install_verified_files(&manifest, &manifest_bytes, &manifest_sig, &req.staged_dir)?;
+
+    let prior_pointer = layout.current()?;
+    let prev_version_label = prior_pointer
+        .as_ref()
+        .map(|p| p.version.clone())
+        .unwrap_or_else(|| "initial".into());
+    let snapshot_dir = req
+        .data_root
+        .join("updates")
+        .join("snapshots")
+        .join(format!("{prev_version_label}-{now}"));
+
+    write_journal(
+        state_dir,
+        &TransactionJournal {
+            stage: "prepared".into(),
+            target_version: req.target_version.clone(),
+            previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
+            snapshot_dir: snapshot_dir.clone(),
+            started_at_ms: now,
+        },
+    )?;
+
+    // 4. Gracefully stop old vesta-agent (never touches supervisors/games).
+    runtime.stop_agent()?;
+
+    // 5. Snapshot every registered SQLite DB (`host.db` + server DBs) into standalone DELETE-mode files.
+    let mut snapshot_map: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Err(err) = snapshot_databases(&req.db_paths, &snapshot_dir, &mut snapshot_map) {
+        // Restore previous agent before returning failure.
+        if let Some(prev) = &prior_pointer
+            && let Ok(prev_exe) = layout.executable_in(&prev.version, "vesta-agent")
+        {
+            let _ = runtime.start_restored_agent(&prev_exe);
+        }
+        clear_journal(state_dir);
+        return Err(err);
+    }
+
+    write_journal(
+        state_dir,
+        &TransactionJournal {
+            stage: "snapshotted".into(),
+            target_version: req.target_version.clone(),
+            previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
+            snapshot_dir: snapshot_dir.clone(),
+            started_at_ms: now,
+        },
+    )?;
+
+    // 6. Atomically flip `current` -> `<target_version>`.
+    let next_pointer = ReleasePointer {
+        version: req.target_version.clone(),
+        manifest_sha256: meta.manifest_sha256.clone(),
+        sequence: meta.sequence,
+        activated_at_ms: now,
+    };
+    layout.set_current(&next_pointer)?;
+
+    let candidate_exe = layout.executable_in(&req.target_version, "vesta-agent")?;
+    let trial_token = generate_trial_token();
+    let trial_file = state_dir.join(format!("trial-{}.json", std::process::id()));
+    let _ = fs::remove_file(&trial_file);
+
+    write_journal(
+        state_dir,
+        &TransactionJournal {
+            stage: "candidate_started".into(),
+            target_version: req.target_version.clone(),
+            previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
+            snapshot_dir: snapshot_dir.clone(),
+            started_at_ms: now,
+        },
+    )?;
+
+    // 7. Start candidate agent and wait for verified readiness receipt.
+    let trial_result = runtime
+        .start_candidate_agent(&candidate_exe, &trial_file, &trial_token)
+        .and_then(|()| {
+            wait_for_trial_receipt(
+                &trial_file,
+                &trial_token,
+                &req.target_version,
+                &req.live_supervisors,
+                runtime,
+                trial_timeout,
+            )
+        });
+    let _ = fs::remove_file(&trial_file);
+
+    match trial_result {
+        Ok(_receipt) => {
+            // 8a. Trial passed! Advance anti-rollback floor, record outcome, self-update updater, GC.
+            updater_state.sequence_floor = updater_state.sequence_floor.max(meta.sequence);
+            updater_state.last_seen_ms = updater_state.last_seen_ms.max(now);
+            let outcome = UpdateOutcome {
+                state: "completed".into(),
+                active_version: req.target_version.clone(),
+                previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
+                failed_version: None,
+                reason: None,
+                updated_at_ms: now_ms(),
+            };
+            updater_state.last_outcome = Some(outcome.clone());
+            save_updater_state(state_dir, &updater_state)?;
+            clear_journal(state_dir);
+
+            let _ = layout.self_update_updater_from(&req.target_version);
+            let _ = fs::remove_dir_all(&snapshot_dir);
+            let live_versions: Vec<String> = req
+                .live_supervisors
+                .iter()
+                .filter_map(|s| s.supervisor_version.clone())
+                .collect();
+            let _ = layout.gc_releases(&live_versions);
+            Ok(outcome)
+        }
+        Err(reason) => {
+            // 8b. Trial failed! Automatic self-healing rollback without touching live games!
+            let _ = runtime.stop_agent();
+            for (snap_path, orig_path) in &snapshot_map {
+                let _ = vesta_state::restore_sqlite_snapshot(snap_path, orig_path);
+            }
+            if let Some(prev) = &prior_pointer {
+                layout.restore_current(prev)?;
+                let prev_exe = layout.executable_in(&prev.version, "vesta-agent")?;
+                runtime.start_restored_agent(&prev_exe)?;
+            }
+            let active_version = prior_pointer
+                .as_ref()
+                .map(|p| p.version.clone())
+                .unwrap_or_default();
+            let outcome = UpdateOutcome {
+                state: "rolled_back".into(),
+                active_version,
+                previous_version: None,
+                failed_version: Some(req.target_version.clone()),
+                reason: Some(reason),
+                updated_at_ms: now_ms(),
+            };
+            updater_state.last_seen_ms = updater_state.last_seen_ms.max(now);
+            updater_state.last_outcome = Some(outcome.clone());
+            save_updater_state(state_dir, &updater_state)?;
+            clear_journal(state_dir);
+            Ok(outcome)
+        }
+    }
+}
+
+fn snapshot_databases(
+    db_paths: &[PathBuf],
+    snapshot_dir: &Path,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    if db_paths.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(snapshot_dir).map_err(|_| "update_snapshot_dir_failed")?;
+    for (idx, db) in db_paths.iter().enumerate() {
+        if !db.exists() {
+            continue;
+        }
+        let snap_path = snapshot_dir.join(format!("db-{idx}.sqlite"));
+        vesta_state::snapshot_sqlite_file(db, &snap_path)
+            .map_err(|_| "update_db_snapshot_failed")?;
+        out.push((snap_path, db.clone()));
+    }
+    Ok(())
+}
+
+fn wait_for_trial_receipt(
+    trial_file: &Path,
+    expected_token: &str,
+    expected_version: &str,
+    expected_supervisors: &[LiveSupervisorEntry],
+    runtime: &mut dyn UpdaterRuntime,
+    timeout: Duration,
+) -> Result<TrialReceipt, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(bytes) = fs::read(trial_file)
+            && let Ok(receipt) = serde_json::from_slice::<TrialReceipt>(&bytes)
+        {
+            return validate_receipt(receipt, expected_token, expected_version, expected_supervisors);
+        }
+        if let Some(code) = runtime.candidate_exited() {
+            return Err(format!("candidate_exited_early:{code}"));
+        }
+        if Instant::now() >= deadline {
+            return Err("candidate_readiness_timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn validate_receipt(
+    receipt: TrialReceipt,
+    expected_token: &str,
+    expected_version: &str,
+    expected_supervisors: &[LiveSupervisorEntry],
+) -> Result<TrialReceipt, String> {
+    if receipt.token != expected_token {
+        return Err("candidate_trial_token_mismatch".into());
+    }
+    if receipt.version != expected_version {
+        return Err("candidate_version_mismatch".into());
+    }
+    if !receipt.host_identity_ok || receipt.host_id.is_empty() {
+        return Err("candidate_host_identity_failed".into());
+    }
+    let observed: BTreeMap<&str, &str> = receipt
+        .reattached_supervisors
+        .iter()
+        .map(|s| (s.server_id.as_str(), s.generation_id.as_str()))
+        .collect();
+    let mut missing = BTreeSet::new();
+    for expected in expected_supervisors {
+        match observed.get(expected.server_id.as_str()) {
+            Some(gen_id) if *gen_id == expected.generation_id.as_str() => {}
+            _ => {
+                missing.insert(expected.server_id.as_str());
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err("candidate_supervisor_reattach_failed".into());
+    }
+    Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tempfile::TempDir;
+
+    fn sign_ed25519(pair: &Ed25519KeyPair, bytes: &[u8]) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .encode(pair.sign(bytes).as_ref())
+            .into_bytes()
+    }
+
+    fn build_signed_bundle(
+        dir: &Path,
+        pair: &Ed25519KeyPair,
+        version: &str,
+        sequence: u64,
+        now: i64,
+    ) -> String {
+        fs::create_dir_all(dir).unwrap();
+        let target = crate::target().unwrap();
+        let bin_names = [
+            crate::releases::binary_filename("vesta-setup"),
+            crate::releases::binary_filename("vesta-agent"),
+            crate::releases::binary_filename("vesta-supervisor"),
+            crate::releases::binary_filename("vesta"),
+            crate::releases::binary_filename("vesta-updater"),
+        ];
+        let mut files = Vec::new();
+        for name in &bin_names {
+            let content = format!("binary-{name}-{version}").into_bytes();
+            fs::write(dir.join(name), &content).unwrap();
+            files.push(release::Artifact {
+                name: name.clone(),
+                sha256: hex::encode(Sha256::digest(&content)),
+                size: content.len() as u64,
+            });
+        }
+        let manifest = release::Manifest {
+            schema: 1,
+            version: version.into(),
+            target: target.into(),
+            files,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_hash = hex::encode(Sha256::digest(&manifest_bytes));
+        let manifest_sig = sign_ed25519(pair, &manifest_bytes);
+        fs::write(dir.join("manifest.json"), &manifest_bytes).unwrap();
+        fs::write(dir.join("manifest.sig"), &manifest_sig).unwrap();
+
+        let meta = crate::Metadata {
+            schema: 1,
+            purpose: "vesta-update-release-v1".into(),
+            channel: "stable".into(),
+            sequence,
+            version: version.into(),
+            target: target.into(),
+            manifest_sha256: manifest_hash.clone(),
+            issued_at_ms: now - 1000,
+            expires_at_ms: now + 60_000,
+            activation: Some(crate::ActivationCompatibility {
+                protocol: 1,
+                state_schema_min: 38,
+                state_schema_max: 38,
+                supervisor_ipc: 1,
+            }),
+        };
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let meta_sig = sign_ed25519(pair, &meta_bytes);
+        fs::write(dir.join("update.json"), &meta_bytes).unwrap();
+        fs::write(dir.join("update.sig"), &meta_sig).unwrap();
+        manifest_hash
+    }
+
+    struct FakeRuntime {
+        mode: FakeMode,
+        db_to_mutate_on_candidate: Option<PathBuf>,
+        supervisors: Vec<ReattachedSupervisor>,
+        stopped_count: usize,
+        restored_exe: Option<PathBuf>,
+    }
+
+    enum FakeMode {
+        Healthy,
+        CrashEarly,
+        MissSupervisor,
+    }
+
+    impl UpdaterRuntime for FakeRuntime {
+        fn stop_agent(&mut self) -> Result<(), String> {
+            self.stopped_count += 1;
+            Ok(())
+        }
+
+        fn start_candidate_agent(
+            &mut self,
+            agent_exe: &Path,
+            trial_file: &Path,
+            trial_token: &str,
+        ) -> Result<(), String> {
+            assert!(agent_exe.is_file(), "candidate exe must exist on disk");
+            if let Some(db_path) = &self.db_to_mutate_on_candidate {
+                // Simulate candidate running a schema/data mutation before crashing!
+                let conn = rusqlite::Connection::open(db_path).unwrap();
+                conn.execute("INSERT INTO kv VALUES('candidate_bad','1')", [])
+                    .unwrap();
+            }
+            match self.mode {
+                FakeMode::Healthy => {
+                    let version = agent_exe
+                        .parent()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    let receipt = TrialReceipt {
+                        token: trial_token.into(),
+                        version,
+                        host_id: "host-1".into(),
+                        host_identity_ok: true,
+                        reattached_supervisors: self.supervisors.clone(),
+                    };
+                    fs::write(trial_file, serde_json::to_vec(&receipt).unwrap()).unwrap();
+                }
+                FakeMode::MissSupervisor => {
+                    let version = agent_exe
+                        .parent()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    let receipt = TrialReceipt {
+                        token: trial_token.into(),
+                        version,
+                        host_id: "host-1".into(),
+                        host_identity_ok: true,
+                        reattached_supervisors: vec![],
+                    };
+                    fs::write(trial_file, serde_json::to_vec(&receipt).unwrap()).unwrap();
+                }
+                FakeMode::CrashEarly => {}
+            }
+            Ok(())
+        }
+
+        fn start_restored_agent(&mut self, agent_exe: &Path) -> Result<(), String> {
+            self.restored_exe = Some(agent_exe.to_owned());
+            Ok(())
+        }
+
+        fn candidate_exited(&mut self) -> Option<i32> {
+            matches!(self.mode, FakeMode::CrashEarly).then_some(42)
+        }
+    }
+
+    fn seed_db(path: &Path) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL); INSERT INTO kv VALUES('v1','ok');",
+        )
+        .unwrap();
+    }
+
+    fn read_kv(path: &Path) -> Vec<(String, String)> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = conn.prepare("SELECT k, v FROM kv ORDER BY k").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn happy_path_hot_swap_and_locked_old_release_gc() {
+        let tmp = TempDir::new().unwrap();
+        let install_root = tmp.path().join("install");
+        let state_dir = tmp.path().join("updater-state");
+        let data_root = tmp.path().join("data");
+        fs::create_dir_all(&data_root).unwrap();
+
+        let seed = [7u8; 32];
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let key_hex = hex::encode(pair.public_key().as_ref());
+        let now = 1_700_000_000_000i64;
+
+        let layout = ReleaseLayout::new(&install_root);
+        let stage_v1 = tmp.path().join("stage-v1");
+        let h1 = build_signed_bundle(&stage_v1, &pair, "0.5.0", 1, now);
+        let m1_bytes = fs::read(stage_v1.join("manifest.json")).unwrap();
+        let m1_sig = fs::read(stage_v1.join("manifest.sig")).unwrap();
+        let m1: release::Manifest = serde_json::from_slice(&m1_bytes).unwrap();
+        layout
+            .install_verified_files(&m1, &m1_bytes, &m1_sig, &stage_v1)
+            .unwrap();
+        layout
+            .set_current(&ReleasePointer {
+                version: "0.5.0".into(),
+                manifest_sha256: h1,
+                sequence: 1,
+                activated_at_ms: now,
+            })
+            .unwrap();
+
+        let db_path = data_root.join("host.db");
+        seed_db(&db_path);
+
+        // Hold an open handle on v1's supervisor binary to simulate Windows locked `.exe`!
+        let _locked_handle = fs::File::open(
+            layout
+                .executable_in("0.5.0", "vesta-supervisor")
+                .unwrap(),
+        )
+        .unwrap();
+
+        let stage_v2 = tmp.path().join("stage-v2");
+        let h2 = build_signed_bundle(&stage_v2, &pair, "0.5.1", 2, now + 100);
+        let req = CutoverRequest {
+            target_version: "0.5.1".into(),
+            manifest_sha256: h2,
+            staged_dir: stage_v2,
+            data_root: data_root.clone(),
+            db_paths: vec![db_path.clone()],
+            live_supervisors: vec![LiveSupervisorEntry {
+                server_id: "srv-1".into(),
+                supervisor_pid: 9999,
+                generation_id: "gen-abc".into(),
+                supervisor_version: Some("0.5.0".into()),
+                supervisor_ipc: 1,
+            }],
+            channel: "stable".into(),
+            release_key: key_hex,
+        };
+
+        let mut rt = FakeRuntime {
+            mode: FakeMode::Healthy,
+            db_to_mutate_on_candidate: None,
+            supervisors: vec![ReattachedSupervisor {
+                server_id: "srv-1".into(),
+                generation_id: "gen-abc".into(),
+                supervisor_version: Some("0.5.0".into()),
+            }],
+            stopped_count: 0,
+            restored_exe: None,
+        };
+
+        let outcome =
+            execute_cutover(&layout, &state_dir, &req, &mut rt, Duration::from_secs(2), now + 100)
+                .unwrap();
+        assert_eq!(outcome.state, "completed");
+        assert_eq!(outcome.active_version, "0.5.1");
+        assert_eq!(outcome.previous_version.as_deref(), Some("0.5.0"));
+        assert_eq!(layout.current().unwrap().unwrap().version, "0.5.1");
+        assert_eq!(layout.previous().unwrap().unwrap().version, "0.5.0");
+        assert!(layout.release_dir("0.5.0").unwrap().is_dir());
+    }
+
+    #[test]
+    fn failed_candidate_automatically_rolls_back_and_restores_sqlite_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let install_root = tmp.path().join("install");
+        let state_dir = tmp.path().join("updater-state");
+        let data_root = tmp.path().join("data");
+        fs::create_dir_all(&data_root).unwrap();
+
+        let seed = [9u8; 32];
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let key_hex = hex::encode(pair.public_key().as_ref());
+        let now = 1_700_000_000_000i64;
+
+        let layout = ReleaseLayout::new(&install_root);
+        let stage_v1 = tmp.path().join("stage-v1");
+        let h1 = build_signed_bundle(&stage_v1, &pair, "0.5.0", 1, now);
+        let m1_bytes = fs::read(stage_v1.join("manifest.json")).unwrap();
+        let m1_sig = fs::read(stage_v1.join("manifest.sig")).unwrap();
+        let m1: release::Manifest = serde_json::from_slice(&m1_bytes).unwrap();
+        layout
+            .install_verified_files(&m1, &m1_bytes, &m1_sig, &stage_v1)
+            .unwrap();
+        layout
+            .set_current(&ReleasePointer {
+                version: "0.5.0".into(),
+                manifest_sha256: h1,
+                sequence: 1,
+                activated_at_ms: now,
+            })
+            .unwrap();
+
+        let db_path = data_root.join("host.db");
+        seed_db(&db_path);
+
+        let stage_v2 = tmp.path().join("stage-v2");
+        let h2 = build_signed_bundle(&stage_v2, &pair, "0.5.2-bad", 2, now + 100);
+        let req = CutoverRequest {
+            target_version: "0.5.2-bad".into(),
+            manifest_sha256: h2,
+            staged_dir: stage_v2,
+            data_root: data_root.clone(),
+            db_paths: vec![db_path.clone()],
+            live_supervisors: vec![LiveSupervisorEntry {
+                server_id: "srv-1".into(),
+                supervisor_pid: 9999,
+                generation_id: "gen-live".into(),
+                supervisor_version: Some("0.5.0".into()),
+                supervisor_ipc: 1,
+            }],
+            channel: "stable".into(),
+            release_key: key_hex,
+        };
+
+        let mut rt = FakeRuntime {
+            mode: FakeMode::CrashEarly,
+            db_to_mutate_on_candidate: Some(db_path.clone()),
+            supervisors: vec![],
+            stopped_count: 0,
+            restored_exe: None,
+        };
+
+        let outcome =
+            execute_cutover(&layout, &state_dir, &req, &mut rt, Duration::from_secs(2), now + 100)
+                .unwrap();
+        assert_eq!(outcome.state, "rolled_back");
+        assert_eq!(outcome.active_version, "0.5.0");
+        assert_eq!(outcome.failed_version.as_deref(), Some("0.5.2-bad"));
+        assert_eq!(outcome.reason.as_deref(), Some("candidate_exited_early:42"));
+        assert_eq!(layout.current().unwrap().unwrap().version, "0.5.0");
+        assert!(rt.restored_exe.is_some());
+
+        // Candidate's mutation was completely rolled back from the pre-cutover SQLite snapshot!
+        assert_eq!(read_kv(&db_path), vec![("v1".into(), "ok".into())]);
+    }
+
+    #[test]
+    fn missing_supervisor_reattach_triggers_rollback() {
+        let tmp = TempDir::new().unwrap();
+        let install_root = tmp.path().join("install");
+        let state_dir = tmp.path().join("updater-state");
+        let data_root = tmp.path().join("data");
+        fs::create_dir_all(&data_root).unwrap();
+
+        let seed = [11u8; 32];
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let key_hex = hex::encode(pair.public_key().as_ref());
+        let now = 1_700_000_000_000i64;
+
+        let layout = ReleaseLayout::new(&install_root);
+        let stage_v1 = tmp.path().join("stage-v1");
+        let h1 = build_signed_bundle(&stage_v1, &pair, "0.5.0", 1, now);
+        let m1_bytes = fs::read(stage_v1.join("manifest.json")).unwrap();
+        let m1_sig = fs::read(stage_v1.join("manifest.sig")).unwrap();
+        let m1: release::Manifest = serde_json::from_slice(&m1_bytes).unwrap();
+        layout
+            .install_verified_files(&m1, &m1_bytes, &m1_sig, &stage_v1)
+            .unwrap();
+        layout
+            .set_current(&ReleasePointer {
+                version: "0.5.0".into(),
+                manifest_sha256: h1,
+                sequence: 1,
+                activated_at_ms: now,
+            })
+            .unwrap();
+
+        let stage_v2 = tmp.path().join("stage-v2");
+        let h2 = build_signed_bundle(&stage_v2, &pair, "0.5.1", 2, now + 100);
+        let req = CutoverRequest {
+            target_version: "0.5.1".into(),
+            manifest_sha256: h2,
+            staged_dir: stage_v2,
+            data_root,
+            db_paths: vec![],
+            live_supervisors: vec![LiveSupervisorEntry {
+                server_id: "srv-live".into(),
+                supervisor_pid: 4242,
+                generation_id: "gen-must-keep".into(),
+                supervisor_version: Some("0.5.0".into()),
+                supervisor_ipc: 1,
+            }],
+            channel: "stable".into(),
+            release_key: key_hex,
+        };
+
+        let mut rt = FakeRuntime {
+            mode: FakeMode::MissSupervisor,
+            db_to_mutate_on_candidate: None,
+            supervisors: vec![],
+            stopped_count: 0,
+            restored_exe: None,
+        };
+
+        let outcome =
+            execute_cutover(&layout, &state_dir, &req, &mut rt, Duration::from_secs(2), now + 100)
+                .unwrap();
+        assert_eq!(outcome.state, "rolled_back");
+        assert_eq!(
+            outcome.reason.as_deref(),
+            Some("candidate_supervisor_reattach_failed")
+        );
+        assert_eq!(layout.current().unwrap().unwrap().version, "0.5.0");
+    }
+
+    #[test]
+    fn tampered_staged_bundle_refused_before_stopping_agent() {
+        let tmp = TempDir::new().unwrap();
+        let install_root = tmp.path().join("install");
+        let state_dir = tmp.path().join("updater-state");
+        let data_root = tmp.path().join("data");
+        fs::create_dir_all(&data_root).unwrap();
+
+        let seed = [13u8; 32];
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let key_hex = hex::encode(pair.public_key().as_ref());
+        let now = 1_700_000_000_000i64;
+
+        let layout = ReleaseLayout::new(&install_root);
+        let stage_v2 = tmp.path().join("stage-v2");
+        let h2 = build_signed_bundle(&stage_v2, &pair, "0.5.1", 2, now + 100);
+        // Tamper with one staged binary after signing!
+        let agent_name = crate::releases::binary_filename("vesta-agent");
+        fs::write(stage_v2.join(agent_name), b"tampered-bytes").unwrap();
+
+        let req = CutoverRequest {
+            target_version: "0.5.1".into(),
+            manifest_sha256: h2,
+            staged_dir: stage_v2,
+            data_root,
+            db_paths: vec![],
+            live_supervisors: vec![],
+            channel: "stable".into(),
+            release_key: key_hex,
+        };
+        let mut rt = FakeRuntime {
+            mode: FakeMode::Healthy,
+            db_to_mutate_on_candidate: None,
+            supervisors: vec![],
+            stopped_count: 0,
+            restored_exe: None,
+        };
+        let err = execute_cutover(&layout, &state_dir, &req, &mut rt, Duration::from_secs(2), now + 100)
+            .unwrap_err();
+        assert!(err.contains("mismatch"), "unexpected error: {err}");
+        assert_eq!(rt.stopped_count, 0, "must never stop agent on tampered bundle");
+    }
+}

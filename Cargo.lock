@@ -3490,6 +3490,7 @@ dependencies = [
  "vesta-state",
  "vesta-supervisor",
  "vesta-transport",
+ "vesta-update",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -3754,6 +3755,16 @@ dependencies = [
  "ureq",
  "url",
  "vesta-state",
+]
+
+[[package]]
+name = "vesta-updater"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vesta-update",
 ]
 
 [[package]]

@@ -53,6 +53,7 @@ pub struct HostRouter {
     removal_lock: Arc<Mutex<()>>,
     storage: Arc<storage::Measurements>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
+    update_barrier: Arc<vesta_control::machine::UpdateBarrier>,
 }
 impl HostRouter {
     pub fn new(identity: Arc<HostIdentity>, name: String, folders: Arc<FolderBrowser>) -> Self {
@@ -69,7 +70,37 @@ impl HostRouter {
             removal_lock: Default::default(),
             storage: Default::default(),
             stopping: Default::default(),
+            update_barrier: vesta_control::machine::UpdateBarrier::new(),
         }
+    }
+    pub fn with_update_barrier(
+        mut self,
+        barrier: Arc<vesta_control::machine::UpdateBarrier>,
+    ) -> Self {
+        if let Some(service) = &self.imports {
+            service.jobs.set_update_barrier(barrier.clone());
+        }
+        if let Ok(owned) = self.owned.lock() {
+            for worker in owned.iter() {
+                worker.set_update_barrier(barrier.clone());
+            }
+        }
+        self.update_barrier = barrier;
+        self
+    }
+    pub fn update_barrier(&self) -> &Arc<vesta_control::machine::UpdateBarrier> {
+        &self.update_barrier
+    }
+    pub fn live_supervisions(&self) -> Vec<vesta_control::worker::LiveSupervisionInfo> {
+        self.workers
+            .lock()
+            .map(|workers| {
+                workers
+                    .iter()
+                    .filter_map(|w| w.live_supervision())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
     /// Enable the import job routes. `create` builds a registered server's
     /// worker (normally `ImportJobs::open_worker` with the Host's supervisor opener).
@@ -86,6 +117,7 @@ impl HostRouter {
         jobs: ImportJobs,
         create: impl Fn(Uuid, bool) -> Result<Worker, JobError> + Send + Sync + 'static,
     ) -> Self {
+        jobs.set_update_barrier(self.update_barrier.clone());
         self.catalogue = vesta_control::machine::creates::LiveCatalogue::open(jobs.servers_root())
             .ok()
             .map(|c| Arc::new(c) as Arc<dyn vesta_control::machine::creates::Catalogue>);
@@ -183,6 +215,7 @@ impl HostRouter {
     /// Route a worker the router owns from now on (registered at startup or
     /// imported while running); its management routes work immediately.
     pub fn adopt_worker(&self, worker: Worker) -> WorkerHandle {
+        worker.set_update_barrier(self.update_barrier.clone());
         let handle = worker.handle();
         self.add_worker(Arc::new(handle.clone()));
         self.owned.lock().expect("owned workers").push(worker);
@@ -236,6 +269,7 @@ impl HostRouter {
             return Err(JobError("worker_unavailable"));
         }
         let worker = self.worker_factory(server_id)?(server_id, false)?;
+        worker.set_update_barrier(self.update_barrier.clone());
         let handle = worker.handle();
         if self.is_stopping() || self.imports().is_some_and(ImportJobs::is_stopping) {
             worker.request_detach();
@@ -738,6 +772,46 @@ impl Application {
         }
     }
 
+    fn check_update_barrier(&self, method: &Method, path: &str) -> Option<Reply> {
+        if path.starts_with("/v1/host/update") || matches!(*method, Method::GET | Method::HEAD) {
+            return None;
+        }
+        use vesta_control::machine::UpdatePhase;
+        match self.router.update_barrier.phase() {
+            UpdatePhase::Idle | UpdatePhase::Staging { .. } => None,
+            UpdatePhase::Preparing {
+                target_version,
+                blockers,
+                ..
+            } => {
+                if !is_fenced_during_preparing(path) {
+                    return None;
+                }
+                let mut reply = routes::json(json!({
+                    "error": {
+                        "code": "host_update_preparing",
+                        "requestId": Uuid::new_v4(),
+                        "targetVersion": target_version,
+                        "blockers": blockers,
+                    }
+                }));
+                *reply.status_mut() = StatusCode::CONFLICT;
+                Some(reply)
+            }
+            UpdatePhase::Cutover { target_version } => {
+                let mut reply = routes::json(json!({
+                    "error": {
+                        "code": "host_updating",
+                        "requestId": Uuid::new_v4(),
+                        "targetVersion": target_version,
+                    }
+                }));
+                *reply.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                Some(with_retry_after(reply, Duration::from_secs(2)))
+            }
+        }
+    }
+
     async fn route(self: &Arc<Self>, request: Request<Incoming>, peer: SocketAddr) -> Reply {
         if self.router.is_stopping() {
             return failure(StatusCode::SERVICE_UNAVAILABLE, "host_stopping");
@@ -1217,6 +1291,9 @@ impl Application {
         if let Err(reply) = self.check_device_rate(device.device_id) {
             return reply;
         }
+        if let Some(reply) = self.check_update_barrier(method, path) {
+            return reply;
+        }
         if method == Method::GET && path == "/v1/host/realtime" {
             return failure(StatusCode::NOT_IMPLEMENTED, "realtime_multiplexer_deferred");
         }
@@ -1622,6 +1699,48 @@ impl Application {
         failure(StatusCode::NOT_FOUND, "not_found")
     }
 }
+fn is_fenced_during_preparing(path: &str) -> bool {
+    if path.starts_with("/v1/host/imports/")
+        || path.starts_with("/v1/host/creates/")
+        || path.starts_with("/v1/host/servers/")
+        || path == "/v1/host/storage/cleanup"
+    {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/v1/servers/")
+        && let Some((_, suffix)) = rest.split_once('/')
+    {
+        // Live game console commands remain allowed while preparing; heavy server
+        // lifecycle, software, backup, pack, and file mutations are fenced.
+        if suffix == "manage/console/command" {
+            return false;
+        }
+        return suffix.starts_with("manage/software")
+            || suffix.starts_with("manage/backups")
+            || suffix.starts_with("manage/restore")
+            || suffix.starts_with("manage/files")
+            || suffix.starts_with("manage/sftp")
+            || suffix.starts_with("manage/pack")
+            || suffix.starts_with("manage/modpack")
+            || suffix.starts_with("manage/resource-packs")
+            || suffix.starts_with("manage/operations")
+            || suffix.starts_with("manage/lifecycle")
+            || suffix == "manage/enabled"
+            || matches!(
+                suffix,
+                "manage/start"
+                    | "manage/stop"
+                    | "manage/restart"
+                    | "manage/kill"
+                    | "manage/server/start"
+                    | "manage/server/stop"
+                    | "manage/server/restart"
+                    | "manage/server/kill"
+            );
+    }
+    false
+}
+
 fn lan(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),

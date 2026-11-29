@@ -127,6 +127,7 @@ pub struct Host {
     automation: Arc<Automation>,
     driver: Option<AutomationDriver>,
     sleep: crate::sleep::Sleep,
+    update_barrier: Arc<std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>>,
 }
 
 struct DriverTelemetry {
@@ -156,6 +157,7 @@ impl AutomationDriver {
         ),
         actions: Arc<HostActions>,
         telemetry: DriverTelemetry,
+        update_barrier: Arc<std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>>,
     ) -> Result<Self, HostError> {
         let DriverTelemetry {
             game_directory,
@@ -247,7 +249,12 @@ impl AutomationDriver {
                     }
                     metrics.tick(&runtime, now);
                     joins.tick(&runtime, &automation);
-                    let _ = automation.tick(now);
+                    if !update_barrier
+                        .get()
+                        .is_some_and(|barrier| barrier.is_fenced())
+                    {
+                        let _ = automation.tick(now);
+                    }
                     let _ = actions.expire_bans(&game_directory);
                     let _ = actions.sync_whitelist(&game_directory);
                     if let Ok(failed) = actions.tick_startup_whitelist(&runtime) {
@@ -607,6 +614,15 @@ impl Host {
     pub fn automation(&self) -> &Arc<Automation> {
         &self.automation
     }
+    pub fn set_update_barrier(&self, barrier: Arc<crate::machine::UpdateBarrier>) {
+        let _ = self.update_barrier.set(barrier.clone());
+        if let Some(backups) = &self.backups {
+            backups.set_update_barrier(barrier.clone());
+        }
+        if let Some(software) = &self.software {
+            software.set_update_barrier(barrier);
+        }
+    }
 
     /// Begin an explicit machine/service stop without joining background work.
     /// All admission closes immediately; native stop waits for job safe points.
@@ -944,6 +960,8 @@ fn compose(
     automation
         .resume_after_disable()
         .map_err(HostError::Identity)?;
+    let update_barrier: Arc<std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>> =
+        Arc::new(std::sync::OnceLock::new());
     let driver = AutomationDriver::start(
         automation.clone(),
         cell.clone(),
@@ -968,6 +986,7 @@ fn compose(
             .with_tick_detection(tick_detection),
             notifications: config.notifications().clone(),
         },
+        update_barrier.clone(),
     )?;
     // Last: once the driver runs, failures must go through observation-only shutdown.
     let runtime = match supervisor {
@@ -1027,6 +1046,7 @@ fn compose(
         driver: Some(driver),
         sleep,
         sleep_driver: Some(sleep_driver),
+        update_barrier,
     })
 }
 

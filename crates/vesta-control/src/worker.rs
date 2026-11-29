@@ -163,6 +163,15 @@ pub enum WorkerShutdown {
     Complete,
     TimedOut(Box<Worker>),
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSupervisionInfo {
+    pub server_id: Uuid,
+    pub generation_id: Option<String>,
+    pub supervisor_version: Option<String>,
+    pub supervisor_update_pending: bool,
+    pub state_db_path: Option<std::path::PathBuf>,
+}
+
 /// Stable seam for future authenticated IPC. Subjects and policy are data only;
 /// the returned facade is the temporary in-process dispatch adapter.
 pub trait ServerWorker: Send + Sync {
@@ -176,6 +185,9 @@ pub trait ServerWorker: Send + Sync {
     /// Host-side observation of the game for the registry (no caller
     /// authority involved). `None` when the worker cannot report it.
     fn observed_state(&self) -> Option<crate::machine::registry::ServerState> {
+        None
+    }
+    fn live_supervision(&self) -> Option<LiveSupervisionInfo> {
         None
     }
     /// Host-side observation: the quoted SHA-256 ETag of the server's branding
@@ -304,6 +316,9 @@ impl Worker {
     pub fn handle(&self) -> WorkerHandle {
         self.handle.clone()
     }
+    pub fn set_update_barrier(&self, barrier: Arc<crate::machine::UpdateBarrier>) {
+        self.host.set_update_barrier(barrier);
+    }
     pub(crate) fn recover_removal_fence(&self, generation: u64) -> vesta_state::Result<()> {
         crate::identity::worker_policy::recover_removal_fence(
             self.handle.network.database(),
@@ -429,6 +444,24 @@ impl ServerWorker for WorkerHandle {
             Readiness::Starting => ServerState::Starting,
             Readiness::Ready => ServerState::Online,
             Readiness::Degraded(_) => ServerState::Failed,
+        })
+    }
+    fn live_supervision(&self) -> Option<LiveSupervisionInfo> {
+        let rt = self.network.runtime();
+        let generation_id = rt
+            .game_snapshot()
+            .ok()
+            .and_then(|s| s.generation)
+            .map(|g| g.to_hex());
+        let supervisor_version = rt.supervisor_version().ok().flatten();
+        let supervisor_update_pending = rt.supervisor_update_pending().unwrap_or(false);
+        let state_db_path = Some(self.network.database().directory().database_file().to_path_buf());
+        Some(LiveSupervisionInfo {
+            server_id: self.server_id,
+            generation_id,
+            supervisor_version,
+            supervisor_update_pending,
+            state_db_path,
         })
     }
     fn sync_policy(&self, policy: WorkerPolicy) -> Result<(), ManagementError> {

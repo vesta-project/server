@@ -1,12 +1,20 @@
 //! Signed release trust and side-by-side staging. Never activates executables.
 pub mod activation;
+pub mod host_updater;
 mod metadata;
 pub mod release;
+pub mod releases;
 pub mod rollout;
 mod startup;
 mod store;
 mod verification;
+pub use host_updater::{
+    CutoverRequest, HostUpdateImpact, LiveSupervisorEntry, PendingSupervisorUpdate,
+    ReattachedSupervisor, TrialReceipt, UpdateOutcome, UpdaterRuntime, UpdaterState,
+    evaluate_host_impact, execute_cutover, load_updater_state, save_updater_state,
+};
 pub use metadata::{ActivationCompatibility, Metadata, Trust};
+pub use releases::{ReleaseLayout, ReleasePointer};
 pub use startup::{CheckOutcome, StartupCheck, StartupPolicy};
 pub use store::{StageStatus, UpdateSource, UpdateStore};
 pub use verification::{CandidateObservation, VerifiedPayload};

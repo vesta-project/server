@@ -402,6 +402,7 @@ struct Inner {
     stopping: AtomicBool,
     /// Create uploads still streaming (their partial files are live).
     uploading: Mutex<HashSet<String>>,
+    update_barrier: std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>,
     #[cfg(all(test, target_os = "linux"))]
     prepared_root: Option<PathBuf>,
 }
@@ -412,6 +413,7 @@ pub struct ImportJobs(Arc<Inner>);
 struct Running<'a> {
     jobs: &'a ImportJobs,
     id: String,
+    _work_guard: Option<crate::machine::WorkGuard>,
 }
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -478,6 +480,7 @@ impl ImportJobs {
             running: Mutex::new(HashSet::new()),
             stopping: AtomicBool::new(false),
             uploading: Mutex::new(HashSet::new()),
+            update_barrier: std::sync::OnceLock::new(),
             #[cfg(all(test, target_os = "linux"))]
             prepared_root: None,
         }));
@@ -542,6 +545,10 @@ impl ImportJobs {
                 .try_lock()
                 .is_ok_and(|uploads| uploads.is_empty())
     }
+    pub fn set_update_barrier(&self, barrier: Arc<crate::machine::UpdateBarrier>) {
+        let _ = self.0.update_barrier.set(barrier);
+    }
+
     fn ensure_accepting(&self) -> JobResult<()> {
         if self.is_stopping() {
             Err(JobError("host_shutting_down"))
@@ -552,12 +559,26 @@ impl ImportJobs {
     fn enter_running(&self, job_id: &str) -> JobResult<Running<'_>> {
         let mut running = self.0.running.lock().map_err(|_| JobError::UNAVAILABLE)?;
         self.ensure_accepting()?;
+        let work_guard = if let Some(barrier) = self.0.update_barrier.get() {
+            Some(
+                barrier
+                    .try_enter_work(
+                        crate::machine::WorkKind::ServerImport,
+                        None,
+                        format!("Host job {job_id}"),
+                    )
+                    .map_err(|e| JobError(e.code()))?,
+            )
+        } else {
+            None
+        };
         if !running.insert(job_id.to_owned()) {
             return Err(JobError::CONFLICT);
         }
         Ok(Running {
             jobs: self,
             id: job_id.to_owned(),
+            _work_guard: work_guard,
         })
     }
 

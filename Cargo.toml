@@ -11,6 +11,7 @@ members = ["crates/modpack-engine",
     "crates/vesta-update",
     "apps/vesta-agent",
     "apps/vesta-setup",
+    "apps/vesta-updater",
     "tools/vesta-dev",
 ]
 resolver = "3"

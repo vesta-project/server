@@ -26,7 +26,7 @@ mod windows_security;
 pub use clock::{Clock, SystemClock};
 pub use database::{
     BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, ReadTransaction, RuntimeLease, StateDatabase,
-    WriteTransaction,
+    WriteTransaction, restore_sqlite_snapshot, snapshot_sqlite_file,
 };
 pub use directory::{RunnerLock, StateDirectory};
 pub use error::{StateError, TransactionError};

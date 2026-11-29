@@ -42,12 +42,42 @@ CapabilityBoundingSet=
 WantedBy=multi-user.target
 EOF
 }
+updater_socket_unit() {
+cat <<EOF
+[Unit]
+Description=Vesta Server Updater Socket
+
+[Socket]
+ListenStream=/run/vesta-updater/updater.sock
+SocketUser=root
+SocketGroup=vesta
+SocketMode=0660
+DirectoryMode=0750
+
+[Install]
+WantedBy=sockets.target
+EOF
+}
+updater_service_unit() {
+cat <<EOF
+[Unit]
+Description=Vesta Server Privileged Updater
+After=vesta-updater.socket
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/lib/vesta/vesta-updater serve-socket --socket /run/vesta-updater/updater.sock --install-root /usr/local/lib/vesta --state-dir /var/lib/vesta-updater --systemd-unit vesta.service
+EOF
+}
 mode=${1:-}; shift || true
 if [[ $mode == resume-decision ]]; then
  if [[ -f $1/host.toml ]]; then echo preserve; else echo create; fi
  exit
 fi
 if [[ $mode == print-unit ]]; then root=$1; unit; exit; fi
+if [[ $mode == print-updater-units ]]; then updater_socket_unit; echo '---'; updater_service_unit; exit; fi
 removal=
 declare -A explicit=()
 root=/var/lib/vesta; port=25500; source_dir=; local_only=false; start=true; service=true; answers=; yes=false; json=false
@@ -351,6 +381,17 @@ if [[ $service == true ]]; then
  stage_file "$unit_stage" /etc/systemd/system/vesta.service
  unit > "$unit_stage/vesta.service"
  chmod 644 "$unit_stage/vesta.service"
+ if [[ -x "$binaries/vesta-updater" ]]; then
+  stage_file "$bin_stage" /usr/local/lib/vesta/vesta-updater
+  cp -- "$binaries/vesta-updater" "$bin_stage/vesta-updater"
+  chmod 755 "$bin_stage/vesta-updater"
+  stage_file "$unit_stage" /etc/systemd/system/vesta-updater.socket
+  updater_socket_unit > "$unit_stage/vesta-updater.socket"
+  chmod 644 "$unit_stage/vesta-updater.socket"
+  stage_file "$unit_stage" /etc/systemd/system/vesta-updater.service
+  updater_service_unit > "$unit_stage/vesta-updater.service"
+  chmod 644 "$unit_stage/vesta-updater.service"
+ fi
  if systemctl is-active --quiet vesta.service; then
   was_active=true
   stopped=true

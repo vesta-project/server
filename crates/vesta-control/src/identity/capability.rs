@@ -92,6 +92,7 @@ pub enum Capability {
     HostMembershipsManage,
     HostServersRemove,
     HostPresetsManage,
+    HostUpdatesManage,
     LifecycleEnable,
 }
 
@@ -172,6 +173,7 @@ impl Capability {
         Self::HostMembershipsManage,
         Self::HostServersRemove,
         Self::HostPresetsManage,
+        Self::HostUpdatesManage,
         Self::LifecycleEnable,
     ];
 
@@ -185,6 +187,7 @@ impl Capability {
             Self::HostMembershipsManage => "host.memberships.manage",
             Self::HostServersRemove => "host.servers.remove",
             Self::HostPresetsManage => "host.presets.manage",
+            Self::HostUpdatesManage => "host.updates.manage",
             Self::LifecycleEnable => "lifecycle.enable",
             Self::PublicInfo => "public.info",
             Self::PackDownload => "pack.download",
@@ -262,6 +265,7 @@ impl Capability {
             "host.memberships.manage" => Some(Self::HostMembershipsManage),
             "host.servers.remove" => Some(Self::HostServersRemove),
             "host.presets.manage" => Some(Self::HostPresetsManage),
+            "host.updates.manage" => Some(Self::HostUpdatesManage),
             "lifecycle.enable" => Some(Self::LifecycleEnable),
             "public.info" => Some(Self::PublicInfo),
             "pack.download" => Some(Self::PackDownload),
@@ -341,6 +345,7 @@ impl Capability {
                 | Self::HostMembershipsManage
                 | Self::HostServersRemove
                 | Self::HostPresetsManage
+                | Self::HostUpdatesManage
                 | Self::DevicesRevoke
                 | Self::AccessSourcesManage
                 | Self::OwnerRecovery

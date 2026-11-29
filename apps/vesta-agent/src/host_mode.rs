@@ -314,6 +314,39 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         .await
         .map_err(|_| "host_local_unavailable")?;
     let snap = state.snapshot().map_err(|_| "host_state_unavailable")?;
+    // If launched by `vesta-updater` for a readiness trial, emit the verified receipt
+    // proving HostState, HostIdentity, TLS binding, and live supervisor reattachment.
+    if let (Some(trial_file), Some(trial_token)) = (
+        std::env::var_os("VESTA_UPDATE_TRIAL_FILE"),
+        std::env::var("VESTA_UPDATE_TRIAL_TOKEN").ok(),
+    ) {
+        let reattached_supervisors = router
+            .live_supervisions()
+            .into_iter()
+            .filter_map(|info| {
+                info.generation_id
+                    .map(|generation_id| vesta_update::ReattachedSupervisor {
+                        server_id: info.server_id.to_string(),
+                        generation_id,
+                        supervisor_version: info.supervisor_version,
+                    })
+            })
+            .collect();
+        let receipt = vesta_update::TrialReceipt {
+            token: trial_token,
+            version: vesta_supervisor::RELEASE_VERSION.to_owned(),
+            host_id: snap.host_id.to_string(),
+            host_identity_ok: transport.tls_fingerprint().is_ok(),
+            reattached_supervisors,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&receipt) {
+            let target = PathBuf::from(trial_file);
+            let tmp = target.with_extension("tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &target);
+            }
+        }
+    }
     println!("Vesta Server is running on {}", transport.local_addr());
     let claim_state = || {
         if state

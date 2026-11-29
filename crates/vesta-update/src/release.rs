@@ -408,12 +408,19 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         "vesta-agent.exe",
         "vesta-supervisor.exe",
         "vesta.exe",
+        "vesta-updater.exe",
     ];
     #[cfg(not(target_os = "windows"))]
-    let expected = ["vesta-setup", "vesta-agent", "vesta-supervisor", "vesta"];
-    // Existing signed three-component bundles remain valid; new bundles may
-    // add only the exact short CLI executable, covered by the same signature.
-    if !matches!(manifest.files.len(), 3 | 4)
+    let expected = [
+        "vesta-setup",
+        "vesta-agent",
+        "vesta-supervisor",
+        "vesta",
+        "vesta-updater",
+    ];
+    // Existing signed three- and four-component bundles remain valid; new bundles may
+    // add the exact `vesta-updater` executable, covered by the same signature.
+    if !matches!(manifest.files.len(), 3 | 4 | 5)
         || manifest
             .files
             .iter()
