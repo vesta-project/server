@@ -687,7 +687,7 @@ fn player_list_is_refused_while_supervisor_output_is_unmirrored() {
 
 #[test]
 fn retained_client_handles_cannot_exhaust_the_endpoint() {
-    use std::io::{Read, Write as _};
+    use std::io::Write as _;
     let fixture = Fixture::new();
     let running = Running::start(&fixture);
     let endpoint = native::endpoint(
@@ -720,8 +720,17 @@ fn retained_client_handles_cannot_exhaust_the_endpoint() {
             }
         };
         pipe.write_all(&hello).unwrap();
-        let mut length = [0; 4];
-        pipe.read_exact(&mut length).unwrap();
+        #[cfg(windows)]
+        thread::sleep(Duration::from_millis(50));
+        let reply = vesta_supervisor::wire::read_blocking(
+            &mut pipe,
+            vesta_supervisor::wire::MAX_RESPONSE_FRAME,
+        )
+        .unwrap();
+        assert!(matches!(
+            vesta_supervisor::wire::decode_response(&reply).unwrap(),
+            Reply::Hello(_)
+        ));
         retained.push(pipe);
     }
     let raw = SupervisorClient::new(&fixture.state).unwrap();

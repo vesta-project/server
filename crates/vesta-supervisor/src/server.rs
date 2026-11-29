@@ -564,8 +564,8 @@ async fn serve(
         let pool = listener.pool();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle(&mut stream, core, shutdown).await;
-            pool.recycle(stream).await;
+            let replied = handle(&mut stream, core, shutdown).await.is_ok();
+            pool.recycle(stream, replied).await;
         });
     };
     let _ = shutdown.send(true);
@@ -1482,18 +1482,24 @@ pub(crate) fn stream(stderr: bool) -> ConsoleStream {
 mod endpoint {
     use super::MAX_CONNECTIONS;
     use crate::Result;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
     use tokio::net::windows::named_pipe::NamedPipeServer;
 
     /// Connected requests plus one listening instance. The OS enforces this limit.
     const MAX_INSTANCES: usize = MAX_CONNECTIONS + 1;
 
-    /// A finished request disconnects its instance before closing it, which detaches
-    /// any client end the caller retained, so retained client handles cannot hold
-    /// instances and exhaust the limit.
     #[derive(Clone)]
     pub(super) struct Pool;
     impl Pool {
-        pub(super) async fn recycle(&self, instance: NamedPipeServer) {
+        pub(super) async fn recycle(&self, mut instance: NamedPipeServer, replied: bool) {
+            if replied {
+                // DisconnectNamedPipe discards unread reply bytes. Give the client
+                // time to read and close, then release the instance even if it lingers.
+                let mut extra = [0; 1];
+                let _ = tokio::time::timeout(Duration::from_millis(500), instance.read(&mut extra))
+                    .await;
+            }
             let _ = instance.disconnect();
             drop(instance);
         }
@@ -1549,7 +1555,7 @@ mod endpoint {
     #[derive(Clone)]
     pub(super) struct Pool;
     impl Pool {
-        pub(super) async fn recycle(&self, stream: UnixStream) {
+        pub(super) async fn recycle(&self, stream: UnixStream, _replied: bool) {
             drop(stream);
         }
     }
@@ -1644,7 +1650,7 @@ mod endpoint {
     #[derive(Clone)]
     pub(super) struct Pool;
     impl Pool {
-        pub(super) async fn recycle(&self, _stream: tokio::io::DuplexStream) {}
+        pub(super) async fn recycle(&self, _stream: tokio::io::DuplexStream, _replied: bool) {}
     }
     pub(super) struct Listener;
     impl Listener {
