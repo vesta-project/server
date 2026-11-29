@@ -152,7 +152,7 @@ impl HostRouter {
     }
     /// Close machine job admission before transport drain. Late installs may
     /// finish their current safe phase but cannot create/start another worker.
-    pub fn request_system_shutdown(&self) {
+    pub fn request_shutdown(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
         if let Some(jobs) = self.imports() {
@@ -160,16 +160,14 @@ impl HostRouter {
         }
         if let Ok(owned) = self.owned.lock() {
             for worker in owned.iter() {
-                if let Err(e) = worker.request_system_shutdown() {
-                    eprintln!("host_worker_shutdown_request_failed: {}", e.code());
-                }
+                worker.request_detach();
             }
         }
     }
-    pub fn advance_system_shutdown(&self) {
+    pub fn advance_shutdown(&self) {
         if let Ok(owned) = self.owned.try_lock() {
             for worker in owned.iter() {
-                worker.advance_system_shutdown();
+                worker.advance_detach();
             }
         }
     }
@@ -240,7 +238,7 @@ impl HostRouter {
         let worker = self.worker_factory(server_id)?(server_id, false)?;
         let handle = worker.handle();
         if self.is_stopping() || self.imports().is_some_and(ImportJobs::is_stopping) {
-            let _ = worker.request_system_shutdown();
+            worker.request_detach();
             owned.push(worker);
             return Err(JobError("host_stopping"));
         }

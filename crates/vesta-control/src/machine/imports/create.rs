@@ -997,6 +997,7 @@ impl ImportJobs {
             "pack": pack,
             "pack-access": {"mode": "minecraft"},
             "listener": {"mode": "disabled"},
+            "process": {"supervision": "separate"},
         });
         let host_toml = crate::onboarding::provisioning::host_document_toml(value, &dir)
             .map_err(|_| Outcome::Failed("install_failed"))?;

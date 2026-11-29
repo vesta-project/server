@@ -39,15 +39,21 @@ pub(crate) fn projection(host: &NetworkHost) -> Result<Value, Box<Reply>> {
             }),
         ),
     };
+    let version = runtime
+        .supervisor_version()
+        .map_err(|e| Box::new(operation_error(e)))?;
+    let supervisor_update_pending = runtime
+        .supervisor_update_pending()
+        .map_err(|e| Box::new(operation_error(e)))?;
     let supervisor = supervision.map(|h| {
-        json!({"orphan_running":h.orphan_running,"launch_unresolved":h.launch_unresolved,"observation_failed":h.observation_failed,"crash_restart_enabled":h.restart_enabled,"crash_loop":h.crash_loop,"restart_state_unsaved":h.restart_state_unsaved,"recent_crashes":h.recent_crashes,"restart_pending_ms":h.restart_pending_ms.map(|v| v.to_string())})
+        json!({"version":version,"orphan_running":h.orphan_running,"launch_unresolved":h.launch_unresolved,"observation_failed":h.observation_failed,"crash_restart_enabled":h.restart_enabled,"crash_loop":h.crash_loop,"restart_state_unsaved":h.restart_state_unsaved,"recent_crashes":h.recent_crashes,"restart_pending_ms":h.restart_pending_ms.map(|v| v.to_string())})
     });
     let lifecycle = match host.sleep().public_state(runtime) {
         Ok(v) => v,
         Err(code) => return Err(Box::new(error(StatusCode::SERVICE_UNAVAILABLE, code))),
     };
     Ok(
-        json!({"state":phase,"lifecycle":lifecycle,"sleep_available":host.sleep().available(),"on_agent_start":match host.sleep().on_agent_start_explicit(host.configuration().on_agent_start_explicit()).map_err(|code| Box::new(error(StatusCode::SERVICE_UNAVAILABLE,code)))? { Some(vesta_control::config::OnAgentStart::StayStopped) => "stay_stopped", Some(vesta_control::config::OnAgentStart::Sleep) => "sleep", Some(vesta_control::config::OnAgentStart::Start) => "start", None => "restore_previous" },"sleep_blocker":host.sleep().sleep_blocker().map_err(|code| Box::new(error(StatusCode::SERVICE_UNAVAILABLE, code)))?,"generation":snapshot.generation.map(GenerationId::to_hex),"player_count":count.map(|v| v.0),"player_count_known":count.is_some(),"player_roster_revision":runtime.player_roster_revision(snapshot.generation).map(|v| v.to_string()),"player_count_observed_at_ms":count.map(|v| v.1),"uptime_seconds":uptime.map(|v| v.to_string()),"supervision":if supervision.is_some() {"separate"} else {"in_process"},"supervisor":supervisor,"readiness":ready_state,"readiness_reason":ready_reason,"readiness_evidence":if readiness.probed {"log_and_probe"} else {"log_only"}}),
+        json!({"state":phase,"lifecycle":lifecycle,"sleep_available":host.sleep().available(),"on_agent_start":match host.sleep().on_agent_start_explicit(host.configuration().on_agent_start_explicit()).map_err(|code| Box::new(error(StatusCode::SERVICE_UNAVAILABLE,code)))? { Some(vesta_control::config::OnAgentStart::StayStopped) => "stay_stopped", Some(vesta_control::config::OnAgentStart::Sleep) => "sleep", Some(vesta_control::config::OnAgentStart::Start) => "start", None => "restore_previous" },"sleep_blocker":host.sleep().sleep_blocker().map_err(|code| Box::new(error(StatusCode::SERVICE_UNAVAILABLE, code)))?,"generation":snapshot.generation.map(GenerationId::to_hex),"player_count":count.map(|v| v.0),"player_count_known":count.is_some(),"player_roster_revision":runtime.player_roster_revision(snapshot.generation).map(|v| v.to_string()),"player_count_observed_at_ms":count.map(|v| v.1),"uptime_seconds":uptime.map(|v| v.to_string()),"supervision":if supervision.is_some() {"separate"} else {"in_process"},"supervisor":supervisor,"supervisor_update_pending":supervisor_update_pending,"readiness":ready_state,"readiness_reason":ready_reason,"readiness_evidence":if readiness.probed {"log_and_probe"} else {"log_only"}}),
     )
 }
 pub(crate) fn tag(data: &Value) -> String {

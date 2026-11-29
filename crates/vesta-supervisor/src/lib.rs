@@ -37,6 +37,12 @@ pub use remote::RemoteProcess;
 pub use restart::RestartPolicy;
 pub use server::{SupervisorConfig, run, run_with_shutdown};
 
+/// Server release builds embed the signed bundle's version at compile time.
+pub const RELEASE_VERSION: &str = match option_env!("VESTA_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 const READY_WAIT: Duration = Duration::from_secs(10);
 
 /// SHA-256 over the launch definition bytes and the resolution context that gives
@@ -55,7 +61,11 @@ pub fn launch_identity(parts: &[&[u8]]) -> String {
 
 /// Ask a running supervisor for its identity. `Ok(None)` means none is running.
 pub fn probe(client: &SupervisorClient) -> Result<Option<wire::Hello>> {
-    match client.call(wire::Op::Hello, Duration::from_secs(2)) {
+    let mut reply = client.call(wire::Op::Status, Duration::from_secs(2));
+    if matches!(&reply, Ok(wire::Reply::Refused { code }) if code == "supervisor_invalid_request") {
+        reply = client.call(wire::Op::Hello, Duration::from_secs(2));
+    }
+    match reply {
         Ok(wire::Reply::Hello(hello)) => Ok(Some(*hello)),
         Err(client::NOT_RUNNING) => Ok(None),
         Ok(_) => Err("supervisor_invalid_response"),
@@ -113,8 +123,20 @@ pub fn spawn_detached(
     #[cfg(unix)]
     let mut child = {
         use std::os::unix::process::CommandExt;
-        // Unix process groups are not killed with the parent; no job containment applies.
         let _ = containment;
+        #[cfg(target_os = "linux")]
+        #[allow(unsafe_code)]
+        // SAFETY: setsid is async-signal-safe and does not access parent memory.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
         command.process_group(0);
         command.spawn().map_err(|_| "supervisor_spawn_failed")?
     };

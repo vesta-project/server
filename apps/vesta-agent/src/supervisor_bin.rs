@@ -7,10 +7,13 @@ use std::{path::PathBuf, process::ExitCode};
 use vesta_control::{config::HostConfiguration, host::supervised_launch};
 use vesta_supervisor::SupervisorConfig;
 
-const USAGE: &str = "Usage: vesta-supervisor --host <host.toml> --base <directory>";
+const USAGE: &str = "Usage: vesta-supervisor [--managed] --host <host.toml> --base <directory>";
 
-fn arguments() -> Option<(PathBuf, PathBuf)> {
-    let mut args = std::env::args_os().skip(1);
+fn arguments() -> Option<(PathBuf, PathBuf, bool)> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let managed = args
+        .next_if_eq(&std::ffi::OsString::from("--managed"))
+        .is_some();
     let (mut host, mut base) = (None, None);
     while let Some(flag) = args.next() {
         let value = PathBuf::from(args.next()?);
@@ -20,7 +23,7 @@ fn arguments() -> Option<(PathBuf, PathBuf)> {
             _ => return None,
         }
     }
-    Some((host?, base?))
+    Some((host?, base?, managed))
 }
 
 fn main() -> ExitCode {
@@ -34,11 +37,16 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    let Some((host, base)) = arguments() else {
+    let Some((host, base, managed)) = arguments() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let launch = match HostConfiguration::load_file(&host, &base)
+    let config = if managed {
+        HostConfiguration::load_managed_file(&host, &base)
+    } else {
+        HostConfiguration::load_file(&host, &base)
+    };
+    let launch = match config
         .map_err(|e| e.code())
         .and_then(|config| supervised_launch(&config).map_err(|e| e.code()))
     {

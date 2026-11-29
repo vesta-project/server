@@ -75,6 +75,7 @@ struct DriverState {
     // This is the kernel's exact shared stopping flag, not a delayed mirror.
     stopping: Arc<AtomicBool>,
     system_shutdown: AtomicBool,
+    detaching: AtomicBool,
     system_admission_closed: AtomicBool,
     queue_pending: AtomicBool,
     wake: Arc<WorkWake>,
@@ -144,6 +145,7 @@ impl DriverState {
             Arc::new(Self {
                 stopping,
                 system_shutdown: AtomicBool::new(false),
+                detaching: AtomicBool::new(false),
                 system_admission_closed: AtomicBool::new(false),
                 queue_pending: AtomicBool::new(true),
                 wake: Arc::default(),
@@ -215,10 +217,15 @@ pub enum LocalAction {
 }
 
 struct LocalRequest {
-    action: LocalAction,
-    replacement: Option<LaunchReplacement>,
+    command: LocalCommand,
     reply: mpsc::SyncSender<Result<(), &'static str>>,
 }
+enum LocalCommand {
+    Lifecycle(LocalAction),
+    ReplaceLaunch(LaunchReplacement),
+    EnsureSupervisor,
+}
+
 struct LaunchReplacement {
     launch: LaunchSpec,
     identity: String,
@@ -243,21 +250,12 @@ impl LocalRuntime {
         staged: String,
         hold_token: Option<String>,
     ) -> Result<(), &'static str> {
-        let (reply, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .try_send(LocalRequest {
-                action: LocalAction::Stop,
-                replacement: Some(LaunchReplacement {
-                    launch,
-                    identity,
-                    staged,
-                    hold_token,
-                }),
-                reply,
-            })
-            .map_err(|_| "local_runtime_busy")?;
-        self.wake.notify();
-        receiver.recv().map_err(|_| "local_runtime_unavailable")?
+        self.send(LocalCommand::ReplaceLaunch(LaunchReplacement {
+            launch,
+            identity,
+            staged,
+            hold_token,
+        }))
     }
     /// Same trusted local adapter as lifecycle commands; never exposed by RuntimeHandle.
     pub fn query_players(
@@ -281,13 +279,13 @@ impl LocalRuntime {
         self.shared.view.readiness()
     }
     pub fn request(&self, action: LocalAction) -> Result<(), &'static str> {
+        self.send(LocalCommand::Lifecycle(action))
+    }
+
+    fn send(&self, command: LocalCommand) -> Result<(), &'static str> {
         let (reply, receiver) = mpsc::sync_channel(1);
         self.sender
-            .try_send(LocalRequest {
-                action,
-                replacement: None,
-                reply,
-            })
+            .try_send(LocalRequest { command, reply })
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => "local_runtime_busy",
                 mpsc::TrySendError::Disconnected(_) => "local_runtime_unavailable",
@@ -315,10 +313,15 @@ impl fmt::Debug for OperationRuntime {
 #[derive(Clone)]
 pub struct RuntimeHandle {
     operations: Operations,
+    local: LocalRuntime,
     shared: Arc<DriverState>,
     start_block: super::game::StartGate,
 }
 impl RuntimeHandle {
+    pub(crate) fn ensure_supervisor(&self) -> Result<(), &'static str> {
+        self.local.send(LocalCommand::EnsureSupervisor)
+    }
+
     pub(crate) fn is_supervised(&self) -> bool {
         self.shared.view.is_supervised()
     }
@@ -513,6 +516,20 @@ impl RuntimeHandle {
     pub fn supervision(&self) -> OperationsResult<Option<vesta_supervisor::wire::Health>> {
         self.shared.view.supervision()
     }
+    pub fn supervisor_version(&self) -> OperationsResult<Option<String>> {
+        self.shared.view.supervisor_version()
+    }
+
+    pub fn supervisor_update_pending(&self) -> OperationsResult<bool> {
+        let running = self.game_snapshot()?.generation.is_some();
+        let orphan = self
+            .supervision()?
+            .is_some_and(|health| health.orphan_running);
+        Ok((running || orphan)
+            && self.is_supervised()
+            && self.supervisor_version()?.as_deref() != Some(vesta_supervisor::RELEASE_VERSION))
+    }
+
     /// Starting/ready/degraded evidence for the current generation.
     pub fn readiness(&self) -> OperationsResult<super::readiness::ReadinessView> {
         self.shared.view.readiness()
@@ -547,6 +564,7 @@ impl OperationRuntime {
     pub fn network_handle(&self) -> RuntimeHandle {
         RuntimeHandle {
             operations: self.operations.clone(),
+            local: self.local.clone(),
             shared: self.shared.clone(),
             start_block: self.start_block.clone(),
         }
@@ -712,6 +730,11 @@ impl OperationRuntime {
         self.shared.stop();
     }
 
+    pub(crate) fn allow_detach(&self) {
+        self.shared.detaching.store(true, Ordering::Release);
+        self.shared.wake.notify();
+    }
+
     pub fn request_system_shutdown(&self) {
         self.shared.system_shutdown.store(true, Ordering::Release);
         self.request_system_quiescence();
@@ -760,6 +783,13 @@ impl Drop for OperationRuntime {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AfterExit {
+    Complete,
+    Restart,
+    ReleaseSupervisor,
+}
+
 enum Active {
     CommandWrite {
         claim: Claim,
@@ -769,14 +799,14 @@ enum Active {
         claim: Claim,
         generation: GenerationId,
         receipt: GuardedInput<OperationError>,
-        restart: bool,
+        after_exit: AfterExit,
     },
     Exit {
         claim: Claim,
         generation: GenerationId,
         uncertain: Option<&'static str>,
         stop_deadline: Option<Instant>,
-        restart: bool,
+        after_exit: AfterExit,
     },
 }
 impl Active {
@@ -920,14 +950,17 @@ impl Driver {
                 {
                     Err("local_runtime_busy")
                 } else {
-                    match request.replacement {
-                        Some(replacement) => self.game.replace_stopped_launch(
-                            replacement.launch,
-                            replacement.identity,
-                            replacement.staged,
-                            replacement.hold_token,
-                        ),
-                        None => self.execute_local(request.action),
+                    match request.command {
+                        LocalCommand::ReplaceLaunch(replacement) => {
+                            self.game.replace_stopped_launch(
+                                replacement.launch,
+                                replacement.identity,
+                                replacement.staged,
+                                replacement.hold_token,
+                            )
+                        }
+                        LocalCommand::Lifecycle(action) => self.execute_local(action),
+                        LocalCommand::EnsureSupervisor => self.game.ensure_supervisor(),
                     }
                 };
                 let _ = request.reply.send(result);
@@ -963,8 +996,11 @@ impl Driver {
                     self.shared.error(error.code());
                     first_failure.get_or_insert(error);
                 }
+                let can_detach = !self.shared.system_admission_closed.load(Ordering::Acquire)
+                    || self.shared.detaching.load(Ordering::Acquire);
                 if !self.game.is_local()
-                    && !self.shared.system_admission_closed.load(Ordering::Acquire)
+                    && can_detach
+                    && !self.shared.system_shutdown.load(Ordering::Acquire)
                     && let Some(Active::Exit { claim, .. }) = self.active.take()
                 {
                     // The supervisor, not this agent, owns the game. Waiting for its
@@ -979,8 +1015,7 @@ impl Driver {
                     }
                 }
                 if self.active.is_none()
-                    && (!self.shared.system_admission_closed.load(Ordering::Acquire)
-                        || self.shared.system_shutdown.load(Ordering::Acquire))
+                    && (can_detach || self.shared.system_shutdown.load(Ordering::Acquire))
                     && !self.game.retains_native_child()
                     && self.system_stop.receipt.is_none()
                     && (!self.shared.system_shutdown.load(Ordering::Acquire)
@@ -1152,6 +1187,9 @@ impl Driver {
                 )
             })
             .map_err(|_| "local_outcome_uncertain")?;
+            if action == LocalAction::Stop {
+                self.game.release_idle_supervisor();
+            }
         }
         // Audit failures after an effect are explicitly uncertain, never a retry permit.
         let record = AuditRecord::of(
@@ -1282,7 +1320,7 @@ impl Driver {
                                 generation,
                                 uncertain: Some(RuntimeError::StartupUncertain.code()),
                                 stop_deadline: None,
-                                restart: false,
+                                after_exit: AfterExit::Complete,
                             });
                         } else {
                             self.owner.finish(
@@ -1313,7 +1351,11 @@ impl Driver {
                 expected_generation,
                 ..
             } => {
-                let restart = matches!(command, GameCommand::Restart { .. });
+                let after_exit = match command {
+                    GameCommand::Stop { .. } => AfterExit::ReleaseSupervisor,
+                    GameCommand::Restart { .. } => AfterExit::Restart,
+                    _ => AfterExit::Complete,
+                };
                 let sleep_cursor = match command {
                     GameCommand::Sleep {
                         expected_cursor, ..
@@ -1360,7 +1402,7 @@ impl Driver {
                             claim,
                             generation: expected_generation,
                             receipt,
-                            restart,
+                            after_exit,
                         })
                     }
                     Err(error) => {
@@ -1409,7 +1451,7 @@ impl Driver {
                             generation: expected_generation,
                             uncertain: None,
                             stop_deadline: None,
-                            restart: false,
+                            after_exit: AfterExit::Complete,
                         })
                     }
                     Err(GuardedError::Guard(error)) => self.refused(claim, error)?,
@@ -1422,7 +1464,7 @@ impl Driver {
                                 generation: expected_generation,
                                 uncertain: Some(error.code()),
                                 stop_deadline: None,
-                                restart: false,
+                                after_exit: AfterExit::Complete,
                             });
                         } else if effect_marked && error == RuntimeError::ThreadFailed {
                             // A supervised kill was sent but its reply was lost; the game
@@ -1466,14 +1508,14 @@ impl Driver {
                 claim,
                 generation,
                 mut receipt,
-                restart,
+                after_exit,
             } => match receipt.try_result() {
                 None => {
                     self.active = Some(Active::StopWrite {
                         claim,
                         generation,
                         receipt,
-                        restart,
+                        after_exit,
                     });
                 }
                 Some(Ok(())) => {
@@ -1488,7 +1530,7 @@ impl Driver {
                         claim,
                         generation,
                         uncertain,
-                        restart,
+                        after_exit,
                         stop_deadline: if uncertain.is_none() {
                             Instant::now().checked_add(self.stop_wait)
                         } else {
@@ -1515,7 +1557,7 @@ impl Driver {
                         generation,
                         uncertain: Some(error.code()),
                         stop_deadline: None,
-                        restart: false,
+                        after_exit: AfterExit::Complete,
                     });
                 }
             },
@@ -1524,7 +1566,7 @@ impl Driver {
                 generation,
                 uncertain,
                 stop_deadline,
-                restart,
+                after_exit,
             } => {
                 let uncertain = self
                     .observation_uncertain
@@ -1559,7 +1601,7 @@ impl Driver {
                             generation,
                             uncertain,
                             stop_deadline,
-                            restart,
+                            after_exit,
                         });
                     }
                 } else if snapshot
@@ -1569,7 +1611,7 @@ impl Driver {
                     if let Some(code) = uncertain {
                         self.owner
                             .finish(claim, FinishOutcome::Uncertain { code })?;
-                    } else if restart {
+                    } else if matches!(after_exit, AfterExit::Restart) {
                         let result = self
                             .game
                             .start(|revision| self.owner.continue_restart(&claim, revision));
@@ -1587,6 +1629,9 @@ impl Driver {
                         publication?;
                     } else {
                         self.succeeded(claim, generation)?;
+                        if matches!(after_exit, AfterExit::ReleaseSupervisor) {
+                            self.game.release_idle_supervisor();
+                        }
                     }
                 } else {
                     self.owner.finish(

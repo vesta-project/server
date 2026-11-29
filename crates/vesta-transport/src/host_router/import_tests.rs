@@ -261,7 +261,12 @@ impl Host {
         let factory = jobs.clone();
         let mut router = HostRouter::new(identity, "Test machine".into(), folders)
             .with_startup_worker_factory(jobs, move |id, boot| {
-                factory.open_worker(id, Arc::new(vesta_state::SystemClock), boot)
+                factory.open_worker(
+                    id,
+                    Arc::new(vesta_state::SystemClock),
+                    boot,
+                    vesta_control::worker::open_test_supervisor,
+                )
             })
             .with_create_catalogue(catalogue.unwrap_or_else(|| Arc::new(FakeCatalogue)));
         if let Some(creator) = creator {

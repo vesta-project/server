@@ -42,6 +42,9 @@ impl StoppedGuard {
         let block = runtime.block_starts();
         let supervised = runtime.is_supervised();
         let (supervisor, renewer) = if supervised {
+            runtime
+                .ensure_supervisor()
+                .map_err(|_| FileError::Unavailable)?;
             let client = vesta_supervisor::SupervisorClient::new(state)
                 .map_err(|_| FileError::Unavailable)?;
             let token = vesta_supervisor::save::hold(&client, LEASE)

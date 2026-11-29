@@ -151,8 +151,8 @@ mod tests {
         for needle in [
             "User=vesta",
             "KillSignal=SIGTERM",
-            "KillMode=mixed",
-            "SendSIGKILL=yes",
+            "KillMode=process",
+            "SendSIGKILL=no",
             "TimeoutStopSec=90",
             "host /var/lib/vesta/host.toml",
             "WantedBy=multi-user.target",

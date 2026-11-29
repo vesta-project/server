@@ -234,6 +234,9 @@ pub enum BackupEvent {
     },
 }
 
+pub type SupervisorAvailability =
+    Box<dyn Fn() -> std::result::Result<(), &'static str> + Send + Sync>;
+
 /// Facts the service needs from the rest of the host, supplied by composition.
 pub struct Environment {
     /// Affirmative lifecycle facts: `Ok(None)` only when the game is known stopped
@@ -242,6 +245,8 @@ pub struct Environment {
         Box<dyn Fn() -> std::result::Result<Option<GenerationId>, &'static str> + Send + Sync>,
     /// Present only in separate-supervision mode; online backups require it.
     pub supervisor: Option<vesta_supervisor::SupervisorClient>,
+    /// Reopen a supervisor released by Stop before taking a maintenance hold.
+    pub ensure_supervisor: Option<SupervisorAvailability>,
     /// The runtime's start gate, blocked while a stopped backup reads.
     pub start_gate: StartGate,
     pub events: Box<dyn Fn(BackupEvent) + Send + Sync>,
@@ -1058,6 +1063,9 @@ impl Inner {
         let block = self.env.start_gate.block();
         let hold = match &self.env.supervisor {
             Some(client) => {
+                if let Some(ensure) = &self.env.ensure_supervisor {
+                    ensure().map_err(|_| "backup_requires_stopped_server")?;
+                }
                 let token = vesta_supervisor::save::hold(client, LEASE)
                     .map_err(|_| "backup_requires_stopped_server")?;
                 let renew_token = token.clone();

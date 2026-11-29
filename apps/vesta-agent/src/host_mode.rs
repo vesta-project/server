@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 use vesta_control::{
-    config::{HostConfiguration, Supervision, TlsListener},
+    config::{HostConfiguration, TlsListener},
     machine::{
         HostState,
         imports::{
@@ -119,7 +119,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         .as_ref()
         .map(|p| {
             let source = path(p);
-            HostConfiguration::load_file(&source, source.parent().unwrap_or(base))
+            HostConfiguration::load_managed_file(&source, source.parent().unwrap_or(base))
         })
         .transpose()
         .map_err(|_| "host_worker_config_invalid")?;
@@ -230,14 +230,20 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
     let factory = (jobs.clone(), clock.clone());
     let mut router = HostRouter::new(identity.clone(), config.name.clone(), folders)
         .with_startup_worker_factory(jobs.clone(), move |id, boot| {
-            factory.0.open_worker(id, factory.1.clone(), boot)
+            factory.0.open_worker(
+                id,
+                factory.1.clone(),
+                boot,
+                crate::supervision::open_managed,
+            )
         })
         .with_storage_java_cache(java_root.clone())
         .with_create_installer(Arc::new(
             vesta_control::machine::creates::LiveCreateInstaller::new(
                 java_root,
                 jobs.servers_root().to_owned(),
-            ),
+            )
+            .with_supervisor(crate::supervision::open_managed),
         ));
     let entries = state
         .snapshot()
@@ -250,37 +256,22 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
     // Managed and explicitly configured servers share the Host worker registry,
     // including the enablement and shutdown paths.
     let imported = |id| jobs.server_dir(id).join("host.toml").is_file();
-    let supervisor_release = Arc::new(std::sync::Mutex::new(None));
     if let Some((entry, _)) = entries.iter().find(|(entry, _)| !imported(entry.server_id)) {
         let worker_source = config.worker_config.as_ref().map(|p| path(p));
         let worker_base = base.to_path_buf();
         let clock = clock.clone();
         let state = state.clone();
-        let release = supervisor_release.clone();
         router = router.with_configured_worker(entry.server_id, move |id, boot| {
             use vesta_control::machine::{imports::jobs::JobError, startup::StartupMode};
             let worker_source = worker_source
                 .as_ref()
                 .ok_or(JobError("host_worker_config_required"))?;
-            let config = HostConfiguration::load_file(worker_source, &worker_base)
-                .map_err(|_| JobError("host_worker_config_invalid"))?;
-            let remote = if config.supervision() == Supervision::Separate {
-                let mut release = release
-                    .lock()
-                    .map_err(|_| JobError("host_supervisor_unavailable"))?;
-                let attached = crate::supervision::attach(
-                    &config,
-                    worker_source,
-                    worker_source.parent().unwrap_or(&worker_base),
-                )
-                .map_err(|_| JobError("host_supervisor_unavailable"))?;
-                if release.is_none() {
-                    *release = Some(crate::supervision::Release::new(attached.state));
-                }
-                Some(attached.remote)
-            } else {
-                None
-            };
+            let config = HostConfiguration::load_managed_file(
+                worker_source,
+                worker_source.parent().unwrap_or(&worker_base),
+            )
+            .map_err(|_| JobError("host_worker_config_invalid"))?;
+            let remote = crate::supervision::open_managed(&config).map_err(JobError)?;
             let startup = if boot {
                 state
                     .startup_settings(id)?
@@ -291,7 +282,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
             Worker::open_with_policy(
                 config,
                 clock.clone(),
-                remote,
+                Some(remote),
                 state.worker_policy(id)?,
                 startup,
             )
@@ -374,7 +365,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
     eprintln!("host_shutdown_started");
     // Quiesce all owners before any listener/job wait; a stuck job on one
     // server must not postpone the shutdown signal to every other server.
-    router.request_system_shutdown();
+    router.request_shutdown();
     if let Some(ad) = discovery {
         let _ = ad.shutdown();
     }
@@ -384,12 +375,12 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
     let mut clean = loop {
         tokio::select! {
             result=&mut local_shutdown=>break result.is_ok(),
-            _=progress.tick()=>{router.advance_system_shutdown();}
+            _=progress.tick()=>{router.advance_shutdown();}
         }
     };
     let mut transport = Some(transport);
     while let Some(current) = transport.take() {
-        router.advance_system_shutdown();
+        router.advance_shutdown();
         match current.shutdown(watchdog.remaining().min(Duration::from_millis(25))) {
             Ok(TransportShutdown::Complete) => (),
             Ok(TransportShutdown::TimedOut(owner)) => transport = Some(owner),
@@ -404,7 +395,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
     // Async requests/cache writers and import jobs retain state access until
     // transport/job drain. Only then can a worker close its database.
     while !router.shutdown_jobs_complete() {
-        router.advance_system_shutdown();
+        router.advance_shutdown();
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let mut owners: std::collections::VecDeque<_> =
@@ -413,7 +404,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         let count = owners.len();
         for _ in 0..count {
             let current = owners.pop_front().expect("owned worker");
-            match current.shutdown_system(Duration::ZERO) {
+            match current.shutdown_detached(Duration::ZERO) {
                 Ok(WorkerShutdown::Complete) => (),
                 Ok(WorkerShutdown::TimedOut(owner)) => owners.push_back(*owner),
                 Err(error) => {
@@ -425,13 +416,6 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         if !owners.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }
-    if let Some(release) = supervisor_release
-        .lock()
-        .expect("supervisor release")
-        .take()
-    {
-        release.finish();
     }
     signals.complete();
     watchdog.finish();

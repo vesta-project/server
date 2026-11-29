@@ -680,6 +680,10 @@ impl HostConfiguration {
     /// separate `validate_host_paths`; callers cannot get a prepared database here.
     /// An explicit source path is required even when bytes were supplied directly.
     pub fn parse_toml(bytes: &[u8], base: &Path, source: &Path) -> Result<Self> {
+        Self::parse_document(bytes, base, source, false)
+    }
+
+    fn parse_document(bytes: &[u8], base: &Path, source: &Path, managed: bool) -> Result<Self> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(ConfigError::DocumentTooLarge);
         }
@@ -915,8 +919,16 @@ impl HostConfiguration {
             })
             .transpose()?
             .unwrap_or_default();
-        let (supervision, restart) = match document.process {
-            None => (Supervision::default(), None),
+        let supervision = if managed {
+            Supervision::Separate
+        } else {
+            document
+                .process
+                .as_ref()
+                .map_or(Supervision::default(), |p| p.0.supervision)
+        };
+        let restart = match document.process {
+            None => None,
             Some(Table(process)) => {
                 let restart = process.restart.map(|Table(restart)| RestartSettings {
                     crash_limit: restart.crash_limit.unwrap_or(3),
@@ -926,10 +938,10 @@ impl HostConfiguration {
                 });
                 // Without a separate supervisor, an agent restart would also end the
                 // game; automatic crash restart is only offered where it is owned.
-                if restart.is_some() && process.supervision != Supervision::Separate {
+                if restart.is_some() && supervision != Supervision::Separate {
                     return Err(ConfigError::InvalidDocument);
                 }
-                (process.supervision, restart)
+                restart
             }
         };
         let mut path_bytes = 0usize;
@@ -1025,11 +1037,20 @@ impl HostConfiguration {
     /// linked, oversized or malformed files never produce legacy defaults.
     /// The helper checks ancestors/leaf/held handle; it is not race-free confinement.
     pub fn load_file(source: &Path, base: &Path) -> Result<Self> {
+        Self::load_document(source, base, false)
+    }
+
+    /// Host-managed instances always use a separate process owner.
+    pub fn load_managed_file(source: &Path, base: &Path) -> Result<Self> {
+        Self::load_document(source, base, true)
+    }
+
+    fn load_document(source: &Path, base: &Path, managed: bool) -> Result<Self> {
         check_absolute(base)?;
         let source = resolve_native(base, source)?;
         let bytes =
             files::read_local_document(&source, MAX_CONFIG_BYTES).map_err(document_error)?;
-        Self::parse_toml(&bytes, base, &source)
+        Self::parse_document(&bytes, base, &source, managed)
     }
 
     /// Observe native aliases before any state preparation/creation. State must be

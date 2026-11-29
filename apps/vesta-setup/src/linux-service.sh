@@ -17,8 +17,8 @@ ExecStart=/usr/local/lib/vesta/vesta-agent host $root/host.toml
 Restart=on-failure
 RestartSec=3
 KillSignal=SIGTERM
-KillMode=mixed
-SendSIGKILL=yes
+KillMode=process
+SendSIGKILL=no
 TimeoutStopSec=90
 UMask=0077
 NoNewPrivileges=true
@@ -100,8 +100,31 @@ root=$(realpath -m -- "$root")
 if [[ $mode == uninstall ]]; then
  [[ $removal == --keep-data || $removal == --remove-data ]] || fail 'Choose uninstall --keep-data or --remove-data explicitly.'
  [[ $(cat /usr/local/lib/vesta/data-root 2>/dev/null) == "$root" ]] || fail 'This directory is not the installed Vesta Server.'
- if [[ -f /etc/systemd/system/vesta.service && -d /run/systemd/system ]]; then systemctl disable --now vesta.service; fi
- pkill -TERM -u vesta -x vesta-agent 2>/dev/null || true
+ # Host shutdown leaves live supervisors untouched. Complete the stop before
+ # checking ownership, and restore the service if uninstall is refused.
+ was_running=false
+ if [[ -f /etc/systemd/system/vesta.service && -d /run/systemd/system ]] && systemctl is-active --quiet vesta.service; then
+  was_running=true
+  systemctl stop vesta.service
+ fi
+ uninstall_refused() {
+  if [[ $was_running == true ]]; then systemctl start vesta.service || true; fi
+  fail "$*"
+ }
+ # Linux comm names are truncated to 15 bytes.
+ for process in vesta-agent vesta-superviso; do
+  if pgrep -u vesta -x "$process" >/dev/null; then
+   uninstall_refused 'Stop all managed servers and manually started Agents before uninstalling.'
+  elif [[ $? != 1 ]]; then
+   uninstall_refused 'Unable to verify that all Vesta processes have exited.'
+  fi
+ done
+ if [[ -d $root ]]; then
+  busy_record=$(find "$root" -type f \( -path '*/supervisor/generation.json' -o -path '*/supervisor/launch-intent.json' \) -print -quit) ||
+   uninstall_refused 'Unable to check supervisor records.'
+  [[ -z $busy_record ]] || uninstall_refused 'Resolve the recorded game generation in Vesta before uninstalling.'
+ fi
+ if [[ -f /etc/systemd/system/vesta.service && -d /run/systemd/system ]]; then systemctl disable vesta.service; fi
  rm -f /etc/systemd/system/vesta.service /usr/local/bin/vesta
  rm -rf /usr/local/lib/vesta
  [[ ! -d /run/systemd/system ]] || systemctl daemon-reload

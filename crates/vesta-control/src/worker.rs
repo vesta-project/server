@@ -196,6 +196,10 @@ pub trait ServerWorker: Send + Sync {
         Default::default()
     }
 }
+/// Open a separate process owner from a trusted, managed configuration.
+pub type SupervisorOpener =
+    fn(&HostConfiguration) -> vesta_supervisor::Result<vesta_supervisor::RemoteProcess>;
+
 impl Worker {
     pub fn open(
         config: HostConfiguration,
@@ -335,6 +339,22 @@ impl Worker {
 
     pub fn request_system_shutdown(&self) -> Result<(), HostError> {
         self.host.request_system_shutdown()
+    }
+    pub fn request_detach(&self) {
+        self.host.request_detach();
+    }
+    pub fn advance_detach(&self) {
+        self.host.advance_detach();
+    }
+    pub fn shutdown_detached(self, timeout: Duration) -> Result<WorkerShutdown, HostError> {
+        let Self { host, handle } = self;
+        match host.shutdown_detached(timeout)? {
+            HostShutdown::Complete => Ok(WorkerShutdown::Complete),
+            HostShutdown::TimedOut(host) => Ok(WorkerShutdown::TimedOut(Box::new(Self {
+                host: *host,
+                handle,
+            }))),
+        }
     }
     pub fn advance_system_shutdown(&self) -> bool {
         self.host.advance_system_shutdown()
@@ -515,5 +535,69 @@ impl TrustedAuthorization {
             return Err(ManagementError::Forbidden);
         }
         Ok(subject)
+    }
+}
+
+/// Tests in dependent crates have no Agent binary. Run the same supervisor IPC
+/// against their disposable state, with an independently driven listener.
+#[cfg(any(test, feature = "test-support"))]
+pub fn open_test_supervisor(
+    config: &HostConfiguration,
+) -> vesta_supervisor::Result<vesta_supervisor::RemoteProcess> {
+    let launch = crate::host::supervised_launch(config).map_err(|error| error.code())?;
+    launch
+        .state
+        .prepare()
+        .map_err(|_| "supervisor_state_unavailable")?;
+    let client = Arc::new(vesta_supervisor::SupervisorClient::new(&launch.state)?);
+    let hello = match vesta_supervisor::probe(&client)? {
+        Some(hello) => hello,
+        None => spawn_test_supervisor(config, &client)?,
+    };
+    let mut remote =
+        vesta_supervisor::RemoteProcess::attach_status(client, launch.identity, hello)?;
+    let config = config.clone();
+    remote.manage_lifetime(move |client| spawn_test_supervisor(&config, client));
+    Ok(remote)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn spawn_test_supervisor(
+    config: &HostConfiguration,
+    client: &vesta_supervisor::SupervisorClient,
+) -> vesta_supervisor::Result<vesta_supervisor::wire::Hello> {
+    let launch = crate::host::supervised_launch(config).map_err(|error| error.code())?;
+    let config = vesta_supervisor::SupervisorConfig {
+        state: launch.state,
+        launch: launch.spec,
+        launch_identity: launch.identity,
+        restart: launch.restart,
+    };
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(vesta_supervisor::run_with_shutdown(
+                config,
+                std::future::pending(),
+            ))
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(hello) = vesta_supervisor::probe(client)? {
+            return Ok(hello);
+        }
+        if thread.is_finished() {
+            return Err(thread
+                .join()
+                .unwrap()
+                .err()
+                .unwrap_or("supervisor_exited_during_start"));
+        }
+        if std::time::Instant::now() >= until {
+            return Err("supervisor_start_timed_out");
+        }
     }
 }

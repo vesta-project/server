@@ -81,16 +81,18 @@ pub fn process_state(pid: u32) -> ProcessState {
 #[cfg(target_os = "linux")]
 pub fn process_state(pid: u32) -> ProcessState {
     // Field 22 (starttime) after the parenthesised command name; zombies have exited.
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ProcessState::Gone,
         Err(_) => return ProcessState::Unknown,
     };
-    let parsed = stat.rfind(')').and_then(|end| {
-        let mut fields = stat[end + 1..].split_whitespace();
+    let parsed = stat.iter().rposition(|&byte| byte == b')').and_then(|end| {
+        let mut fields = std::str::from_utf8(&stat[end + 1..])
+            .ok()?
+            .split_whitespace();
         let state = fields.next()?;
         let start = fields.nth(18)?.parse::<u64>().ok()?;
-        Some((state == "Z", start))
+        Some((matches!(state, "Z" | "X"), start))
     });
     match parsed {
         Some((true, _)) => ProcessState::Gone,
@@ -170,12 +172,15 @@ pub async fn connect(endpoint: &Path) -> Result<Stream> {
     let socket = std::fs::symlink_metadata(endpoint).map_err(|_| "supervisor_not_running")?;
     if !socket.file_type().is_socket()
         || socket.uid() != linux_uid()
-        || socket.permissions().mode() & 0o077 != 0
         || !directory.is_dir()
         || directory.uid() != linux_uid()
         || directory.permissions().mode() & 0o077 != 0
     {
         return Err("supervisor_acl_refused");
+    }
+    // bind publishes the socket before the listener chmods it; retry during publication.
+    if socket.permissions().mode() & 0o077 != 0 {
+        return Err("supervisor_not_running");
     }
     let (_directory, address) = socket_address(endpoint)?;
     let client = tokio::net::UnixStream::connect(address)

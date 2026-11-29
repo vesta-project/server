@@ -95,6 +95,7 @@ fn a_manual_workflow_runs_a_backup_and_revocation_suspends_it() {
                         .map_err(|_| "unproven")
                 }),
                 supervisor: None,
+                ensure_supervisor: None,
                 start_gate: Default::default(),
                 events: Box::new(|_| {}),
                 protected: Vec::new(),

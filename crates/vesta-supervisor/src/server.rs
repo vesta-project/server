@@ -384,11 +384,7 @@ pub async fn run_with_shutdown(
         .state
         .supervisor()
         .map_err(|_| "supervisor_state_unavailable")?;
-    let lock_name = vesta_state::artifacts::ArtifactName::new("supervisor.lock")
-        .map_err(|_| "supervisor_state_unavailable")?;
-    let lock_file = directory
-        .open_or_create(&lock_name)
-        .map_err(|_| "supervisor_state_unavailable")?;
+    let lock_file = open_lock(&directory)?;
     fs2::FileExt::try_lock_exclusive(&lock_file).map_err(|_| "supervisor_already_running")?;
     let (orphan, unresolved) = recover(&directory)?;
     record::clear_shutdown(&directory)?;
@@ -444,6 +440,14 @@ pub async fn run_with_shutdown(
     let result = serve(&endpoint, core, stop).await;
     drop(lock_file);
     result
+}
+
+pub(crate) fn open_lock(directory: &ArtifactDirectory) -> Result<std::fs::File> {
+    let name = vesta_state::artifacts::ArtifactName::new("supervisor.lock")
+        .map_err(|_| "supervisor_state_unavailable")?;
+    directory
+        .open_or_create(&name)
+        .map_err(|_| "supervisor_state_unavailable")
 }
 
 async fn serve(
@@ -652,11 +656,12 @@ fn admit(core: &Core) -> std::result::Result<(), Reply> {
 
 fn execute(core: &Shared, op: Op) -> Reply {
     let result = match op {
-        Op::Hello => {
+        Op::Hello | Op::Status => {
             let mut core = lock(core);
             core.observe();
             Ok(Reply::Hello(Box::new(wire::Hello {
                 supervisor_pid: std::process::id(),
+                supervisor_version: matches!(op, Op::Status).then(|| crate::RELEASE_VERSION.into()),
                 launch_identity: core.launch_identity.clone(),
                 state: core.state.clone(),
                 health: core.health(),

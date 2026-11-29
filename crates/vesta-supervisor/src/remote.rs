@@ -50,11 +50,17 @@ impl Mirror {
     }
 }
 
+type Respawn = Box<dyn Fn(&SupervisorClient) -> Result<wire::Hello> + Send>;
+
 pub struct RemoteProcess {
     client: Arc<SupervisorClient>,
     launch_identity: String,
     state: String,
     supervisor_pid: u32,
+    supervisor_version: Option<String>,
+    respawn: Option<Respawn>,
+    released: bool,
+    restart: Option<crate::RestartPolicy>,
     shutdown_directory: vesta_state::artifacts::ArtifactDirectory,
     observed_generation: Option<GenerationId>,
     final_shutdown: bool,
@@ -174,10 +180,13 @@ impl RemoteProcess {
         }
     }
     pub fn configure_offline(
-        &self,
+        &mut self,
         configuration: Option<vesta_game_runtime::offline::Configuration>,
     ) -> Result<Vec<std::net::IpAddr>> {
-        if self.final_shutdown {
+        if self.released && configuration.is_some() {
+            self.ensure_available()?;
+        }
+        if self.released || self.final_shutdown {
             return if configuration.is_none() {
                 Ok(Vec::new())
             } else {
@@ -201,10 +210,15 @@ impl RemoteProcess {
     /// Attach to a running supervisor bound to the same launch definition. Nothing is
     /// launched; an existing generation is adopted for observation and control.
     pub fn attach(client: Arc<SupervisorClient>, launch_identity: String) -> Result<Self> {
-        let hello = match client.call(Op::Hello, SYNC_WAIT)? {
-            Reply::Hello(hello) => hello,
-            _ => return Err("supervisor_invalid_response"),
-        };
+        let hello = crate::probe(&client)?.ok_or(client::NOT_RUNNING)?;
+        Self::attach_status(client, launch_identity, hello)
+    }
+
+    pub fn attach_status(
+        client: Arc<SupervisorClient>,
+        launch_identity: String,
+        hello: wire::Hello,
+    ) -> Result<Self> {
         if hello.launch_identity != launch_identity {
             return Err("supervisor_launch_mismatch");
         }
@@ -218,6 +232,10 @@ impl RemoteProcess {
             launch_identity,
             state: hello.state,
             supervisor_pid: hello.supervisor_pid,
+            supervisor_version: hello.supervisor_version,
+            respawn: None,
+            released: false,
+            restart: None,
             shutdown_directory: directory,
             observed_generation: snapshot.generation,
             final_shutdown: false,
@@ -276,16 +294,101 @@ impl RemoteProcess {
     }
 
     /// Push the agent's current trusted crash-restart policy to the supervisor.
-    pub fn configure(&self, restart: Option<crate::RestartPolicy>) -> Result<()> {
+    pub fn configure(&mut self, restart: Option<crate::RestartPolicy>) -> Result<()> {
+        self.restart = restart.clone();
+        self.send_restart_policy()
+    }
+
+    fn send_restart_policy(&self) -> Result<()> {
         match self.client.call(
             Op::Configure {
-                restart: restart.map(crate::RestartPolicy::to_wire),
+                restart: self.restart.clone().map(crate::RestartPolicy::to_wire),
             },
             SYNC_WAIT,
         )? {
             Reply::Configured => Ok(()),
             _ => Err("supervisor_configure_refused"),
         }
+    }
+
+    pub fn manage_lifetime(
+        &mut self,
+        spawn: impl Fn(&SupervisorClient) -> Result<wire::Hello> + Send + 'static,
+    ) {
+        self.respawn = Some(Box::new(spawn));
+    }
+
+    pub fn supervisor_version(&self) -> Option<&str> {
+        self.supervisor_version
+            .as_deref()
+            .filter(|_| !self.released)
+    }
+
+    /// Only the supervisor can approve release. Durable ownership stays in place
+    /// while a game, uncertain generation, pending restart or maintenance hold exists.
+    pub fn release_idle(&mut self) {
+        if self.respawn.is_none()
+            || self.released
+            || self.final_shutdown
+            || self.snapshot.generation.is_some()
+            || self.health.observation_failed
+            || self.health.launch_unresolved
+        {
+            return;
+        }
+        if self.client.call(Op::Shutdown, SYNC_WAIT) == Ok(Reply::ShuttingDown) {
+            self.released = true;
+            // The reply precedes teardown. The lock outlives the endpoint and
+            // any in-flight requests, including a stopped worker's file handles.
+            let _ = self.wait_for_release();
+        }
+    }
+
+    fn wait_for_release(&self) -> Result<()> {
+        let until = Instant::now() + SYNC_WAIT;
+        let lock = crate::server::open_lock(&self.shutdown_directory)?;
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                        && Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return Err("supervisor_release_pending"),
+            }
+        }
+    }
+
+    /// Reopen an idle supervisor on demand, retaining the worker's console and
+    /// the last exit snapshot. Never reopen merely because IPC became unavailable.
+    pub fn ensure_available(&mut self) -> Result<()> {
+        if !self.released {
+            return Ok(());
+        }
+        self.wait_for_release()?;
+        let hello = match crate::probe(&self.client)? {
+            Some(hello) => hello,
+            None => self.respawn.as_ref().ok_or("supervisor_unavailable")?(&self.client)?,
+        };
+        if hello.launch_identity != self.launch_identity || hello.state != self.state {
+            return Err("supervisor_launch_mismatch");
+        }
+        self.supervisor_pid = hello.supervisor_pid;
+        self.supervisor_version = hello.supervisor_version;
+        self.health = hello.health;
+        self.observed_generation = None;
+        self.synced = None;
+        self.released = false;
+        let mut mirror = self
+            .mirror
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        mirror.cursor = 0;
+        mirror.floor = None;
+        drop(mirror);
+        self.send_restart_policy()
     }
 
     /// Supervisor conditions from the latest successful observation.
@@ -320,7 +423,7 @@ impl RemoteProcess {
     /// `force` waits for an in-progress player-list horizon; otherwise a busy mirror
     /// simply defers this observation.
     fn sync(&mut self, force: bool) -> std::result::Result<ProcessSnapshot, RuntimeError> {
-        if self.final_shutdown {
+        if self.final_shutdown || self.released {
             return Ok(self.snapshot);
         }
         let mirror = self.mirror.clone();
@@ -472,7 +575,17 @@ impl RemoteProcess {
         &mut self,
         guard: impl FnOnce(ProcessSnapshot) -> std::result::Result<(), E>,
     ) -> std::result::Result<GenerationId, GuardedError<E>> {
-        let snapshot = self.sync(true)?;
+        let mut snapshot = self.sync(true)?;
+        if snapshot.generation.is_none()
+            && self.supervisor_version() != Some(crate::RELEASE_VERSION)
+        {
+            self.release_idle();
+        }
+        if self.released {
+            self.ensure_available()
+                .map_err(|_| RuntimeError::SpawnFailed)?;
+            snapshot = self.sync(true)?;
+        }
         if self.final_shutdown {
             return Err(RuntimeError::GenerationUnavailable.into());
         }
@@ -774,5 +887,6 @@ impl Drop for RemoteProcess {
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
+        self.release_idle();
     }
 }

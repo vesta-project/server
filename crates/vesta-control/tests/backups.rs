@@ -177,6 +177,7 @@ fn open_with(f: &Fixture, running: bool, mutate: bool) -> (Backups, Events, Star
         Environment {
             observe: Box::new(move || Ok(running.then_some(generation))),
             supervisor: None,
+            ensure_supervisor: None,
             start_gate: gate.clone(),
             events: Box::new(move |event| sink.lock().unwrap().push(event)),
             protected: vec![f.game.join("private")],
@@ -907,6 +908,7 @@ fn an_owner_edits_the_backup_policy_at_runtime_with_revision_checks() {
         Environment {
             observe: Box::new(|| Ok(None)),
             supervisor: None,
+            ensure_supervisor: None,
             start_gate: StartGate::default(),
             events: Box::new(|_| {}),
             protected: Vec::new(),

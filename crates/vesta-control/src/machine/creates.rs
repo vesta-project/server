@@ -148,6 +148,7 @@ pub struct LiveCreateInstaller {
     /// Long-lived metadata client so Mojang's manifest is cached briefly
     /// between plans, like the other catalogues. Never installs.
     metadata: Option<ServerInstaller>,
+    open_supervisor: Option<crate::worker::SupervisorOpener>,
 }
 impl LiveCreateInstaller {
     pub fn new(java_cache: PathBuf, servers_root: PathBuf) -> Self {
@@ -158,7 +159,13 @@ impl LiveCreateInstaller {
             java_cache,
             excluded: vec![servers_root],
             metadata,
+            open_supervisor: None,
         }
+    }
+
+    pub fn with_supervisor(mut self, opener: crate::worker::SupervisorOpener) -> Self {
+        self.open_supervisor = Some(opener);
+        self
     }
 }
 /// Maps installer steps onto the create job's phases and progress.
@@ -269,7 +276,8 @@ impl CreateInstaller for LiveCreateInstaller {
         request: &PackInstallRequest<'_>,
         progress: &dyn CreateProgress,
     ) -> Result<(), &'static str> {
-        live_pack::install(request, progress)
+        let opener = self.open_supervisor.ok_or("supervisor_unavailable")?;
+        live_pack::install(request, progress, opener)
     }
     fn plan_java(&self, required_major: u32, jdk: bool) -> HostJavaPlan {
         match runtime() {

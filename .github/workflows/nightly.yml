@@ -130,6 +130,7 @@ jobs:
           CARGO_INCREMENTAL: '0'
           CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
           VESTA_REQUIRE_PROVIDER_KEYS: '1'
+          VESTA_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           SERVER_RELEASE: ${{ needs.prepare.outputs.server_release }}
         run: |
           if [ "$SERVER_RELEASE" = true ]; then

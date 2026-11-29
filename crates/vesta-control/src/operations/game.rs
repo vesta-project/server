@@ -27,6 +27,7 @@ pub(super) struct LiveGameView {
     started: RwLock<Option<(GenerationId, std::time::Instant)>>,
     /// Supervisor conditions; `None` when this agent owns the game itself.
     supervision: RwLock<Option<vesta_supervisor::wire::Health>>,
+    supervisor_version: RwLock<Option<String>>,
     readiness: RwLock<ReadinessView>,
     native_identity: RwLock<Option<(GenerationId, u32, u64)>>,
     supervisor_record_source: RwLock<Option<(String, String)>>,
@@ -44,6 +45,7 @@ impl LiveGameView {
             revision_usable: AtomicBool::new(true),
             started: RwLock::new(None),
             supervision: RwLock::new(None),
+            supervisor_version: RwLock::new(None),
             native_identity: RwLock::new(None),
             supervisor_record_source: RwLock::new(None),
             readiness: RwLock::new(ReadinessView {
@@ -74,6 +76,13 @@ impl LiveGameView {
             .map(|value| *value)
             .map_err(|_| StateError::new("state_game_view_unavailable").into())
     }
+    pub(super) fn supervisor_version(&self) -> OperationsResult<Option<String>> {
+        self.supervisor_version
+            .read()
+            .map(|version| version.clone())
+            .map_err(|_| StateError::new("state_game_view_unavailable").into())
+    }
+
     pub(super) fn supervision(&self) -> OperationsResult<Option<vesta_supervisor::wire::Health>> {
         self.supervision
             .read()
@@ -264,6 +273,19 @@ impl GameLifecycle {
             view,
         }
     }
+    pub(super) fn release_idle_supervisor(&mut self) {
+        if let ProcessBackend::Supervised(remote) = &mut self.process {
+            remote.release_idle();
+        }
+    }
+
+    pub(super) fn ensure_supervisor(&mut self) -> Result<(), &'static str> {
+        match &mut self.process {
+            ProcessBackend::Supervised(remote) => remote.ensure_available(),
+            ProcessBackend::Local(_) => Ok(()),
+        }
+    }
+
     pub(super) fn publish(&self) -> OperationsResult<()> {
         if let ProcessBackend::Supervised(remote) = &self.process {
             *self
@@ -272,6 +294,14 @@ impl GameLifecycle {
                 .write()
                 .map_err(|_| StateError::new("state_game_view_unavailable"))? =
                 Some(remote.health());
+            let mut version = self
+                .view
+                .supervisor_version
+                .write()
+                .map_err(|_| StateError::new("state_game_view_unavailable"))?;
+            if version.as_deref() != remote.supervisor_version() {
+                *version = remote.supervisor_version().map(str::to_owned);
+            }
         }
         let snapshot = self.process.snapshot();
         let identity = match &self.process {
@@ -463,7 +493,7 @@ impl GameLifecycle {
         &mut self,
         configuration: Option<vesta_game_runtime::offline::Configuration>,
     ) -> Result<Vec<std::net::IpAddr>, &'static str> {
-        if let ProcessBackend::Supervised(remote) = &self.process {
+        if let ProcessBackend::Supervised(remote) = &mut self.process {
             return remote.configure_offline(configuration);
         }
         if configuration.is_some() && self.process.snapshot().generation.is_some() {

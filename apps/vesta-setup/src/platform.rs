@@ -433,15 +433,23 @@ pub(crate) mod linux {
             // The host resolves every path from its absolute --root. WorkingDirectory
             // is a path setting, not an ExecStart argument: shell quotes become literal
             // path bytes here. A fixed directory avoids path-specific parsing entirely.
-            "[Unit]\nDescription=Vesta host for current user\n\n[Service]\nType=simple\nWorkingDirectory=/\nExecStart={} host --root {}\nRestart=on-failure\nKillSignal=SIGTERM\nKillMode=mixed\nSendSIGKILL=yes\nTimeoutStopSec=90\n\n[Install]\nWantedBy=default.target\n",
+            "[Unit]\nDescription=Vesta host for current user\n\n[Service]\nType=simple\nWorkingDirectory=/\nExecStart={} host --root {}\nRestart=on-failure\nKillSignal=SIGTERM\nKillMode=process\nSendSIGKILL=no\nTimeoutStopSec=90\n\n[Install]\nWantedBy=default.target\n",
             systemd_quote(&exe_s),
             systemd_quote(&root_s)
         )
     }
 
+    pub(super) fn mixed_kill_unit_contents(root: &Path, executable: &Path) -> String {
+        unit_contents(root, executable).replacen(
+            "KillMode=process\nSendSIGKILL=no",
+            "KillMode=mixed\nSendSIGKILL=yes",
+            1,
+        )
+    }
+
     pub(super) fn previous_unit_contents(root: &Path, executable: &Path) -> String {
         unit_contents(root, executable).replacen(
-            "KillSignal=SIGTERM\nKillMode=mixed\nSendSIGKILL=yes\nTimeoutStopSec=90\n",
+            "KillSignal=SIGTERM\nKillMode=process\nSendSIGKILL=no\nTimeoutStopSec=90\n",
             "",
             1,
         )
@@ -521,6 +529,7 @@ pub(crate) mod linux {
                     // Operator edits are preserved; enabling startup never stops
                     // a running host or game merely to replace its unit policy.
                     let legacy = [
+                        mixed_kill_unit_contents(root, executable),
                         previous_unit_contents(root, executable),
                         legacy_unit_contents(root, executable),
                     ]
@@ -594,6 +603,7 @@ pub(crate) mod linux {
         };
         let current = unit_contents(root, executable);
         let expected = [
+            mixed_kill_unit_contents(root, executable),
             previous_unit_contents(root, executable),
             legacy_unit_contents(root, executable),
         ]
@@ -762,11 +772,14 @@ mod tests {
         assert!(expected.contains("WorkingDirectory=/\n"));
         assert!(
             expected.contains(
-                "KillSignal=SIGTERM\nKillMode=mixed\nSendSIGKILL=yes\nTimeoutStopSec=90\n"
+                "KillSignal=SIGTERM\nKillMode=process\nSendSIGKILL=no\nTimeoutStopSec=90\n"
             )
         );
         assert!(expected.contains("--root \"/opt/Vesta root\""));
         assert!(linux::unit_is_owned(expected.as_bytes(), &expected));
+        let mixed_kill = linux::mixed_kill_unit_contents(root, &executable);
+        assert!(mixed_kill.contains("KillMode=mixed\nSendSIGKILL=yes\n"));
+        assert!(!linux::unit_is_owned(mixed_kill.as_bytes(), &expected));
         let previous = linux::previous_unit_contents(root, &executable);
         assert!(!previous.contains("KillMode="));
         assert!(!linux::unit_is_owned(previous.as_bytes(), &expected));

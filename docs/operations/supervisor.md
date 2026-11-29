@@ -1,6 +1,9 @@
 # Per-server process supervisor (P3, first slice)
 
-Status: implemented on Windows and covered by tests there (2026-10-11). The Linux code exists but has not been compiled or run. This page covers the first P3 slice, not the whole P3 gate.
+Host mode uses separate process supervision for every registered server on Windows
+and Linux. An Agent restart preserves a running game and its supervisor. The
+returning Agent reattaches by launch identity and replays the supervisor's
+buffered console output.
 
 ## What it does
 
@@ -20,9 +23,15 @@ Status: implemented on Windows and covered by tests there (2026-10-11). The Linu
   running. The process owner's destructor preserves a live child instead of running
   the emergency kill.
 
-## Turning it on
+## Host and standalone configuration
 
-Supervision is opt-in per server in `host.toml`:
+`vesta-agent host` always uses a separate supervisor, including for existing
+server configurations. Explicit server Stop retires the idle supervisor when
+its generation and maintenance work have cleared. Start opens a supervisor
+from the active Agent release. Linux Host service units use `KillMode=process`
+and `SendSIGKILL=no` so systemd signals the Agent during a service restart.
+
+Standalone `vesta-agent serve` still selects separate supervision per server in `host.toml`:
 
 ```toml
 [process]
@@ -46,6 +55,11 @@ supervisor answers, a recorded supervised game is alive or unobservable, or a la
 is unresolved (`host_supervised_game_running`). Switching modes can never put a second
 game beside a surviving one.
 
+The cross-platform restart test is `host_agent_restart_preserves_managed_game_and_replays_offline_output`.
+On Windows, a kill-on-close Cargo job can refuse breakaway. Run the compiled
+`supervisor_e2e-*.exe` from `target/debug/deps` directly with `--exact` and
+the test name. Set `VESTA_REQUIRE_RESTART_E2E=1` to require native execution.
+
 ## Protected endpoint and protocol
 
 - Windows: named pipe `\\.\pipe\vesta-supervisor-<sha256(account SID, state path)>`,
@@ -60,13 +74,15 @@ game beside a surviving one.
   and only the socket inode this supervisor created is removed on exit.
 - Same-account processes remain trusted. This is not OS-identity isolation.
 
-Frames are a 4-byte big-endian length followed by JSON. Requests are capped at 16 KiB and
+Frames are a 4-byte big-endian length followed by JSON. Requests are capped at 40 KiB and
 responses at 4 MiB, and console text per sync is capped at 512 KiB. Version 1 operations are
-closed: `hello`, `sync{after}`, `start{launch_identity}`, `queue_stop`, `stop{wait_ms}`
+closed: `hello`, `status`, `sync{after}`, `start{launch_identity}`, `queue_stop`, `stop{wait_ms}`
 (graceful only), `kill{wait_ms}` (explicit), `command{line ≤ 1024}`,
 `list{expect_latest}`, `resolve_launch` and `shutdown`. An accepted `shutdown` closes
 admission under the same lock, so no later effect can be admitted. Unknown fields, operations and versions are refused. Replies carry fixed
-codes only. Each request uses a fresh connection. A failure after the request was
+codes only. Version-aware Agents use `status` to get `supervisor_version` and fall back to
+`hello` with older supervisors. The original `hello` response stays compatible with
+earlier Agents. Each request uses a fresh connection. A failure after the request was
 written is reported as `supervisor_outcome_unknown` and must not be retried blindly.
 
 ## Launch binding and duplicate-launch prevention
@@ -247,13 +263,10 @@ permissions, gzip and download work and are tracked in the management API contra
 - Connector readiness signals (crash restart, readiness and start-on-agent-start are implemented above).
 - Log catch-up by file identity/offset after supervisor loss, and connector readiness signals.
 - Autosave/save-lease primitive and its crash recovery.
-- OS service installation and shutdown-deadline integration, plus supervisor self-update
-  (activation only while stopped).
+- Atomic Host release activation, readiness trial, and automatic Agent rollback.
 - Degraded control of an orphan through connector/RCON adapters. Today an orphan is
   observable only through its own logs, and stdin control needs an approved restart.
 - Strong security confinement of game descendants (including Unix group escape).
   Ordinary process-family force-kill/drop cleanup is implemented in the game runtime;
   see [game-process-api.md](game-process-api.md#process-family-cleanup-2026-10-25).
-- Linux execution evidence. The Linux branches were written for the same contract
-  but were not compiled or run here. Unix socket path length limits apply.
 - Repeated agent/supervisor/host failure drills (the P3 gate).
