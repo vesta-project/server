@@ -198,6 +198,9 @@ pub trait ServerWorker: Send + Sync {
     fn game_icon_etag(&self) -> Option<String> {
         None
     }
+    fn branding_name(&self) -> Option<String> {
+        None
+    }
     fn icon_source(&self) -> crate::identity::management::permissions::branding::IconSource {
         Default::default()
     }
@@ -308,9 +311,14 @@ impl Worker {
             {
                 Ok(None)
             }
-            Some(entry) => {
-                Self::open(config, clock, supervisor, host_id, entry.server_id).map(Some)
-            }
+            Some(entry) => Self::open(
+                config.with_registry_name(entry.name.clone()),
+                clock,
+                supervisor,
+                host_id,
+                entry.server_id,
+            )
+            .map(Some),
         }
     }
     pub fn handle(&self) -> WorkerHandle {
@@ -396,6 +404,9 @@ impl Worker {
     }
 }
 impl ServerWorker for WorkerHandle {
+    fn branding_name(&self) -> Option<String> {
+        crate::identity::management::permissions::branding::stored_name(self.network.database())
+    }
     fn startup_report(&self) -> Option<crate::machine::startup::StartupReport> {
         self.network.sleep().startup_report().ok().flatten()
     }

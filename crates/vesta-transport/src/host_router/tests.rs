@@ -241,7 +241,7 @@ fn fixture_worker(base: &Path, host: Uuid, server: Uuid) -> Worker {
         HostConfiguration::parse_toml(document.as_bytes(), base, Path::new("server.toml")).unwrap();
     std::fs::write(base.join("server.toml"), document).unwrap();
     Worker::open(
-        config,
+        config.with_registry_name("Fixture".into()),
         Arc::new(vesta_state::SystemClock),
         None,
         host,
@@ -620,6 +620,39 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
     let path = format!("/v1/servers/{server}/manage/server");
     let (status, reply) = wire.request("GET", &path, Value::Null, Some(&owner));
     assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["data"]["name"], "Fixture");
+    let preview_path = format!("/v1/servers/{server}/manage/motd/preview");
+    let mut document = vesta_control::motd::Document::default();
+    document
+        .states
+        .get_mut(&vesta_control::motd::State::Offline)
+        .unwrap()
+        .template = "{server_name}".into();
+    let preview = json!({"state":"offline","document":document});
+    let (status, reply) = wire.request("POST", &preview_path, preview.clone(), Some(&owner));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["data"]["preview"]["plain_lines"][0], "Fixture");
+    let rename_auth = format!("{owner}\r\nIdempotency-Key: branding-display-name-001");
+    let (status, reply) = wire.request(
+        "PATCH",
+        &path,
+        json!({"expected_revision":"0","name":"Year 13 Server"}),
+        Some(&rename_auth),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let (status, reply) = wire.request("POST", &preview_path, preview, Some(&owner));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["data"]["preview"]["plain_lines"][0], "Year 13 Server");
+    let (_, list) = wire.request("GET", "/v1/host/servers", Value::Null, Some(&owner));
+    assert_eq!(list["servers"][0]["name"], "Year 13 Server");
+    let (status, reply) = wire.request(
+        "GET",
+        &format!("/v1/servers/{server}/status"),
+        Value::Null,
+        Some(&owner),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["motd"]["plain_lines"][0], "Year 13 Server");
     let unknown = format!("/v1/servers/{}/manage/server", Uuid::new_v4());
     let a = wire.request("GET", &path, Value::Null, Some(&stranger_token));
     let b = wire.request("GET", &unknown, Value::Null, Some(&stranger_token));

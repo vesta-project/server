@@ -889,7 +889,8 @@ fn compose(
         config.pack().version(),
         config.pack().loader().map_or("vanilla", |l| l.version()),
     )
-    .with_icon_files(files.clone());
+    .with_icon_files(files.clone())
+    .with_registry_name(config.registry_name());
     let sleep_driver = sleep
         .start_driver(cell.clone())
         .map_err(HostError::Supervisor)?;

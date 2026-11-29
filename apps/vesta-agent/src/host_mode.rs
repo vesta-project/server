@@ -265,33 +265,39 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         let worker_base = base.to_path_buf();
         let clock = clock.clone();
         let state = state.clone();
-        router = router.with_configured_worker(entry.server_id, move |id, boot| {
-            use vesta_control::machine::{imports::jobs::JobError, startup::StartupMode};
-            let worker_source = worker_source
-                .as_ref()
-                .ok_or(JobError("host_worker_config_required"))?;
-            let config = HostConfiguration::load_managed_file(
-                worker_source,
-                worker_source.parent().unwrap_or(&worker_base),
-            )
-            .map_err(|_| JobError("host_worker_config_invalid"))?;
-            let remote = crate::supervision::open_managed(&config).map_err(JobError)?;
-            let startup = if boot {
-                state
-                    .startup_settings(id)?
-                    .map_or(StartupMode::Configured, StartupMode::Managed)
-            } else {
-                StartupMode::Deferred
-            };
-            Worker::open_with_policy(
-                config,
-                clock.clone(),
-                Some(remote),
-                state.worker_policy(id)?,
-                startup,
-            )
-            .map_err(|_| JobError("host_worker_unavailable"))
-        });
+        router = router.with_configured_worker(
+            entry.server_id,
+            worker_source.clone(),
+            move |id, boot| {
+                use vesta_control::machine::{imports::jobs::JobError, startup::StartupMode};
+                let entry = state.server(id)?.ok_or(JobError::NOT_FOUND)?;
+                let worker_source = worker_source
+                    .as_ref()
+                    .ok_or(JobError("host_worker_config_required"))?;
+                let config = HostConfiguration::load_managed_file(
+                    worker_source,
+                    worker_source.parent().unwrap_or(&worker_base),
+                )
+                .map_err(|_| JobError("host_worker_config_invalid"))?
+                .with_registry_name(entry.name);
+                let remote = crate::supervision::open_managed(&config).map_err(JobError)?;
+                let startup = if boot {
+                    state
+                        .startup_settings(id)?
+                        .map_or(StartupMode::Configured, StartupMode::Managed)
+                } else {
+                    StartupMode::Deferred
+                };
+                Worker::open_with_policy(
+                    config,
+                    clock.clone(),
+                    Some(remote),
+                    state.worker_policy(id)?,
+                    startup,
+                )
+                .map_err(|_| JobError("host_worker_unavailable"))
+            },
+        );
     }
     if let Some(jobs) = router.imports() {
         vesta_control::machine::removed::reconcile(&identity.state, jobs.servers_root())

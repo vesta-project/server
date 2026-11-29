@@ -190,12 +190,19 @@ pub(super) fn dispatch(router: &HostRouter, device: &Device, path: &str, bytes: 
     {
         return reply;
     }
+    let worker = router
+        .workers
+        .lock()
+        .ok()
+        .and_then(|w| w.iter().find(|w| w.server_id() == id).cloned());
+    let branding_name = router.branding_name(id, worker.as_deref());
     let (record, complete) = match removed::prepare(
         state,
         device.account_id,
         id,
         &req,
         router.storage.active_size(id),
+        branding_name.as_deref(),
     ) {
         Ok(v) => v,
         Err(e) => return error(e),
@@ -209,11 +216,6 @@ pub(super) fn dispatch(router: &HostRouter, device: &Device, path: &str, bytes: 
     if let Err(error) = removed::check_removable_path(jobs.servers_root(), &record) {
         return self::error(error);
     }
-    let worker = router
-        .workers
-        .lock()
-        .ok()
-        .and_then(|w| w.iter().find(|w| w.server_id() == id).cloned());
     if let Some(worker) = worker {
         let subject = match subject(router, worker.as_ref(), device) {
             Ok(v) => v,

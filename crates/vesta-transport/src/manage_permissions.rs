@@ -267,7 +267,11 @@ pub(super) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
 fn server(host: &NetworkHost, mut value: serde_json::Value) -> serde_json::Value {
     let pack = host.configuration().pack();
     if value["name"].is_null() {
-        value["name"] = serde_json::json!(pack.name());
+        value["name"] = serde_json::json!(
+            host.configuration()
+                .registry_name()
+                .unwrap_or_else(|| pack.name())
+        );
     }
     if value["description"].is_null() {
         value["description"] = serde_json::json!(pack.description());

@@ -647,6 +647,7 @@ pub struct HostConfiguration {
     scan_roots: Vec<PathBuf>,
     launch_definition: PathBuf,
     pack: PackMetadata,
+    registry_name: Option<String>,
     pack_source: Option<PackSource>,
     pack_access: PackAccessMode,
     listener: ListenerDescription,
@@ -979,6 +980,7 @@ impl HostConfiguration {
             scan_roots,
             launch_definition,
             pack,
+            registry_name: None,
             pack_source,
             pack_access: document.pack_access.0.mode,
             listener,
@@ -1092,6 +1094,16 @@ impl HostConfiguration {
     }
     pub fn pack(&self) -> &PackMetadata {
         &self.pack
+    }
+
+    /// The Host supplies its registration label when opening a managed worker.
+    pub fn with_registry_name(mut self, name: String) -> Self {
+        self.registry_name = Some(name);
+        self
+    }
+
+    pub fn registry_name(&self) -> Option<&str> {
+        self.registry_name.as_deref()
     }
     /// Absent in existing schema-1 documents: retain the legacy scan-root APIs.
     pub fn pack_source(&self) -> Option<&PackSource> {

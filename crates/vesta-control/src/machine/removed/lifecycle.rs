@@ -188,7 +188,8 @@ pub fn list_page(
             }
             last = Some(format!("{}.{}", key.0, key.1));
             let state = if purge.is_some() || record.restore_until_ms <= now { "purging" } else { "restorable" };
-            page.push(json!({"serverId":record.server_id,"name":record.name,"removedAt":record.removed_at,
+            let name = record.display_name(&root);
+            page.push(json!({"serverId":record.server_id,"name":name,"removedAt":record.removed_at,
                 "restoreUntil":record.restore_until,"removedBy":record.removed_by,
                 "state":state,"bytes":null,"minecraftVersion":null,"software":null}));
         }
@@ -228,7 +229,7 @@ pub fn queue_purge(
         if !deleted {
             return Ok(Err(JobError("not_found")));
         }
-        if record.name != request.confirm_name {
+        if record.display_name(&root) != request.confirm_name {
             return Ok(Err(JobError("confirm_name_mismatch")));
         }
         let now = host.now_ms();
@@ -315,6 +316,7 @@ fn restore_inner(
         if record.restore_until_ms <= host.now_ms() {
             return Ok(Err(JobError("purging")));
         }
+        let branding = record.branding_name(&root);
         let base = request.name.as_deref().map(str::trim).unwrap_or(&record.name);
         if base.is_empty() || base.len() > 128 || request.game_port == Some(0) {
             return Ok(Err(JobError::INVALID));
@@ -375,11 +377,12 @@ fn restore_inner(
         let now = host.now_ms();
         let actor = receipt.map_or_else(|| "local".to_owned(), |(a, _)| a.to_string());
         changed(c, true, "server_restore", &actor, &id.to_string(), now)?;
-        let reply = json!({"serverId":id,"name":name,"gamePort":port,"restoredAt":super::super::sessions::timestamp(now)});
+        let display_name = branding.unwrap_or(name);
+        let reply = json!({"serverId":id,"name":display_name,"gamePort":port,"restoredAt":super::super::sessions::timestamp(now)});
         if let Some((account, key)) = receipt {
             save_reply(c, account, "restore", key, id, &input, &reply)?;
         }
-        record.name = name;
+        record.name = display_name;
         Ok(Ok((Some(record), reply)))
     });
     match (result, moved_from) {

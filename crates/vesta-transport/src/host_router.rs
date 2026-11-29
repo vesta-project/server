@@ -40,6 +40,12 @@ pub struct ImportService {
     create: Box<WorkerFactory>,
 }
 #[derive(Clone)]
+struct ConfiguredWorker {
+    server: Uuid,
+    source: Option<std::path::PathBuf>,
+    create: Arc<WorkerFactory>,
+}
+#[derive(Clone)]
 pub struct HostRouter {
     pub identity: Arc<HostIdentity>,
     pub name: String,
@@ -48,7 +54,7 @@ pub struct HostRouter {
     /// Workers this router created or adopted; the host shuts them down.
     owned: Arc<Mutex<Vec<Worker>>>,
     imports: Option<Arc<ImportService>>,
-    configured_worker: Option<(Uuid, Arc<WorkerFactory>)>,
+    configured_worker: Option<ConfiguredWorker>,
     catalogue: Option<Arc<dyn vesta_control::machine::creates::Catalogue>>,
     creator: Option<Arc<dyn vesta_control::machine::creates::CreateInstaller>>,
     removal_lock: Arc<Mutex<()>>,
@@ -145,17 +151,22 @@ impl HostRouter {
     pub fn with_configured_worker(
         mut self,
         server: Uuid,
+        source: Option<std::path::PathBuf>,
         create: impl Fn(Uuid, bool) -> Result<Worker, JobError> + Send + Sync + 'static,
     ) -> Self {
-        self.configured_worker = Some((server, Arc::new(create)));
+        self.configured_worker = Some(ConfiguredWorker {
+            server,
+            source,
+            create: Arc::new(create),
+        });
         self
     }
 
     fn worker_factory(&self, id: Uuid) -> Result<&WorkerFactory, JobError> {
-        if let Some((configured, factory)) = &self.configured_worker
-            && *configured == id
+        if let Some(configured) = &self.configured_worker
+            && configured.server == id
         {
-            return Ok(factory.as_ref());
+            return Ok(configured.create.as_ref());
         }
         self.imports
             .as_ref()
@@ -312,15 +323,35 @@ impl HostRouter {
             .map(|(e, r)| {
                 let fact = facts.get(&e.server_id).cloned().unwrap_or_default();
                 let worker = workers.iter().find(|w| w.server_id() == e.server_id);
+                let name = self.branding_name(e.server_id, worker.map(Arc::as_ref)).unwrap_or(e.name);
                 let icon = worker.and_then(|w| w.icon_etag());
                 let game_icon = worker.and_then(|w| w.game_icon_etag());
                 let icon_source = worker.map(|w| w.icon_source()).unwrap_or_default();
-                json!({"serverId":e.server_id,"name":e.name,"gamePort":e.game_port,
+                json!({"serverId":e.server_id,"name":name,"gamePort":e.game_port,
                     "state":format!("{:?}",e.state).to_lowercase(),"enabled":e.state != vesta_control::machine::registry::ServerState::Disabled,"role":role_name(r),
                     "software":fact.software.map(|(kind,version)|json!({"kind":kind,"version":version})),
                     "minecraftVersion":fact.minecraft_version,"iconEtag":icon,"gameIconEtag":game_icon,"iconSource":icon_source})
             })
             .collect()
+    }
+
+    fn branding_name(&self, id: Uuid, worker: Option<&dyn ServerWorker>) -> Option<String> {
+        use vesta_control::identity::management::permissions::branding::managed_name;
+
+        if let Some(worker) = worker {
+            return worker.branding_name();
+        }
+        if let Some(configured) = &self.configured_worker
+            && configured.server == id
+        {
+            return managed_name(configured.source.as_deref()?, id);
+        }
+        let source = self
+            .imports()?
+            .servers_root()
+            .join(id.to_string())
+            .join("host.toml");
+        managed_name(&source, id)
     }
     /// After a host restart, give every registered server that has a managed
     /// `<servers>/<serverId>/host.toml` (created or imported) its worker back.
@@ -341,7 +372,7 @@ impl HostRouter {
             let configured = self
                 .configured_worker
                 .as_ref()
-                .is_some_and(|(server, _)| *server == id);
+                .is_some_and(|worker| worker.server == id);
             let managed = self
                 .imports()
                 .is_some_and(|jobs| jobs.server_dir(id).join("host.toml").is_file());
@@ -1513,7 +1544,7 @@ impl Application {
                 },
                 None => None,
             };
-            let mut reply = crate::worker::dispatch_host(
+            let reply = crate::worker::dispatch_host(
                 worker.as_ref(),
                 subject,
                 crate::worker::WorkerRequest {
@@ -1531,24 +1562,10 @@ impl Application {
                     range: h("range"),
                     if_range: h("if-range"),
                 },
-                &entry.name,
                 self.tls.clone(),
                 peer.ip(),
                 self.downloads.clone(),
             );
-            // A source-only branding change also works before a custom name is set.
-            if suffix == "manage/server"
-                && reply.status() == StatusCode::OK
-                && let ReplyBody::Bytes(bytes) = reply.body_mut()
-                && let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes)
-                && let Some(branding) = value["data"].as_object_mut()
-                && branding.get("name").is_some_and(serde_json::Value::is_null)
-            {
-                branding.insert("name".into(), json!(entry.name));
-                *bytes = serde_json::to_vec(&value).expect("JSON value").into();
-                let size = bytes.len();
-                reply.headers_mut().insert("content-length", size.into());
-            }
             if let Some(port) = new_port {
                 // 202 means the edit still awaits confirmation; only a finished edit moves the port.
                 if reply.status() == StatusCode::OK {

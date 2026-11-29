@@ -59,15 +59,13 @@ pub(super) fn patch(repo: &Repository<'_>, input: &ServerPatch) -> AdminResult<V
     if input.name.is_none() && input.description.is_none() && input.icon_source.is_none() {
         return Err(PermissionError::InvalidRequest);
     }
-    if input.name.as_ref().is_some_and(|v| {
-        v.is_empty()
-            || v.len() > 512
-            || v.chars().count() > 128
-            || v.chars().all(char::is_whitespace)
-            || v.chars().any(char::is_control)
-    }) || input.description.as_ref().is_some_and(|v| {
-        v.len() > 4096 || v.chars().count() > 1024 || v.chars().any(|c| c.is_control() && c != '\n')
-    }) {
+    if input.name.as_deref().is_some_and(|name| !valid_name(name))
+        || input.description.as_ref().is_some_and(|v| {
+            v.len() > 4096
+                || v.chars().count() > 1024
+                || v.chars().any(|c| c.is_control() && c != '\n')
+        })
+    {
         return Err(PermissionError::InvalidRequest);
     }
     let expected = input
@@ -98,6 +96,65 @@ pub(super) fn patch(repo: &Repository<'_>, input: &ServerPatch) -> AdminResult<V
     }
     save(repo, BRANDING, &value.to_string())?;
     projection(repo)
+}
+fn valid_name(name: &str) -> bool {
+    name.len() <= 512
+        && name.chars().count() <= 128
+        && !name.chars().all(char::is_whitespace)
+        && !name.chars().any(char::is_control)
+}
+
+fn stored_branding(c: &rusqlite::Connection) -> rusqlite::Result<Option<Value>> {
+    let text: Option<String> = c.query_row(
+        "SELECT s.desired_value FROM settings s JOIN server_identity i ON i.server_id=s.server_id WHERE i.singleton=1 AND s.key=?1",
+        [BRANDING],
+        |row| row.get(0),
+    ).optional()?;
+    Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+}
+
+fn name_in(c: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    Ok(stored_branding(c)?.and_then(|branding| {
+        branding["name"]
+            .as_str()
+            .filter(|name| valid_name(name))
+            .map(str::to_owned)
+    }))
+}
+
+/// Branding is public presentation data. Reading it does not require management permissions.
+pub fn stored_name(db: &vesta_state::StateDatabase) -> Option<String> {
+    db.read(|c| Ok(name_in(c)?)).ok().flatten()
+}
+
+/// Resolve branding for a managed server with no worker, including retained servers.
+/// Open its existing state read-only and verify its Host registry binding.
+pub fn managed_name(source: &std::path::Path, server: uuid::Uuid) -> Option<String> {
+    use rusqlite::{Connection, OpenFlags};
+    let config =
+        crate::config::HostConfiguration::load_managed_file(source, source.parent()?).ok()?;
+    let paths = config.validate_host_paths().ok()?;
+    let state = paths.state_directory();
+    state.verify_database_files().ok()?;
+    let db = Connection::open_with_flags(
+        state.database_file(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    db.busy_timeout(std::time::Duration::ZERO).ok()?;
+    let bound: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM worker_policy WHERE singleton=1 AND server=?1)",
+            [server.to_string()],
+            |row| row.get(0),
+        )
+        .ok()?;
+    if !bound {
+        return None;
+    }
+    name_in(&db).ok().flatten()
 }
 pub(super) fn icon(
     repo: &Repository<'_>,
@@ -145,18 +202,11 @@ pub fn stored_icon_etag(
         .map(|b| icon_etag(&b))
 }
 pub(crate) fn stored_icon_source(db: &vesta_state::StateDatabase) -> IconSource {
-    db.read(|c| {
-        Ok(c.query_row(
-            "SELECT s.desired_value FROM settings s JOIN server_identity i ON i.server_id=s.server_id WHERE i.singleton=1 AND s.key=?1",
-            [BRANDING],
-            |r| r.get::<_, String>(0),
-        ).optional()?)
-    })
-    .ok()
-    .flatten()
-    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    .and_then(|value| serde_json::from_value(value["icon_source"].clone()).ok())
-    .unwrap_or_default()
+    db.read(|c| Ok(stored_branding(c)?))
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_value(value["icon_source"].clone()).ok())
+        .unwrap_or_default()
 }
 
 pub fn icon_etag(bytes: &[u8]) -> String {

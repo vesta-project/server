@@ -358,7 +358,8 @@ impl ImportJobs {
         }
         let dir = self.server_dir(server_id);
         let config = HostConfiguration::load_managed_file(&dir.join("host.toml"), &dir)
-            .map_err(|_| JobError("configure_failed"))?;
+            .map_err(|_| JobError("configure_failed"))?
+            .with_registry_name(entry.name);
         let snapshot = self.0.host.snapshot()?;
         use crate::machine::startup::StartupMode;
         let pending_removal = crate::machine::removed::has_pending(&self.0.host, server_id)?;

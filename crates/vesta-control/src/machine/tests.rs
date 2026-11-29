@@ -125,7 +125,7 @@ fn default_access_projects_only_safe_capabilities_and_keeps_revocations() {
         keep_backups: None,
     };
     assert!(matches!(
-        super::removed::prepare(&state, linked, server, &removal, None),
+        super::removed::prepare(&state, linked, server, &removal, None, None),
         Err(error) if error.code() == "forbidden"
     ));
 
@@ -678,14 +678,14 @@ fn removed_servers_revoke_grants_replay_restore_and_expire() {
         keep_backups: None,
     };
     assert_eq!(
-        removed::prepare(&state, owner, server.server_id, &bad, None)
+        removed::prepare(&state, owner, server.server_id, &bad, None, None)
             .err()
             .unwrap()
             .0,
         "confirm_name_mismatch"
     );
     assert_eq!(
-        removed::prepare(&state, player, server.server_id, &bad, None)
+        removed::prepare(&state, player, server.server_id, &bad, None, None)
             .err()
             .unwrap()
             .0,
@@ -697,7 +697,8 @@ fn removed_servers_revoke_grants_replay_restore_and_expire() {
         permanently: false,
         keep_backups: None,
     };
-    let (record, done) = removed::prepare(&state, owner, server.server_id, &req, None).unwrap();
+    let (record, done) =
+        removed::prepare(&state, owner, server.server_id, &req, None, None).unwrap();
     assert!(!done);
     let mut renamed = server.clone();
     renamed.name = "Renamed".into();
@@ -709,7 +710,7 @@ fn removed_servers_revoke_grants_replay_restore_and_expire() {
         )
         .unwrap();
     assert_eq!(
-        removed::prepare(&state, owner, server.server_id, &req, None)
+        removed::prepare(&state, owner, server.server_id, &req, None, None)
             .err()
             .unwrap()
             .0,
@@ -733,7 +734,7 @@ fn removed_servers_revoke_grants_replay_restore_and_expire() {
         })
         .unwrap();
     assert_eq!(
-        removed::prepare(&state, owner, server.server_id, &req, None)
+        removed::prepare(&state, owner, server.server_id, &req, None, None)
             .err()
             .unwrap()
             .0,
@@ -753,7 +754,8 @@ fn removed_servers_revoke_grants_replay_restore_and_expire() {
             .unwrap()
             .is_none()
     );
-    let (replay, done) = removed::prepare(&state, owner, server.server_id, &req, None).unwrap();
+    let (replay, done) =
+        removed::prepare(&state, owner, server.server_id, &req, None, None).unwrap();
     assert!(done);
     assert_eq!(record.removed_at, replay.removed_at);
     let root = temp.path().join("removed");
@@ -772,7 +774,7 @@ fn removed_servers_revoke_grants_replay_restore_and_expire() {
         permanently: false,
         keep_backups: None,
     };
-    let (record, _) = removed::prepare(&state, owner, server.server_id, &req, None).unwrap();
+    let (record, _) = removed::prepare(&state, owner, server.server_id, &req, None, None).unwrap();
     removed::finish(&state, &servers, &record, &req).unwrap();
     removed::purge_expired(&state, &servers, record.restore_until_ms + 1).unwrap();
     assert!(removed::list(&root).unwrap().is_empty());
@@ -799,7 +801,8 @@ fn removed_server_restart_reconciles_moves_and_resumes_permanent_purge() {
         idempotency_key: Uuid::new_v4(),
         confirm_name: server.name.clone(),
     };
-    let (record, _) = removed::prepare(&state, owner, server.server_id, &request, None).unwrap();
+    let (record, _) =
+        removed::prepare(&state, owner, server.server_id, &request, None, None).unwrap();
     let staged = record.path(&removed_root);
     std::fs::write(
         source.join("removed.json"),
@@ -833,7 +836,7 @@ fn removed_server_restart_reconciles_moves_and_resumes_permanent_purge() {
         ServerState::Deleted
     );
     assert!(
-        removed::prepare(&state, owner, server.server_id, &request, None)
+        removed::prepare(&state, owner, server.server_id, &request, None, None)
             .unwrap()
             .1
     );
