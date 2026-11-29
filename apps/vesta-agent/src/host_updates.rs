@@ -244,13 +244,44 @@ fn trigger_file_handoff(data_root: &Path, req: &CutoverRequest) -> Result<Update
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while std::time::Instant::now() < deadline {
         if let Ok(bytes) = fs::read(&result_path)
-            && let Ok(outcome) = serde_json::from_slice::<UpdateOutcome>(&bytes)
+            && let Some(outcome) = parse_file_handoff_result(&bytes)
         {
-            return Ok(outcome);
+            return outcome;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     Err("updater_not_running".into())
+}
+
+fn parse_file_handoff_result(bytes: &[u8]) -> Option<Result<UpdateOutcome, String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    enum Failure {
+        Failed { reason: String },
+    }
+
+    if let Ok(outcome) = serde_json::from_slice::<UpdateOutcome>(bytes) {
+        return Some(Ok(outcome));
+    }
+    match serde_json::from_slice::<Failure>(bytes).ok()? {
+        Failure::Failed { reason } => Some(Err(reason)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_file_handoff_result;
+
+    #[test]
+    fn file_handoff_reports_updater_refusal_without_waiting_for_a_success_receipt() {
+        assert_eq!(
+            parse_file_handoff_result(
+                br#"{"state":"failed","reason":"update_rollback_refused","updatedAtMs":1}"#
+            ),
+            Some(Err("update_rollback_refused".into()))
+        );
+        assert_eq!(parse_file_handoff_result(br#"{"state":"fail"#), None);
+    }
 }
 
 /// Background policy scheduler: checks for updates every 30 minutes, pre-stages silently
