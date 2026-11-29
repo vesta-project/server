@@ -244,14 +244,10 @@ impl HostUpdateController {
         backend: Option<Arc<dyn HostUpdateBackend>>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(64);
-        let initial_outcome = backend.as_ref().and_then(|b| b.last_outcome());
         Arc::new(Self {
             barrier,
             backend,
-            cached: Mutex::new(CachedState {
-                last_outcome: initial_outcome,
-                ..Default::default()
-            }),
+            cached: Mutex::new(CachedState::default()),
             events,
         })
     }

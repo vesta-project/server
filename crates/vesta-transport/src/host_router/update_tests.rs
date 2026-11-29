@@ -11,7 +11,7 @@ use std::{
     sync::Mutex,
 };
 use vesta_control::machine::{
-    HostState, WorkKind, recovery::LocalPrivilege, settings::HostUpdateChannel,
+    HostState, UpdateBarrier, WorkKind, recovery::LocalPrivilege, settings::HostUpdateChannel,
 };
 use vesta_host_client::{Client, Finished, Purpose, SetupCode, Started, encode};
 use vesta_update::{CutoverRequest, UpdateOutcome};
@@ -22,6 +22,7 @@ struct MockUpdateBackend {
     candidate: Mutex<Option<CandidateRelease>>,
     cutovers: Mutex<Vec<CutoverRequest>>,
     outcome_state: &'static str,
+    persisted_outcome: Mutex<Option<UpdateOutcome>>,
 }
 
 impl HostUpdateBackend for MockUpdateBackend {
@@ -63,6 +64,10 @@ impl HostUpdateBackend for MockUpdateBackend {
 
     fn release_key(&self) -> String {
         "a".repeat(64)
+    }
+
+    fn last_outcome(&self) -> Option<UpdateOutcome> {
+        self.persisted_outcome.lock().unwrap().clone()
     }
 
     fn data_root(&self) -> PathBuf {
@@ -333,6 +338,43 @@ fn claim_owner_bearer(transport: &Transport, identity: &HostIdentity, account: U
 }
 
 #[test]
+fn host_update_status_reads_receipt_written_after_agent_start() {
+    let base = tempfile::tempdir().unwrap();
+    let state = HostState::open(
+        base.path().join("host-state"),
+        Arc::new(vesta_state::SystemClock),
+    )
+    .unwrap();
+    let backend = Arc::new(MockUpdateBackend {
+        data_root: base.path().to_owned(),
+        staged_dir: base.path().join("staged"),
+        candidate: Mutex::new(None),
+        cutovers: Mutex::default(),
+        outcome_state: "completed",
+        persisted_outcome: Mutex::new(Some(UpdateOutcome {
+            state: "rolled_back".into(),
+            active_version: "0.1.0".into(),
+            previous_version: None,
+            failed_version: Some("0.2.0".into()),
+            reason: Some("candidate_exited".into()),
+            updated_at_ms: 1,
+        })),
+    });
+    let controller =
+        updates::HostUpdateController::new(UpdateBarrier::new(), Some(backend.clone()));
+
+    let mut receipt = backend.last_outcome().unwrap();
+    receipt.state = "completed".into();
+    receipt.active_version = "0.2.0".into();
+    receipt.failed_version = None;
+    receipt.reason = None;
+    receipt.updated_at_ms = 2;
+    *backend.persisted_outcome.lock().unwrap() = Some(receipt.clone());
+
+    assert_eq!(controller.status(&state, &[]).last_outcome, Some(receipt));
+}
+
+#[test]
 fn host_update_policy_apply_drain_cancel_and_sse_restarting_flow() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
@@ -354,6 +396,7 @@ fn host_update_policy_apply_drain_cancel_and_sse_restarting_flow() {
         })),
         cutovers: Mutex::new(Vec::new()),
         outcome_state: "completed",
+        persisted_outcome: Mutex::default(),
     });
 
     let router = HostRouter::new(identity.clone(), "Test Host".into(), folders)
