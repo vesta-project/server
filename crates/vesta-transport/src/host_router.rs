@@ -94,10 +94,7 @@ impl HostRouter {
         self.update_barrier = barrier;
         self
     }
-    pub fn with_update_backend(
-        mut self,
-        backend: Arc<dyn updates::HostUpdateBackend>,
-    ) -> Self {
+    pub fn with_update_backend(mut self, backend: Arc<dyn updates::HostUpdateBackend>) -> Self {
         self.updates =
             updates::HostUpdateController::new(self.update_barrier.clone(), Some(backend));
         self

@@ -11,9 +11,7 @@ use std::{
     sync::Mutex,
 };
 use vesta_control::machine::{
-    HostState, WorkKind,
-    recovery::LocalPrivilege,
-    settings::HostUpdateChannel,
+    HostState, WorkKind, recovery::LocalPrivilege, settings::HostUpdateChannel,
 };
 use vesta_host_client::{Client, Finished, Purpose, SetupCode, Started, encode};
 use vesta_update::{CutoverRequest, UpdateOutcome};
@@ -156,7 +154,11 @@ impl Wire {
         }
         let mut body = vec![0; len];
         self.0.read_exact(&mut body).unwrap();
-        (status, serde_json::from_slice(&body).unwrap_or(Value::Null), retry_after)
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(Value::Null),
+            retry_after,
+        )
     }
 
     fn open_sse(&mut self, path: &str, bearer: &str) -> u16 {
@@ -189,10 +191,7 @@ impl Wire {
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed.is_empty() {
                 if !event.is_empty() && !data.is_empty() {
-                    return (
-                        event,
-                        serde_json::from_str(&data).unwrap_or(Value::Null),
-                    );
+                    return (event, serde_json::from_str(&data).unwrap_or(Value::Null));
                 }
                 continue;
             }
@@ -230,11 +229,7 @@ fn test_listener(base: &Path) -> TlsListener {
         .on_ephemeral_port()
 }
 
-fn claim_owner_bearer(
-    transport: &Transport,
-    identity: &HostIdentity,
-    account: Uuid,
-) -> String {
+fn claim_owner_bearer(transport: &Transport, identity: &HostIdentity, account: Uuid) -> String {
     let host = identity.state.snapshot().unwrap().host_id;
     let key = Ed25519KeyPair::from_seed_unchecked(&[73; 32]).unwrap();
     let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
@@ -408,8 +403,12 @@ fn host_update_policy_apply_drain_cancel_and_sse_restarting_flow() {
     assert_eq!(pol["mode"], "automatic");
 
     // 3. POST /v1/host/update/check discovers candidate with zero-downtime impact preview.
-    let (s, checked, _) =
-        wire.request("POST", "/v1/host/update/check", Value::Null, Some(&owner_auth));
+    let (s, checked, _) = wire.request(
+        "POST",
+        "/v1/host/update/check",
+        Value::Null,
+        Some(&owner_auth),
+    );
     assert_eq!(s, 200);
     assert_eq!(checked["available"]["version"], "0.9.9");
     assert_eq!(checked["available"]["impact"]["zeroDowntime"], true);
@@ -419,7 +418,12 @@ fn host_update_policy_apply_drain_cancel_and_sse_restarting_flow() {
     let inflight = barrier
         .try_enter_work(WorkKind::SoftwareInstall, None, "Paper 1.21.4 upgrade")
         .unwrap();
-    let (s, _, _) = wire.request("POST", "/v1/host/update/apply", Value::Null, Some(&owner_auth));
+    let (s, _, _) = wire.request(
+        "POST",
+        "/v1/host/update/apply",
+        Value::Null,
+        Some(&owner_auth),
+    );
     assert_eq!(s, 200);
 
     for _ in 0..40 {
@@ -445,8 +449,12 @@ fn host_update_policy_apply_drain_cancel_and_sse_restarting_flow() {
     assert_eq!(err["error"]["code"], "host_update_preparing");
 
     // Cancel lowers the fence immediately!
-    let (s, cancelled, _) =
-        wire.request("POST", "/v1/host/update/cancel", Value::Null, Some(&owner_auth));
+    let (s, cancelled, _) = wire.request(
+        "POST",
+        "/v1/host/update/cancel",
+        Value::Null,
+        Some(&owner_auth),
+    );
     assert_eq!(s, 200);
     assert_eq!(cancelled["phase"]["phase"], "idle");
     assert!(!barrier.is_fenced());
@@ -458,7 +466,12 @@ fn host_update_policy_apply_drain_cancel_and_sse_restarting_flow() {
     assert_eq!(init_ev, "update.status");
 
     drop(inflight);
-    let (s, _, _) = wire.request("POST", "/v1/host/update/apply", Value::Null, Some(&owner_auth));
+    let (s, _, _) = wire.request(
+        "POST",
+        "/v1/host/update/apply",
+        Value::Null,
+        Some(&owner_auth),
+    );
     assert_eq!(s, 200);
 
     let mut saw_restarting = false;
@@ -512,7 +525,12 @@ fn host_update_cutover_returns_503_retry_after_and_enforces_host_updates_manage(
     assert_eq!(s, 200);
     assert_eq!(st["phase"]["phase"], "cutover");
 
-    let (s, err, _) = wire.request("POST", "/v1/host/update/cancel", Value::Null, Some(&owner_auth));
+    let (s, err, _) = wire.request(
+        "POST",
+        "/v1/host/update/cancel",
+        Value::Null,
+        Some(&owner_auth),
+    );
     assert_eq!(s, 409);
     assert_eq!(err["error"]["code"], "update_cutover_in_progress");
 

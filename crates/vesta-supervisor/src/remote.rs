@@ -295,14 +295,14 @@ impl RemoteProcess {
 
     /// Push the agent's current trusted crash-restart policy to the supervisor.
     pub fn configure(&mut self, restart: Option<crate::RestartPolicy>) -> Result<()> {
-        self.restart = restart.clone();
+        self.restart = restart;
         self.send_restart_policy()
     }
 
     fn send_restart_policy(&self) -> Result<()> {
         match self.client.call(
             Op::Configure {
-                restart: self.restart.clone().map(crate::RestartPolicy::to_wire),
+                restart: self.restart.map(crate::RestartPolicy::to_wire),
             },
             SYNC_WAIT,
         )? {

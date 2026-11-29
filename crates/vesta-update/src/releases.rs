@@ -113,11 +113,7 @@ impl ReleaseLayout {
             return Ok(final_dir);
         }
 
-        let staging_name = format!(
-            ".{}.tmp-{}",
-            manifest.version,
-            std::process::id()
-        );
+        let staging_name = format!(".{}.tmp-{}", manifest.version, std::process::id());
         let tmp_dir = self.releases_dir().join(staging_name);
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).map_err(|_| "release_stage_unavailable")?;
@@ -231,7 +227,7 @@ impl ReleaseLayout {
                     "updater_self_backup_failed".to_owned()
                 })?;
             }
-            if let Err(_) = fs::rename(&staged, &dest) {
+            if fs::rename(&staged, &dest).is_err() {
                 let _ = fs::rename(&backup, &dest);
                 let _ = fs::remove_file(&staged);
                 return Err("updater_self_replace_failed".into());
@@ -395,7 +391,8 @@ fn verify_installed_dir(dir: &Path, manifest: &crate::release::Manifest) -> Resu
             total += n as u64;
             hasher.update(&buf[..n]);
         }
-        if total != artifact.size || !hex::encode(hasher.finalize()).eq_ignore_ascii_case(&artifact.sha256)
+        if total != artifact.size
+            || !hex::encode(hasher.finalize()).eq_ignore_ascii_case(&artifact.sha256)
         {
             return Err("release_existing_corrupt".into());
         }

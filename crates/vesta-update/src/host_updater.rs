@@ -11,8 +11,7 @@
 //! - Automatically restores pre-cutover DB snapshots, flips `current` back to `previous`, and
 //!   restarts the prior `vesta-agent` on any trial failure—without killing running games.
 use crate::{
-    metadata,
-    release,
+    metadata, release,
     releases::{ReleaseLayout, ReleasePointer, write_atomic},
 };
 use serde::{Deserialize, Serialize};
@@ -252,12 +251,15 @@ fn verify_staged_bundle(
     let update_sig = fs::read(req.staged_dir.join("update.sig"))
         .map_err(|_| "staged_update_signature_missing")?;
     let (meta, _) = metadata::verify(&trust, &update_json, &update_sig, now)?;
-    if meta.version != req.target_version || !meta.manifest_sha256.eq_ignore_ascii_case(&req.manifest_sha256)
+    if meta.version != req.target_version
+        || !meta
+            .manifest_sha256
+            .eq_ignore_ascii_case(&req.manifest_sha256)
     {
         return Err("staged_metadata_mismatch".into());
     }
-    let manifest_bytes = fs::read(req.staged_dir.join("manifest.json"))
-        .map_err(|_| "staged_manifest_missing")?;
+    let manifest_bytes =
+        fs::read(req.staged_dir.join("manifest.json")).map_err(|_| "staged_manifest_missing")?;
     let manifest_sig = fs::read(req.staged_dir.join("manifest.sig"))
         .map_err(|_| "staged_manifest_signature_missing")?;
     let pin = hex::decode(&meta.manifest_sha256).map_err(|_| "update_manifest_hash_invalid")?;
@@ -483,7 +485,12 @@ fn wait_for_trial_receipt(
         if let Ok(bytes) = fs::read(trial_file)
             && let Ok(receipt) = serde_json::from_slice::<TrialReceipt>(&bytes)
         {
-            return validate_receipt(receipt, expected_token, expected_version, expected_supervisors);
+            return validate_receipt(
+                receipt,
+                expected_token,
+                expected_version,
+                expected_supervisors,
+            );
         }
         if let Some(code) = runtime.candidate_exited() {
             return Err(format!("candidate_exited_early:{code}"));
@@ -742,12 +749,8 @@ mod tests {
         seed_db(&db_path);
 
         // Hold an open handle on v1's supervisor binary to simulate Windows locked `.exe`!
-        let _locked_handle = fs::File::open(
-            layout
-                .executable_in("0.5.0", "vesta-supervisor")
-                .unwrap(),
-        )
-        .unwrap();
+        let _locked_handle =
+            fs::File::open(layout.executable_in("0.5.0", "vesta-supervisor").unwrap()).unwrap();
 
         let stage_v2 = tmp.path().join("stage-v2");
         let h2 = build_signed_bundle(&stage_v2, &pair, "0.5.1", 2, now + 100);
@@ -780,9 +783,15 @@ mod tests {
             restored_exe: None,
         };
 
-        let outcome =
-            execute_cutover(&layout, &state_dir, &req, &mut rt, Duration::from_secs(2), now + 100)
-                .unwrap();
+        let outcome = execute_cutover(
+            &layout,
+            &state_dir,
+            &req,
+            &mut rt,
+            Duration::from_secs(2),
+            now + 100,
+        )
+        .unwrap();
         assert_eq!(outcome.state, "completed");
         assert_eq!(outcome.active_version, "0.5.1");
         assert_eq!(outcome.previous_version.as_deref(), Some("0.5.0"));
@@ -852,9 +861,15 @@ mod tests {
             restored_exe: None,
         };
 
-        let outcome =
-            execute_cutover(&layout, &state_dir, &req, &mut rt, Duration::from_secs(2), now + 100)
-                .unwrap();
+        let outcome = execute_cutover(
+            &layout,
+            &state_dir,
+            &req,
+            &mut rt,
+            Duration::from_secs(2),
+            now + 100,
+        )
+        .unwrap();
         assert_eq!(outcome.state, "rolled_back");
         assert_eq!(outcome.active_version, "0.5.0");
         assert_eq!(outcome.failed_version.as_deref(), Some("0.5.2-bad"));
@@ -924,9 +939,15 @@ mod tests {
             restored_exe: None,
         };
 
-        let outcome =
-            execute_cutover(&layout, &state_dir, &req, &mut rt, Duration::from_secs(2), now + 100)
-                .unwrap();
+        let outcome = execute_cutover(
+            &layout,
+            &state_dir,
+            &req,
+            &mut rt,
+            Duration::from_secs(2),
+            now + 100,
+        )
+        .unwrap();
         assert_eq!(outcome.state, "rolled_back");
         assert_eq!(
             outcome.reason.as_deref(),
@@ -972,9 +993,19 @@ mod tests {
             stopped_count: 0,
             restored_exe: None,
         };
-        let err = execute_cutover(&layout, &state_dir, &req, &mut rt, Duration::from_secs(2), now + 100)
-            .unwrap_err();
+        let err = execute_cutover(
+            &layout,
+            &state_dir,
+            &req,
+            &mut rt,
+            Duration::from_secs(2),
+            now + 100,
+        )
+        .unwrap_err();
         assert!(err.contains("mismatch"), "unexpected error: {err}");
-        assert_eq!(rt.stopped_count, 0, "must never stop agent on tampered bundle");
+        assert_eq!(
+            rt.stopped_count, 0,
+            "must never stop agent on tampered bundle"
+        );
     }
 }

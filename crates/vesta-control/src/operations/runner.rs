@@ -220,6 +220,7 @@ struct LocalRequest {
     command: LocalCommand,
     reply: mpsc::SyncSender<Result<(), &'static str>>,
 }
+#[allow(clippy::large_enum_variant)]
 enum LocalCommand {
     Lifecycle(LocalAction),
     ReplaceLaunch(LaunchReplacement),

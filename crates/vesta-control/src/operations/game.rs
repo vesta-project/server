@@ -527,6 +527,7 @@ impl GameLifecycle {
 
 /// The one process owner a lifecycle drives: this agent's own child, or a game owned by
 /// the separate supervisor. Both expose the same guarded, generation-bound effects.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum ProcessBackend {
     Local(GameProcess),
     Supervised(RemoteProcess),

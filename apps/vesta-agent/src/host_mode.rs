@@ -387,8 +387,11 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         None
     };
     let (scheduler_stop_tx, scheduler_stop_rx) = tokio::sync::watch::channel(false);
-    let _update_scheduler =
-        crate::host_updates::spawn_policy_scheduler(router.clone(), state.clone(), scheduler_stop_rx);
+    let _update_scheduler = crate::host_updates::spawn_policy_scheduler(
+        router.clone(),
+        state.clone(),
+        scheduler_stop_rx,
+    );
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {request=signals.wait()=>{let _ = scheduler_stop_tx.send(true); watchdog.begin(request?);break},_=tick.tick()=>{

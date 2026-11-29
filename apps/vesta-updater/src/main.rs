@@ -44,9 +44,7 @@ fn main() -> ExitCode {
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 fn require_path(args: &[String], flag: &str) -> Result<PathBuf, String> {
@@ -57,9 +55,7 @@ fn require_path(args: &[String], flag: &str) -> Result<PathBuf, String> {
 
 fn dispatch(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
-        return Err(
-            "usage: vesta-updater <apply|status|run|serve-socket> [options]".into(),
-        );
+        return Err("usage: vesta-updater <apply|status|run|serve-socket> [options]".into());
     };
     let rest = &args[1..];
     match cmd {
@@ -90,10 +86,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(15);
 
-            let bytes = fs::read(&request_path)
-                .map_err(|_| "cutover_request_unreadable".to_owned())?;
-            let req: CutoverRequest = serde_json::from_slice(&bytes)
-                .map_err(|_| "cutover_request_invalid".to_owned())?;
+            let bytes =
+                fs::read(&request_path).map_err(|_| "cutover_request_unreadable".to_owned())?;
+            let req: CutoverRequest =
+                serde_json::from_slice(&bytes).map_err(|_| "cutover_request_invalid".to_owned())?;
             let layout = ReleaseLayout::new(install_root);
 
             let outcome = if let Some(unit) = systemd_unit {
@@ -110,8 +106,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     now_ms(),
                 )?
             } else {
-                let host_config =
-                    host_config.ok_or("missing --host-config or --systemd-unit")?;
+                let host_config = host_config.ok_or("missing --host-config or --systemd-unit")?;
                 let mut rt = ChildProcessRuntime {
                     host_config,
                     child: None,
@@ -156,8 +151,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let socket_path = require_path(rest, "--socket")?;
             let install_root = require_path(rest, "--install-root")?;
             let state_dir = require_path(rest, "--state-dir")?;
-            let unit = flag_value(rest, "--systemd-unit")
-                .unwrap_or_else(|| "vesta.service".into());
+            let unit = flag_value(rest, "--systemd-unit").unwrap_or_else(|| "vesta.service".into());
             let timeout_secs: u64 = flag_value(rest, "--trial-timeout-secs")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(15);
@@ -200,28 +194,22 @@ fn run_supervised_loop(
     rt.start_restored_agent(&active_exe)?;
 
     loop {
-        if trigger_file.is_file() {
-            if let Ok(bytes) = fs::read(&trigger_file) {
-                let _ = fs::remove_file(&trigger_file);
-                if let Ok(req) = serde_json::from_slice::<CutoverRequest>(&bytes) {
-                    let result = execute_cutover(
-                        &layout,
-                        state_dir,
-                        &req,
-                        &mut rt,
-                        trial_timeout,
-                        now_ms(),
-                    );
-                    if let Ok(payload) = match &result {
-                        Ok(outcome) => serde_json::to_vec_pretty(outcome),
-                        Err(err) => serde_json::to_vec_pretty(&serde_json::json!({
-                            "state": "failed",
-                            "reason": err,
-                            "updatedAtMs": now_ms(),
-                        })),
-                    } {
-                        let _ = fs::write(&response_file, payload);
-                    }
+        if trigger_file.is_file()
+            && let Ok(bytes) = fs::read(&trigger_file)
+        {
+            let _ = fs::remove_file(&trigger_file);
+            if let Ok(req) = serde_json::from_slice::<CutoverRequest>(&bytes) {
+                let result =
+                    execute_cutover(&layout, state_dir, &req, &mut rt, trial_timeout, now_ms());
+                if let Ok(payload) = match &result {
+                    Ok(outcome) => serde_json::to_vec_pretty(outcome),
+                    Err(err) => serde_json::to_vec_pretty(&serde_json::json!({
+                        "state": "failed",
+                        "reason": err,
+                        "updatedAtMs": now_ms(),
+                    })),
+                } {
+                    let _ = fs::write(&response_file, payload);
                 }
             }
         }
@@ -382,11 +370,7 @@ impl UpdaterRuntime for SystemdRuntime {
             .args(["is-active", "--quiet", &self.unit])
             .status()
             .ok()?;
-        if !output.success() {
-            Some(1)
-        } else {
-            None
-        }
+        if !output.success() { Some(1) } else { None }
     }
 }
 
@@ -405,8 +389,7 @@ fn serve_linux_socket(
         fs::create_dir_all(parent).map_err(|_| "updater_socket_dir_failed")?;
     }
     let _ = fs::remove_file(socket_path);
-    let listener =
-        UnixListener::bind(socket_path).map_err(|_| "updater_socket_bind_failed")?;
+    let listener = UnixListener::bind(socket_path).map_err(|_| "updater_socket_bind_failed")?;
     let layout = ReleaseLayout::new(install_root);
 
     if let Ok((mut stream, _)) = listener.accept() {

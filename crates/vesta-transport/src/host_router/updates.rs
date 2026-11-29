@@ -92,6 +92,7 @@ pub struct HostUpdateStatus {
     pub last_outcome: Option<UpdateOutcome>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", content = "data")]
 pub enum HostUpdateEvent {
@@ -129,7 +130,10 @@ pub enum HostUpdateEvent {
 impl HostUpdateEvent {
     fn sse_frame(&self) -> Bytes {
         let (event_name, data) = match self {
-            Self::Status(s) => ("update.status", serde_json::to_string(s).unwrap_or_default()),
+            Self::Status(s) => (
+                "update.status",
+                serde_json::to_string(s).unwrap_or_default(),
+            ),
             Self::StagingProgress {
                 target_version,
                 progress_bytes,
@@ -302,7 +306,9 @@ impl HostUpdateController {
         live_supervisions: &[LiveSupervisionInfo],
     ) -> Result<HostUpdateStatus, &'static str> {
         let backend = self.backend.as_ref().ok_or("host_updates_not_configured")?;
-        let policy = state.update_policy().map_err(|_| "host_state_unavailable")?;
+        let policy = state
+            .update_policy()
+            .map_err(|_| "host_state_unavailable")?;
         let result = backend.check_latest(policy.channel);
         {
             let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,7 +361,11 @@ impl HostUpdateController {
         if candidate.staged_dir.as_ref().is_some_and(|p| p.is_dir()) {
             return Ok(true);
         }
-        if self.barrier.begin_staging(&candidate.version, None).is_err() {
+        if self
+            .barrier
+            .begin_staging(&candidate.version, None)
+            .is_err()
+        {
             return Ok(false);
         }
         let barrier = self.barrier.clone();
@@ -380,9 +390,9 @@ impl HostUpdateController {
                 }
                 cached.last_error = None;
                 drop(cached);
-                let _ = self
-                    .events
-                    .send(HostUpdateEvent::Status(self.status(state, live_supervisions)));
+                let _ = self.events.send(HostUpdateEvent::Status(
+                    self.status(state, live_supervisions),
+                ));
                 Ok(true)
             }
             Err(err) => {
@@ -621,9 +631,9 @@ impl HostUpdateController {
             }
         }
         self.barrier.reset_idle();
-        let _ = self
-            .events
-            .send(HostUpdateEvent::Status(self.status(&state, &live_supervisions)));
+        let _ = self.events.send(HostUpdateEvent::Status(
+            self.status(&state, &live_supervisions),
+        ));
     }
 
     pub fn cancel(
@@ -723,10 +733,14 @@ pub(super) fn dispatch(
             }
             match router.updates.apply(state.clone(), supervisions, false) {
                 Ok(status) => routes::json(serde_json::to_value(status).expect("status json")),
-                Err("update_not_available") => failure(StatusCode::CONFLICT, "update_not_available"),
-                Err("update_already_staging" | "update_already_preparing" | "update_cutover_in_progress") => {
-                    failure(StatusCode::CONFLICT, "update_in_progress")
+                Err("update_not_available") => {
+                    failure(StatusCode::CONFLICT, "update_not_available")
                 }
+                Err(
+                    "update_already_staging"
+                    | "update_already_preparing"
+                    | "update_cutover_in_progress",
+                ) => failure(StatusCode::CONFLICT, "update_in_progress"),
                 Err(code) => failure(StatusCode::SERVICE_UNAVAILABLE, code),
             }
         }

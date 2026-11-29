@@ -87,8 +87,8 @@ impl HostUpdateBackend for LiveHostUpdateBackend {
             .map(|a| a.supervisor_ipc)
             .unwrap_or(vesta_supervisor::wire::VERSION);
         let staged_dir = self.staging_dir_for(&meta.version);
-        let already_staged = staged_dir.join("manifest.json").is_file()
-            && staged_dir.join("update.json").is_file();
+        let already_staged =
+            staged_dir.join("manifest.json").is_file() && staged_dir.join("update.json").is_file();
         Ok(Some(CandidateRelease {
             version: meta.version,
             channel,

@@ -455,7 +455,13 @@ impl ServerWorker for WorkerHandle {
             .map(|g| g.to_hex());
         let supervisor_version = rt.supervisor_version().ok().flatten();
         let supervisor_update_pending = rt.supervisor_update_pending().unwrap_or(false);
-        let state_db_path = Some(self.network.database().directory().database_file().to_path_buf());
+        let state_db_path = Some(
+            self.network
+                .database()
+                .directory()
+                .database_file()
+                .to_path_buf(),
+        );
         Some(LiveSupervisionInfo {
             server_id: self.server_id,
             generation_id,

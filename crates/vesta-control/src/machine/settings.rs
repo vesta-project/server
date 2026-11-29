@@ -229,15 +229,18 @@ impl HostState {
         {
             return Err(reject(Code::InvalidRequest));
         }
-        if let Some(Some(w)) = &patch.window {
-            if w.start_hour >= 24 || w.end_hour >= 24 || w.timezone.is_empty() || w.timezone.len() > 64 {
-                return Err(reject(Code::InvalidRequest));
-            }
+        if let Some(Some(w)) = &patch.window
+            && (w.start_hour >= 24
+                || w.end_hour >= 24
+                || w.timezone.is_empty()
+                || w.timezone.len() > 64)
+        {
+            return Err(reject(Code::InvalidRequest));
         }
-        if let Some(Some(srp)) = &patch.supervisor_restart_policy {
-            if srp.when_empty_minutes.is_some_and(|m| m > 24 * 60) {
-                return Err(reject(Code::InvalidRequest));
-            }
+        if let Some(Some(srp)) = &patch.supervisor_restart_policy
+            && srp.when_empty_minutes.is_some_and(|m| m > 24 * 60)
+        {
+            return Err(reject(Code::InvalidRequest));
         }
         self.write(|c| {
             super::access::require(c, actor, crate::identity::Capability::HostUpdatesManage)?;

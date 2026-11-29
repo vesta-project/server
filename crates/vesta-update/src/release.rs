@@ -420,7 +420,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     ];
     // Existing signed three- and four-component bundles remain valid; new bundles may
     // add the exact `vesta-updater` executable, covered by the same signature.
-    if !matches!(manifest.files.len(), 3 | 4 | 5)
+    if !matches!(manifest.files.len(), 3..=5)
         || manifest
             .files
             .iter()
