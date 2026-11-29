@@ -72,7 +72,7 @@ impl HostRouter {
         }
     }
     /// Enable the import job routes. `create` builds a registered server's
-    /// worker (normally `ImportJobs::create_worker` with the host clock).
+    /// worker (normally `ImportJobs::open_worker` with the Host's supervisor opener).
     pub fn with_imports(
         self,
         jobs: ImportJobs,

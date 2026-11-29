@@ -314,6 +314,8 @@ jobs:
 
       - name: Run serial Rust test shard
         env:
+          # Direct execution can and must exercise the real Windows breakaway path.
+          VESTA_REQUIRE_RESTART_E2E: "1"
           SHARD: ${{ matrix.shard }}
         run: |
           tar -xf target/ci-test-executables.tar
