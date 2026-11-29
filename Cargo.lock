@@ -3735,6 +3735,8 @@ dependencies = [
  "vesta-protocol",
  "vesta-server-install",
  "vesta-state",
+ "vesta-supervisor",
+ "vesta-update",
  "zeroize",
  "zip",
 ]

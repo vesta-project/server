@@ -12,6 +12,7 @@ mod host_local;
 mod host_local_windows;
 mod host_mode;
 mod host_output;
+mod host_updates;
 mod local_files;
 mod manage;
 mod output;

@@ -179,3 +179,17 @@ Use `storage-cleanup` to preview owner-only cleanup and submit the same targets
 with a UUID idempotency key.
 The `console-history` capability enables [backward console paging](console.md).
 The [host events design](host-events-design.md) describes the planned owner stream.
+
+## Seamless Host Updates (`host-updates` capability)
+
+When `GET /v1/host` advertises `"host-updates"`, the Host exposes an in-app update control plane backed by a 3-phase `UpdateBarrier` (`Staging -> Preparing -> Cutover`) and `vesta-updater`:
+
+- `GET /v1/host/update` (`host.view`): returns `{ currentVersion, configured, policy, phase, available, pendingSupervisors, lastCheckedAtMs, lastError, lastOutcome }`. `available.impact` reports `{ zeroDowntime, requiresGameRestart, pendingSupervisors, liveServerCount }`.
+- `GET /v1/host/update/events` (`host.view`): Server-Sent Events (`text/event-stream`) streaming initial `update.status` followed by `update.staging_progress`, `update.draining`, `host.restarting` (`{ toVersion, etaSec, reason }`), `update.completed`, and `update.rolled_back`.
+- `POST /v1/host/update/check` (`host.updates.manage`): checks signed release metadata on the configured channel (`stable` or `nightly`).
+- `POST /v1/host/update/apply` (`host.updates.manage`): stages if needed, enters `Preparing` (fencing new heavy/mutating jobs with `409 host_update_preparing` while allowing live gameplay, reads, `POST .../manage/console/command`, and in-flight jobs to finish cleanly), then enters `Cutover` (`503 host_updating` with `Retry-After: 2`), emits `host.restarting`, and hands off to `vesta-updater` for pre-cutover SQLite snapshot + verified hot-swap + automatic rollback.
+- `POST /v1/host/update/cancel` (`host.updates.manage`): cancels during `Staging` or `Preparing` and lowers the fence immediately (`409 update_cutover_in_progress` once cutover starts).
+- `PATCH /v1/host/update/policy` (`host.updates.manage`): updates `{ channel, mode: "automatic" | "stage_and_notify" | "manual", autoStage, window?, supervisorRestartPolicy? }`.
+
+Host-level update permission is `host.updates.manage` (held automatically by Host Owners, delegable at Host scope, never grantable on per-server roles).
+

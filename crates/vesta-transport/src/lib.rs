@@ -394,6 +394,7 @@ enum ReplyBody {
     },
     Artifact(Box<ArtifactBody>),
     File(Box<file_body::FileBody>),
+    Stream(tokio::sync::mpsc::Receiver<Bytes>),
 }
 impl ReplyBody {
     fn watch(&mut self, deadline: Arc<ConnectionDeadline>) {
@@ -409,6 +410,10 @@ impl ReplyBody {
             }
             Self::Artifact(body) => body.watch(deadline),
             Self::File(body) => body.watch(deadline),
+            Self::Stream(_) => {
+                // SSE event streams stay open across idle periods; clear the short request timer.
+                deadline.response_complete();
+            }
             Self::TimedBytes { .. } => unreachable!("response is watched once"),
         }
     }
@@ -523,6 +528,11 @@ impl Body for ReplyBody {
                 Poll::Ready(frame.map(Ok))
             }
             Self::File(body) => Pin::new(body.as_mut()).poll_frame(cx),
+            Self::Stream(rx) => match rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
             Self::Artifact(body) => {
                 if body.pending.is_none() {
                     let Some(mut stream) = body.stream.take() else {
@@ -565,6 +575,7 @@ impl Body for ReplyBody {
         match self {
             Self::Bytes(bytes) | Self::TimedBytes { bytes, .. } => bytes.is_empty(),
             Self::File(body) => body.is_end_stream(),
+            Self::Stream(_) => false,
             Self::Artifact(body) => {
                 body.pending.is_none() && body.stream.as_ref().is_none_or(|s| s.remaining == 0)
             }
@@ -577,7 +588,7 @@ impl Body for ReplyBody {
             }
             // Content-Length is set from the checked published size. Do not claim
             // completion while an unverified read is in flight.
-            Self::Artifact(_) | Self::File(_) => SizeHint::default(),
+            Self::Artifact(_) | Self::File(_) | Self::Stream(_) => SizeHint::default(),
         }
     }
 }

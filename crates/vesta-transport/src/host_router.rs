@@ -30,6 +30,7 @@ mod public_access;
 mod removed;
 mod startup;
 mod storage;
+pub mod updates;
 
 /// Builds the in-process worker for a registered imported server.
 pub type WorkerFactory = dyn Fn(Uuid, bool) -> Result<Worker, JobError> + Send + Sync;
@@ -54,9 +55,12 @@ pub struct HostRouter {
     storage: Arc<storage::Measurements>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     update_barrier: Arc<vesta_control::machine::UpdateBarrier>,
+    updates: Arc<updates::HostUpdateController>,
 }
 impl HostRouter {
     pub fn new(identity: Arc<HostIdentity>, name: String, folders: Arc<FolderBrowser>) -> Self {
+        let update_barrier = vesta_control::machine::UpdateBarrier::new();
+        let updates = updates::HostUpdateController::new(update_barrier.clone(), None);
         Self {
             identity,
             name,
@@ -70,7 +74,8 @@ impl HostRouter {
             removal_lock: Default::default(),
             storage: Default::default(),
             stopping: Default::default(),
-            update_barrier: vesta_control::machine::UpdateBarrier::new(),
+            update_barrier,
+            updates,
         }
     }
     pub fn with_update_barrier(
@@ -85,8 +90,20 @@ impl HostRouter {
                 worker.set_update_barrier(barrier.clone());
             }
         }
+        self.updates = updates::HostUpdateController::new(barrier.clone(), None);
         self.update_barrier = barrier;
         self
+    }
+    pub fn with_update_backend(
+        mut self,
+        backend: Arc<dyn updates::HostUpdateBackend>,
+    ) -> Self {
+        self.updates =
+            updates::HostUpdateController::new(self.update_barrier.clone(), Some(backend));
+        self
+    }
+    pub fn update_controller(&self) -> &Arc<updates::HostUpdateController> {
+        &self.updates
     }
     pub fn update_barrier(&self) -> &Arc<vesta_control::machine::UpdateBarrier> {
         &self.update_barrier
@@ -1579,6 +1596,7 @@ impl Application {
                 "resource-plan",
                 "removed-server-retention",
                 "console-history",
+                "host-updates",
             ];
             if self.router.imports.is_some() {
                 capabilities.extend(["removed-servers", "server-purge", "storage"]);
@@ -1605,6 +1623,9 @@ impl Application {
                 value["defaultOnAgentStart"] = json!(settings.default_on_agent_start);
             }
             return routes::json(value);
+        }
+        if path == "/v1/host/update" || path.starts_with("/v1/host/update/") {
+            return updates::dispatch(&self.router, actor, &host_caps, method, path, bytes);
         }
         let delegated = (method == Method::PATCH
             && path == "/v1/host"
@@ -1942,3 +1963,5 @@ impl Application {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod update_tests;

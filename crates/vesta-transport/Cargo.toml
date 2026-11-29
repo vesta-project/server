@@ -14,6 +14,8 @@ chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 ring = "=0.17.14"
 uuid.workspace = true
 vesta-control = { path = "../vesta-control" }
+vesta-supervisor.workspace = true
+vesta-update = { path = "../vesta-update" }
 vesta-server-install = { path = "../vesta-server-install" }
 vesta-protocol.workspace = true
 hyper.workspace = true

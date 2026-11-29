@@ -211,4 +211,147 @@ impl HostState {
             settings_in(c)
         })
     }
+
+    pub fn update_policy(&self) -> Result<HostUpdatePolicy> {
+        self.read(update_policy_in)
+    }
+
+    pub fn patch_update_policy(
+        &self,
+        actor: Actor,
+        patch: HostUpdatePolicyPatch,
+    ) -> Result<HostUpdatePolicy> {
+        if patch.channel.is_none()
+            && patch.mode.is_none()
+            && patch.auto_stage.is_none()
+            && patch.window.is_none()
+            && patch.supervisor_restart_policy.is_none()
+        {
+            return Err(reject(Code::InvalidRequest));
+        }
+        if let Some(Some(w)) = &patch.window {
+            if w.start_hour >= 24 || w.end_hour >= 24 || w.timezone.is_empty() || w.timezone.len() > 64 {
+                return Err(reject(Code::InvalidRequest));
+            }
+        }
+        if let Some(Some(srp)) = &patch.supervisor_restart_policy {
+            if srp.when_empty_minutes.is_some_and(|m| m > 24 * 60) {
+                return Err(reject(Code::InvalidRequest));
+            }
+        }
+        self.write(|c| {
+            super::access::require(c, actor, crate::identity::Capability::HostUpdatesManage)?;
+            let mut policy = update_policy_in(c)?;
+            if let Some(ch) = patch.channel {
+                policy.channel = ch;
+            }
+            if let Some(mode) = patch.mode {
+                policy.mode = mode;
+            }
+            if let Some(auto_stage) = patch.auto_stage {
+                policy.auto_stage = auto_stage;
+            }
+            if let Some(window) = patch.window {
+                policy.window = window;
+            }
+            if let Some(srp) = patch.supervisor_restart_policy {
+                policy.supervisor_restart_policy = srp;
+            }
+            let encoded =
+                serde_json::to_string(&policy).map_err(|_| reject(Code::InvalidRequest))?;
+            put_in(c, "host_update_policy", &encoded)?;
+            changed(
+                c,
+                false,
+                "host_update_policy_change",
+                &actor.audit(),
+                "host_update_policy",
+                self.now_ms(),
+            )?;
+            Ok(policy)
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostUpdateChannel {
+    #[default]
+    Stable,
+    Nightly,
+}
+
+impl HostUpdateChannel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostUpdateMode {
+    Automatic,
+    #[default]
+    StageAndNotify,
+    Manual,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUpdateWindow {
+    pub start_hour: u8,
+    pub end_hour: u8,
+    pub timezone: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SupervisorRestartPolicy {
+    pub when_empty_minutes: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUpdatePolicy {
+    pub channel: HostUpdateChannel,
+    pub mode: HostUpdateMode,
+    pub auto_stage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<HostUpdateWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_restart_policy: Option<SupervisorRestartPolicy>,
+}
+
+impl Default for HostUpdatePolicy {
+    fn default() -> Self {
+        Self {
+            channel: HostUpdateChannel::Stable,
+            mode: HostUpdateMode::StageAndNotify,
+            auto_stage: true,
+            window: None,
+            supervisor_restart_policy: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUpdatePolicyPatch {
+    pub channel: Option<HostUpdateChannel>,
+    pub mode: Option<HostUpdateMode>,
+    pub auto_stage: Option<bool>,
+    #[serde(default)]
+    pub window: Option<Option<HostUpdateWindow>>,
+    #[serde(default)]
+    pub supervisor_restart_policy: Option<Option<SupervisorRestartPolicy>>,
+}
+
+fn update_policy_in(c: &Connection) -> Result<HostUpdatePolicy> {
+    match setting_in(c, "host_update_policy")? {
+        None => Ok(HostUpdatePolicy::default()),
+        Some(raw) => serde_json::from_str(&raw).map_err(|_| reject(Code::InvalidRequest)),
+    }
 }

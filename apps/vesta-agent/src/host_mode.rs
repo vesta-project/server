@@ -229,6 +229,10 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
     .map_err(|_| "host_imports_unavailable")?;
     let factory = (jobs.clone(), clock.clone());
     let mut router = HostRouter::new(identity.clone(), config.name.clone(), folders)
+        .with_update_backend(Arc::new(crate::host_updates::LiveHostUpdateBackend::new(
+            base.to_path_buf(),
+            state_path.join("host.db"),
+        )))
         .with_startup_worker_factory(jobs.clone(), move |id, boot| {
             factory.0.open_worker(
                 id,
@@ -382,9 +386,12 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         eprintln!("Vesta Server LAN discovery needs discovery-interfaces in host.toml");
         None
     };
+    let (scheduler_stop_tx, scheduler_stop_rx) = tokio::sync::watch::channel(false);
+    let _update_scheduler =
+        crate::host_updates::spawn_policy_scheduler(router.clone(), state.clone(), scheduler_stop_rx);
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
-        tokio::select! {request=signals.wait()=>{watchdog.begin(request?);break},_=tick.tick()=>{
+        tokio::select! {request=signals.wait()=>{let _ = scheduler_stop_tx.send(true); watchdog.begin(request?);break},_=tick.tick()=>{
             // Claim and owner renames are re-announced on the next tick.
             let next=claim_state();
             let name=router.display_name();
