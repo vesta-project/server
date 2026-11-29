@@ -12,7 +12,7 @@ use vesta_transport::host_router::{
     HostRouter,
     updates::{CandidateRelease, HostUpdateBackend},
 };
-use vesta_update::{CutoverRequest, UpdateOutcome, load_updater_state, release};
+use vesta_update::{CutoverRequest, UpdateOutcome, UpdateSource, load_updater_state, release};
 
 /// Official Vesta Server release Ed25519 public key (matches `scripts/bootstrap/install.sh`).
 const OFFICIAL_RELEASE_KEY: &str =
@@ -28,6 +28,7 @@ pub struct LiveHostUpdateBackend {
     host_db_path: PathBuf,
     release_key: String,
     updater_state_dir: PathBuf,
+    local_source_dir: Option<PathBuf>,
 }
 
 impl LiveHostUpdateBackend {
@@ -47,6 +48,9 @@ impl LiveHostUpdateBackend {
                 data_root.join("updates").join("state")
             }
         };
+        let local_source_dir = std::env::var_os("VESTA_UPDATE_LOCAL_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             data_root,
             host_db_path,
@@ -55,11 +59,40 @@ impl LiveHostUpdateBackend {
                 .filter(|v| v.len() == 64)
                 .unwrap_or_else(|| OFFICIAL_RELEASE_KEY.to_owned()),
             updater_state_dir,
+            local_source_dir,
         }
     }
 
     fn staging_dir_for(&self, version: &str) -> PathBuf {
         self.data_root.join("updates").join("staging").join(version)
+    }
+
+    fn load_local_release(
+        &self,
+        local_dir: &Path,
+        channel: HostUpdateChannel,
+    ) -> Result<(release::Release, vesta_update::Metadata, Vec<u8>, Vec<u8>), String> {
+        let source = UpdateSource {
+            local: Some(local_dir.to_path_buf()),
+            base_url: None,
+            asset_prefix: None,
+        };
+        let (update_json, update_sig) = release::update_bytes(&source)?;
+        let meta: vesta_update::Metadata =
+            serde_json::from_slice(&update_json).map_err(|_| "update_metadata_invalid")?;
+        let loaded = release::load(release::Source {
+            local: Some(local_dir.to_path_buf()),
+            base_url: None,
+            manifest_sha256: meta.manifest_sha256.clone(),
+            release_key: self.release_key.clone(),
+            asset_prefix: None,
+        })?;
+        // Full signature, expiry, channel, and target verification via `Release::verified_update_metadata`.
+        let verified_meta = loaded.verified_update_metadata(now_ms())?;
+        if verified_meta.channel != channel.as_str() {
+            return Err("update_channel_mismatch".into());
+        }
+        Ok((loaded, verified_meta, update_json, update_sig))
     }
 }
 
@@ -73,22 +106,33 @@ fn now_ms() -> i64 {
 
 impl HostUpdateBackend for LiveHostUpdateBackend {
     fn check_latest(&self, channel: HostUpdateChannel) -> Result<Option<CandidateRelease>, String> {
-        let releases = release::official::catalog()?;
-        let nightly = matches!(channel, HostUpdateChannel::Nightly);
-        let tag = release::official::latest(&releases, nightly)?;
-        if tag == vesta_supervisor::RELEASE_VERSION {
-            return Ok(None);
-        }
-        let loaded = release::official::load(tag, &self.release_key)?;
-        let meta = loaded.verified_update_metadata(now_ms())?;
+        let meta = if let Some(local_dir) = &self.local_source_dir {
+            let (_, meta, _, _) = self.load_local_release(local_dir, channel)?;
+            if meta.version == vesta_supervisor::RELEASE_VERSION {
+                return Ok(None);
+            }
+            meta
+        } else {
+            let releases = release::official::catalog()?;
+            let nightly = matches!(channel, HostUpdateChannel::Nightly);
+            let tag = release::official::latest(&releases, nightly)?;
+            if tag == vesta_supervisor::RELEASE_VERSION {
+                return Ok(None);
+            }
+            let loaded = release::official::load(tag, &self.release_key)?;
+            loaded.verified_update_metadata(now_ms())?
+        };
+
         let supervisor_ipc = meta
             .activation
             .as_ref()
             .map(|a| a.supervisor_ipc)
             .unwrap_or(vesta_supervisor::wire::VERSION);
         let staged_dir = self.staging_dir_for(&meta.version);
-        let already_staged =
-            staged_dir.join("manifest.json").is_file() && staged_dir.join("update.json").is_file();
+        let already_staged = staged_dir.join("manifest.json").is_file()
+            && staged_dir.join("manifest.sig").is_file()
+            && staged_dir.join("update.json").is_file()
+            && staged_dir.join("update.sig").is_file();
         Ok(Some(CandidateRelease {
             version: meta.version,
             channel,
@@ -105,7 +149,16 @@ impl HostUpdateBackend for LiveHostUpdateBackend {
         candidate: &CandidateRelease,
         on_progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<PathBuf, String> {
-        let loaded = release::official::load(&candidate.version, &self.release_key)?;
+        let (loaded, update_json, update_sig) = if let Some(local_dir) = &self.local_source_dir {
+            let (loaded, _, u_json, u_sig) =
+                self.load_local_release(local_dir, candidate.channel)?;
+            (loaded, u_json, u_sig)
+        } else {
+            let loaded = release::official::load(&candidate.version, &self.release_key)?;
+            let (u_json, u_sig) = release::update_bytes(&loaded.update_source())?;
+            (loaded, u_json, u_sig)
+        };
+
         let stage_dir = self.staging_dir_for(&candidate.version);
         fs::create_dir_all(&stage_dir).map_err(|_| "update_stage_dir_unavailable")?;
         let total: u64 = loaded.manifest.files.iter().map(|f| f.size).sum();
@@ -113,6 +166,16 @@ impl HostUpdateBackend for LiveHostUpdateBackend {
         loaded.install(&stage_dir, &mut |_name, done, _file_total| {
             on_progress(cumulative.saturating_add(done), Some(total));
         })?;
+        // Write verified signed metadata + manifest proofs so `vesta-updater` can re-verify offline.
+        let (manifest_bytes, manifest_sig) = loaded.signed_manifest()?;
+        fs::write(stage_dir.join("manifest.json"), manifest_bytes)
+            .map_err(|_| "update_stage_proof_write_failed")?;
+        fs::write(stage_dir.join("manifest.sig"), manifest_sig)
+            .map_err(|_| "update_stage_proof_write_failed")?;
+        fs::write(stage_dir.join("update.json"), &update_json)
+            .map_err(|_| "update_stage_proof_write_failed")?;
+        fs::write(stage_dir.join("update.sig"), &update_sig)
+            .map_err(|_| "update_stage_proof_write_failed")?;
         cumulative = total;
         on_progress(cumulative, Some(total));
         Ok(stage_dir)

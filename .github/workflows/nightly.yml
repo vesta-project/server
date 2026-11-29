@@ -135,8 +135,8 @@ jobs:
         run: |
           if [ "$SERVER_RELEASE" = true ]; then
             rustup run 1.96.0 cargo build --locked --release --target '${{ matrix.rust_target }}' \
-              -p vesta-setup -p vesta-agent -p vesta-supervisor \
-              --bin vesta-setup --bin vesta-agent --bin vesta-supervisor --bin vesta
+              -p vesta-setup -p vesta-agent -p vesta-supervisor -p vesta-updater \
+              --bin vesta-setup --bin vesta-agent --bin vesta-supervisor --bin vesta --bin vesta-updater
           else
             rustup run 1.96.0 cargo build --locked --release --target '${{ matrix.rust_target }}' -p vesta-setup --bin vesta-setup
           fi
@@ -156,6 +156,7 @@ jobs:
             server/target/${{ matrix.rust_target }}/release/vesta-agent${{ matrix.suffix }}
             server/target/${{ matrix.rust_target }}/release/vesta-supervisor${{ matrix.suffix }}
             server/target/${{ matrix.rust_target }}/release/vesta${{ matrix.suffix }}
+            server/target/${{ matrix.rust_target }}/release/vesta-updater${{ matrix.suffix }}
           if-no-files-found: error
           retention-days: 2
 

@@ -58,7 +58,7 @@ pub struct Release {
     manifest_signature: Vec<u8>,
 }
 
-pub(crate) fn update_bytes(source: &crate::UpdateSource) -> Result<(Vec<u8>, Vec<u8>), String> {
+pub fn update_bytes(source: &crate::UpdateSource) -> Result<(Vec<u8>, Vec<u8>), String> {
     let prefix = source.asset_prefix.as_deref().unwrap_or("");
     if !matches!(
         prefix,
@@ -230,7 +230,7 @@ pub(crate) fn verify_manifest_bytes(
 }
 
 impl Release {
-    pub(crate) fn signed_manifest(&self) -> Result<(&[u8], &[u8]), String> {
+    pub fn signed_manifest(&self) -> Result<(&[u8], &[u8]), String> {
         self.ensure_intact()?;
         Ok((&self.signed_manifest, &self.manifest_signature))
     }

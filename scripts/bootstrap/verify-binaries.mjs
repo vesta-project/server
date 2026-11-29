@@ -10,6 +10,12 @@ export const targetFiles = Object.freeze({
   'linux-aarch64': ['vesta-setup', 'vesta-agent', 'vesta-supervisor', 'vesta'],
 });
 
+const optionalUpdaterFile = Object.freeze({
+  'windows-x86_64': 'vesta-updater.exe',
+  'linux-x86_64': 'vesta-updater',
+  'linux-aarch64': 'vesta-updater',
+});
+
 const expected = {
   'windows-x86_64': { format: 'PE32+', machine: 0x8664 },
   'linux-x86_64': { format: 'ELF64 little-endian', machine: 62 },
@@ -44,8 +50,11 @@ function matchesTarget(header, target) {
 
 export async function verifyBinaries(directory, target, installerOnly = false) {
   if (!expected[target]) throw new Error(`Unsupported target: ${target}`);
-  const files = installerOnly ? targetFiles[target].slice(0, 1) : targetFiles[target];
   const available = await readdir(directory);
+  const files = installerOnly ? targetFiles[target].slice(0, 1) : [...targetFiles[target]];
+  if (!installerOnly && available.includes(optionalUpdaterFile[target])) {
+    files.push(optionalUpdaterFile[target]);
+  }
   for (const name of files) {
     if (!available.includes(name)) throw new Error(`Missing required binary: ${name}`);
     const file = path.join(directory, name);

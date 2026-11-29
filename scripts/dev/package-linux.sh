@@ -10,8 +10,8 @@ fi
 mkdir -p "$output"
 output=$(realpath "$output")
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
-cargo build --release -p vesta-agent -p vesta-setup --bins
-for name in vesta vesta-agent vesta-setup vesta-supervisor; do
+cargo build --release -p vesta-agent -p vesta-setup -p vesta-updater --bins
+for name in vesta vesta-agent vesta-setup vesta-supervisor vesta-updater; do
  install -m 755 "$CARGO_TARGET_DIR/release/$name" "$output/$name"
 done
 install -m 755 scripts/bootstrap/install.sh "$output/install.sh"

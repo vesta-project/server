@@ -13,7 +13,7 @@ Type=simple
 User=vesta
 Group=vesta
 WorkingDirectory=$root
-ExecStart=/usr/local/lib/vesta/vesta-agent host $root/host.toml
+ExecStart=/usr/local/lib/vesta/current/vesta-agent host $root/host.toml
 Restart=on-failure
 RestartSec=3
 KillSignal=SIGTERM
@@ -403,8 +403,14 @@ for ((i=0;i<${#destinations[@]};i++)); do
  swapped=$((i+1))
  mv -fT -- "${staged[i]}" "${destinations[i]}"
 done
+if [[ ! -e /usr/local/lib/vesta/current && ! -L /usr/local/lib/vesta/current ]]; then
+ ln -s . /usr/local/lib/vesta/current
+fi
 if [[ $service == true ]]; then
  systemctl daemon-reload
+ if [[ -f /etc/systemd/system/vesta-updater.socket ]]; then
+  systemctl enable --now vesta-updater.socket || true
+ fi
  if [[ $start == true ]]; then
   start_attempted=true
   systemctl start vesta.service
