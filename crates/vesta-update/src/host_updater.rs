@@ -127,7 +127,7 @@ pub struct TrialReceipt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateOutcome {
-    pub state: String, // "idle" | "completed" | "rolled_back"
+    pub state: String, // "idle" | "completed" | "rolled_back" | "recovery_required"
     pub active_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_version: Option<String>,
@@ -154,7 +154,7 @@ pub struct UpdaterState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionJournal {
-    pub stage: String, // "prepared" | "snapshotted" | "candidate_started" | "committed" | "rolled_back"
+    pub stage: String, // "prepared" | "snapshotted" | "candidate_started" | "recovery_required"
     pub target_version: String,
     pub previous_version: Option<String>,
     pub snapshot_dir: PathBuf,
@@ -290,6 +290,11 @@ pub fn execute_cutover(
         &updater_state.channel,
         updater_state.last_seen_ms,
     )?;
+    match fs::symlink_metadata(state_dir.join("transaction.json")) {
+        Ok(_) => return Err("update_recovery_required:transaction_pending".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err("updater_journal_unreadable".into()),
+    }
 
     // 2. Re-verify Ed25519 signatures, anti-rollback sequence, and manifest BEFORE stopping agent!
     let (meta, manifest, manifest_bytes, manifest_sig) =
@@ -311,16 +316,14 @@ pub fn execute_cutover(
         .join("snapshots")
         .join(format!("{prev_version_label}-{now}"));
 
-    write_journal(
-        state_dir,
-        &TransactionJournal {
-            stage: "prepared".into(),
-            target_version: req.target_version.clone(),
-            previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
-            snapshot_dir: snapshot_dir.clone(),
-            started_at_ms: now,
-        },
-    )?;
+    let mut journal = TransactionJournal {
+        stage: "prepared".into(),
+        target_version: req.target_version.clone(),
+        previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
+        snapshot_dir: snapshot_dir.clone(),
+        started_at_ms: now,
+    };
+    write_journal(state_dir, &journal)?;
 
     // 4. Gracefully stop old vesta-agent (never touches supervisors/games).
     runtime.stop_agent()?;
@@ -338,16 +341,8 @@ pub fn execute_cutover(
         return Err(err);
     }
 
-    write_journal(
-        state_dir,
-        &TransactionJournal {
-            stage: "snapshotted".into(),
-            target_version: req.target_version.clone(),
-            previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
-            snapshot_dir: snapshot_dir.clone(),
-            started_at_ms: now,
-        },
-    )?;
+    journal.stage = "snapshotted".into();
+    write_journal(state_dir, &journal)?;
 
     // 6. Atomically flip `current` -> `<target_version>`.
     let next_pointer = ReleasePointer {
@@ -363,16 +358,8 @@ pub fn execute_cutover(
     let trial_file = state_dir.join(format!("trial-{}.json", std::process::id()));
     let _ = fs::remove_file(&trial_file);
 
-    write_journal(
-        state_dir,
-        &TransactionJournal {
-            stage: "candidate_started".into(),
-            target_version: req.target_version.clone(),
-            previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
-            snapshot_dir: snapshot_dir.clone(),
-            started_at_ms: now,
-        },
-    )?;
+    journal.stage = "candidate_started".into();
+    write_journal(state_dir, &journal)?;
 
     // 7. Start candidate agent and wait for verified readiness receipt.
     let trial_result = runtime
@@ -418,14 +405,28 @@ pub fn execute_cutover(
         }
         Err(reason) => {
             // 8b. Trial failed! Automatic self-healing rollback without touching live games!
-            let _ = runtime.stop_agent();
-            for (snap_path, orig_path) in &snapshot_map {
-                let _ = vesta_state::restore_sqlite_snapshot(snap_path, orig_path);
-            }
-            if let Some(prev) = &prior_pointer {
-                layout.restore_current(prev)?;
-                let prev_exe = layout.executable_in(&prev.version, "vesta-agent")?;
-                runtime.start_restored_agent(&prev_exe)?;
+            let rollback = (|| {
+                runtime
+                    .stop_agent()
+                    .map_err(|error| format!("update_rollback_stop_failed:{error}"))?;
+                for (snap_path, orig_path) in &snapshot_map {
+                    vesta_state::restore_sqlite_snapshot(snap_path, orig_path)
+                        .map_err(|_| "update_rollback_db_restore_failed".to_owned())?;
+                }
+                let previous = prior_pointer
+                    .as_ref()
+                    .ok_or("update_previous_release_missing")?;
+                layout.restore_current(previous)?;
+                let previous_agent = layout.executable_in(&previous.version, "vesta-agent")?;
+                runtime.start_restored_agent(&previous_agent)
+            })();
+            if let Err(error) = rollback {
+                return Err(record_recovery_required(
+                    state_dir,
+                    &mut journal,
+                    &mut updater_state,
+                    &error,
+                ));
             }
             let active_version = prior_pointer
                 .as_ref()
@@ -446,6 +447,35 @@ pub fn execute_cutover(
             Ok(outcome)
         }
     }
+}
+
+fn record_recovery_required(
+    state_dir: &Path,
+    journal: &mut TransactionJournal,
+    updater_state: &mut UpdaterState,
+    error: &str,
+) -> String {
+    journal.stage = "recovery_required".into();
+    let updated_at_ms = now_ms();
+    updater_state.last_seen_ms = updater_state.last_seen_ms.max(journal.started_at_ms);
+    updater_state.last_outcome = Some(UpdateOutcome {
+        state: journal.stage.clone(),
+        active_version: String::new(),
+        previous_version: journal.previous_version.clone(),
+        failed_version: Some(journal.target_version.clone()),
+        reason: Some(error.to_owned()),
+        updated_at_ms,
+    });
+    let journal_error = write_journal(state_dir, journal).err();
+    let state_error = save_updater_state(state_dir, updater_state).err();
+    let mut detail = format!("update_recovery_required:{error}");
+    if let Some(cause) = journal_error {
+        detail.push_str(&format!(" (journal {cause})"));
+    }
+    if let Some(cause) = state_error {
+        detail.push_str(&format!(" (updater state {cause})"));
+    }
+    detail
 }
 
 fn snapshot_databases(
@@ -620,12 +650,17 @@ mod tests {
     enum FakeMode {
         Healthy,
         CrashEarly,
+        CrashWithMissingSnapshot(PathBuf),
+        CrashWithStopFailure,
         MissSupervisor,
     }
 
     impl UpdaterRuntime for FakeRuntime {
         fn stop_agent(&mut self) -> Result<(), String> {
             self.stopped_count += 1;
+            if self.stopped_count == 2 && matches!(self.mode, FakeMode::CrashWithStopFailure) {
+                return Err("fixture_stop_failure".into());
+            }
             Ok(())
         }
 
@@ -642,7 +677,7 @@ mod tests {
                 conn.execute("INSERT INTO kv VALUES('candidate_bad','1')", [])
                     .unwrap();
             }
-            match self.mode {
+            match &self.mode {
                 FakeMode::Healthy => {
                     let version = agent_exe
                         .parent()
@@ -679,7 +714,8 @@ mod tests {
                     };
                     fs::write(trial_file, serde_json::to_vec(&receipt).unwrap()).unwrap();
                 }
-                FakeMode::CrashEarly => {}
+                FakeMode::CrashWithMissingSnapshot(snapshot) => fs::remove_file(snapshot).unwrap(),
+                FakeMode::CrashEarly | FakeMode::CrashWithStopFailure => {}
             }
             Ok(())
         }
@@ -690,7 +726,13 @@ mod tests {
         }
 
         fn candidate_exited(&mut self) -> Option<i32> {
-            matches!(self.mode, FakeMode::CrashEarly).then_some(42)
+            matches!(
+                self.mode,
+                FakeMode::CrashEarly
+                    | FakeMode::CrashWithMissingSnapshot(_)
+                    | FakeMode::CrashWithStopFailure
+            )
+            .then_some(42)
         }
     }
 
@@ -813,6 +855,16 @@ mod tests {
 
     #[test]
     fn failed_candidate_automatically_rolls_back_and_restores_sqlite_snapshot() {
+        check_candidate_rollback(None);
+    }
+
+    #[test]
+    fn failed_candidate_preserves_recovery_when_stop_or_database_restore_fails() {
+        check_candidate_rollback(Some("update_rollback_stop_failed"));
+        check_candidate_rollback(Some("update_rollback_db_restore_failed"));
+    }
+
+    fn check_candidate_rollback(expected_failure: Option<&str>) {
         let tmp = TempDir::new().unwrap();
         let install_root = tmp.path().join("install");
         let state_dir = tmp.path().join("updater-state");
@@ -879,22 +931,68 @@ mod tests {
         .unwrap();
 
         let mut rt = FakeRuntime {
-            mode: FakeMode::CrashEarly,
+            mode: match expected_failure {
+                Some("update_rollback_stop_failed") => FakeMode::CrashWithStopFailure,
+                Some(_) => FakeMode::CrashWithMissingSnapshot(
+                    data_root
+                        .join("updates/snapshots")
+                        .join(format!("0.5.0-{}", now + 100))
+                        .join("db-0.sqlite"),
+                ),
+                None => FakeMode::CrashEarly,
+            },
             db_to_mutate_on_candidate: Some(db_path.clone()),
             supervisors: vec![],
             stopped_count: 0,
             restored_exe: None,
         };
 
-        let outcome = execute_cutover(
+        let result = execute_cutover(
             &layout,
             &state_dir,
             &req,
             &mut rt,
             Duration::from_secs(2),
             now + 100,
-        )
-        .unwrap();
+        );
+        if let Some(expected) = expected_failure {
+            let reason = result.unwrap_err();
+            assert!(reason.starts_with(&format!("update_recovery_required:{expected}")));
+            assert!(rt.restored_exe.is_none());
+            assert_eq!(
+                layout.current().unwrap().unwrap().version,
+                req.target_version
+            );
+            let path = state_dir.join("transaction.json");
+            let journal: TransactionJournal =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(journal.stage, "recovery_required");
+            assert!(journal.snapshot_dir.is_dir());
+            assert_eq!(
+                load_updater_state(&state_dir)
+                    .unwrap()
+                    .unwrap()
+                    .last_outcome
+                    .unwrap()
+                    .state,
+                "recovery_required",
+            );
+            assert_eq!(
+                execute_cutover(
+                    &layout,
+                    &state_dir,
+                    &req,
+                    &mut rt,
+                    Duration::from_secs(1),
+                    now + 101
+                )
+                .unwrap_err(),
+                "update_recovery_required:transaction_pending",
+            );
+            assert_eq!(rt.stopped_count, 2);
+            return;
+        }
+        let outcome = result.unwrap();
         assert_eq!(outcome.state, "rolled_back");
         assert_eq!(outcome.active_version, "0.5.0");
         assert_eq!(outcome.failed_version.as_deref(), Some("0.5.2-bad"));
