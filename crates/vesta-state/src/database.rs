@@ -779,11 +779,36 @@ pub fn restore_sqlite_snapshot(
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent).map_err(|_| failure())?;
     }
-    let tmp = target_path.with_extension("restore.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::copy(snapshot_path, &tmp).map_err(|_| failure())?;
-    if let Ok(f) = std::fs::File::open(&tmp) {
-        let _ = f.sync_all();
+    let tmp = target_path.with_extension(format!("restore-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut temporary = options.open(&tmp).map_err(|_| failure())?;
+    let prepared = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, fchown};
+            let original = std::fs::symlink_metadata(target_path)?;
+            if !original.is_file() {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let created = temporary.metadata()?;
+            if original.uid() != created.uid() || original.gid() != created.gid() {
+                fchown(&temporary, Some(original.uid()), Some(original.gid()))?;
+            }
+            temporary.set_permissions(original.permissions())?;
+        }
+        std::io::copy(&mut std::fs::File::open(snapshot_path)?, &mut temporary)?;
+        temporary.sync_all()
+    })();
+    drop(temporary);
+    if prepared.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failure());
     }
     for companion in directory::database_paths(target_path).into_iter().skip(1) {
         match std::fs::remove_file(&companion) {
