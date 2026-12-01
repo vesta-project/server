@@ -645,6 +645,7 @@ pub struct Transport {
     address: SocketAddr,
     tls: Arc<tls::Material>,
     stop: watch::Sender<bool>,
+    admission: Option<tokio::sync::oneshot::Sender<()>>,
     complete: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -726,6 +727,7 @@ impl Transport {
             address,
             tls,
             stop,
+            admission: None,
             complete,
             thread: Some(thread),
         })
@@ -748,6 +750,12 @@ impl Transport {
     }
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+    pub fn resume_accepting(&mut self) -> Result<(), TransportError> {
+        if let Some(admission) = self.admission.take() {
+            admission.send(()).map_err(|_| TransportError::Runtime)?;
+        }
+        Ok(())
     }
     pub fn shutdown(mut self, timeout: Duration) -> Result<TransportShutdown, TransportError> {
         let _ = self.stop.send(true);

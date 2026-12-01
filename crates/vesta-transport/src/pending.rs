@@ -283,7 +283,13 @@ where
         .thread_name("vesta-pending-https")
         .build()
         .map_err(|_| TransportError::Runtime)?;
-    let (stop, stopped) = watch::channel(false);
+    let (stop, mut stopped) = watch::channel(false);
+    let (admission, admitted) = if listener.start_paused() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
     let (done, complete) = mpsc::sync_channel(1);
     let serving_tls = tls.clone();
     let config = listener.clone();
@@ -294,6 +300,13 @@ where
                 let Ok(socket) = TcpListener::from_std(socket) else {
                     return;
                 };
+                if let Some(admitted) = admitted {
+                    tokio::select! {
+                        biased;
+                        _ = stopped.changed() => return,
+                        result = admitted => if result.is_err() { return; },
+                    }
+                }
                 let app = make(serving_tls, &config);
                 serve_application(socket, config, app, stopped).await;
             });
@@ -304,6 +317,7 @@ where
         address,
         tls,
         stop,
+        admission,
         complete,
         thread: Some(thread),
     })

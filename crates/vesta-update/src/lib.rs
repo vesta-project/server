@@ -13,7 +13,7 @@ pub use host_updater::{
     ReattachedSupervisor, TrialReceipt, UpdateOutcome, UpdaterRuntime, UpdaterState,
     confirm_recovery, ensure_no_pending_cutover, evaluate_host_impact, execute_cutover,
     load_updater_state, provision_updater_state, restore_recovery_pointer, save_updater_state,
-    trust_installed_bundle,
+    trial_committed, trust_installed_bundle,
 };
 pub use metadata::{ActivationCompatibility, Metadata, Trust};
 pub use releases::{ReleaseLayout, ReleasePointer};

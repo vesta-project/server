@@ -48,12 +48,31 @@ pub struct StartupSettings {
     pub start_delay_seconds: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub enum StartupMode {
     #[default]
     Configured,
     Deferred,
     Managed(StartupSettings),
+    AfterTrial {
+        mode: Box<StartupMode>,
+        committed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+}
+
+impl StartupMode {
+    pub fn after_trial(
+        self,
+        committed: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        match committed {
+            Some(committed) => Self::AfterTrial {
+                mode: Box::new(self),
+                committed: committed.clone(),
+            },
+            None => self,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

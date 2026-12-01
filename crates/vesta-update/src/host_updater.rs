@@ -186,6 +186,7 @@ pub trait UpdaterRuntime {
         agent_exe: &Path,
         trial_file: &Path,
         trial_token: &str,
+        state_dir: &Path,
     ) -> Result<(), String>;
 
     /// Start the restored previous `vesta-agent` after a rollback (normal mode, no trial).
@@ -244,6 +245,18 @@ pub fn ensure_no_pending_cutover(state_dir: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err("updater_journal_unreadable".into()),
     }
+}
+
+/// A candidate may open its control plane only after durable local commit.
+pub fn trial_committed(state_dir: &Path, version: &str) -> bool {
+    ensure_no_pending_cutover(state_dir).is_ok()
+        && load_updater_state(state_dir)
+            .ok()
+            .flatten()
+            .and_then(|state| state.last_outcome)
+            .is_some_and(|outcome| {
+                outcome.state == "completed" && outcome.active_version == version
+            })
 }
 
 fn lock_cutover(state_dir: &Path) -> Result<fs::File, String> {
@@ -564,7 +577,7 @@ pub fn execute_cutover(
 
     // 7. Start candidate agent and wait for verified readiness receipt.
     let trial_result = runtime
-        .start_candidate_agent(&candidate_exe, &trial_file, &trial_token)
+        .start_candidate_agent(&candidate_exe, &trial_file, &trial_token, state_dir)
         .and_then(|()| {
             wait_for_trial_receipt(
                 &trial_file,
@@ -917,8 +930,19 @@ mod tests {
             agent_exe: &Path,
             trial_file: &Path,
             trial_token: &str,
+            state_dir: &Path,
         ) -> Result<(), String> {
             assert!(agent_exe.is_file(), "candidate exe must exist on disk");
+            assert!(!trial_committed(
+                state_dir,
+                agent_exe
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            ));
             if let Some(db_path) = &self.db_to_mutate_on_candidate {
                 // Simulate candidate running a schema/data mutation before crashing!
                 let conn = rusqlite::Connection::open(db_path).unwrap();

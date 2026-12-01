@@ -515,6 +515,7 @@ pub struct TlsListener {
     peer_requests_per_minute: u32,
     peer_connections_per_minute: u32,
     session_requests_per_minute: u32,
+    start_paused: bool,
 }
 impl TlsListener {
     /// Machine listener: explicit TLS paths, LAN binds allowed, bounded defaults.
@@ -550,7 +551,16 @@ impl TlsListener {
             peer_requests_per_minute: default_peer_requests(),
             peer_connections_per_minute: default_peer_connections(),
             session_requests_per_minute: default_session_requests(),
+            start_paused: false,
         })
+    }
+    /// Bind and validate the managed listener before opening it to requests.
+    pub fn paused(mut self) -> Self {
+        self.start_paused = true;
+        self
+    }
+    pub fn start_paused(&self) -> bool {
+        self.start_paused
     }
     /// Operator-advertised HTTPS base URL; never inferred from bind or peer headers.
     pub fn public_endpoint(&self) -> Option<&str> {
@@ -797,6 +807,7 @@ impl HostConfiguration {
                     peer_requests_per_minute,
                     peer_connections_per_minute,
                     session_requests_per_minute,
+                    start_paused: false,
                 })
             }
         };

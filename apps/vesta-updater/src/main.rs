@@ -413,12 +413,14 @@ impl UpdaterRuntime for ChildProcessRuntime {
         agent_exe: &Path,
         trial_file: &Path,
         trial_token: &str,
+        state_dir: &Path,
     ) -> Result<(), String> {
         let child = Command::new(agent_exe)
             .arg("host")
             .arg(&self.host_config)
             .env("VESTA_UPDATE_TRIAL_FILE", trial_file)
             .env("VESTA_UPDATE_TRIAL_TOKEN", trial_token)
+            .env("VESTA_UPDATE_TRIAL_STATE_DIR", state_dir)
             .stdin(Stdio::null())
             .spawn()
             .map_err(|_| "candidate_spawn_failed".to_owned())?;
@@ -609,6 +611,7 @@ impl UpdaterRuntime for SystemdRuntime {
         _agent_exe: &Path,
         trial_file: &Path,
         trial_token: &str,
+        state_dir: &Path,
     ) -> Result<(), String> {
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -630,9 +633,10 @@ impl UpdaterRuntime for SystemdRuntime {
                 .map_err(|_| "updater_trial_file_permissions_failed")?;
         }
         let conf = format!(
-            "Environment=VESTA_UPDATE_TRIAL_FILE={}\nEnvironment=VESTA_UPDATE_TRIAL_TOKEN={}\nEnvironment=VESTA_UPDATE_TRIAL_PRECREATED=1\nReadWritePaths={}\n",
+            "Environment=VESTA_UPDATE_TRIAL_FILE={}\nEnvironment=VESTA_UPDATE_TRIAL_TOKEN={}\nEnvironment=VESTA_UPDATE_TRIAL_STATE_DIR={}\nEnvironment=VESTA_UPDATE_TRIAL_PRECREATED=1\nReadWritePaths={}\n",
             trial_file.display(),
             trial_token,
+            state_dir.display(),
             trial_file.display(),
         );
         self.controlled_start(&conf)

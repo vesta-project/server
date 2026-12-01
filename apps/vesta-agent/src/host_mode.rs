@@ -3,7 +3,10 @@ use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use vesta_control::{
@@ -82,6 +85,22 @@ pub async fn run(source: &Path) -> ExitCode {
 async fn run_inner(source: &Path) -> Result<(), &'static str> {
     let mut signals = crate::shutdown_signal::ShutdownSignal::register()?;
     let watchdog = crate::shutdown::ExitWatchdog::arm(signals.observer())?;
+    let trial = match (
+        std::env::var_os("VESTA_UPDATE_TRIAL_FILE"),
+        std::env::var_os("VESTA_UPDATE_TRIAL_TOKEN"),
+        std::env::var_os("VESTA_UPDATE_TRIAL_STATE_DIR"),
+    ) {
+        (None, None, None) => None,
+        (Some(file), Some(token), Some(state_dir)) => Some((
+            PathBuf::from(file),
+            token
+                .into_string()
+                .map_err(|_| "host_trial_configuration_invalid")?,
+            PathBuf::from(state_dir),
+        )),
+        _ => return Err("host_trial_configuration_invalid"),
+    };
+    let worker_admission = trial.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
     let source = std::path::absolute(source).map_err(|_| "host_config_invalid")?;
     let base = source.parent().ok_or("host_config_invalid")?;
     let bytes = std::fs::read(&source).map_err(|_| "host_config_unreadable")?;
@@ -227,18 +246,19 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         }),
     )
     .map_err(|_| "host_imports_unavailable")?;
-    let factory = (jobs.clone(), clock.clone());
+    let factory = (jobs.clone(), clock.clone(), worker_admission.clone());
     let mut router = HostRouter::new(identity.clone(), config.name.clone(), folders)
         .with_update_backend(Arc::new(crate::host_updates::LiveHostUpdateBackend::new(
             base.to_path_buf(),
             state_path.join("host.db"),
         )))
         .with_startup_worker_factory(jobs.clone(), move |id, boot| {
-            factory.0.open_worker(
+            factory.0.open_worker_after_trial(
                 id,
                 factory.1.clone(),
                 boot,
                 crate::supervision::open_managed,
+                factory.2.as_ref(),
             )
         })
         .with_storage_java_cache(java_root.clone())
@@ -265,6 +285,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         let worker_base = base.to_path_buf();
         let clock = clock.clone();
         let state = state.clone();
+        let worker_admission = worker_admission.clone();
         router = router.with_configured_worker(
             entry.server_id,
             worker_source.clone(),
@@ -287,7 +308,8 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
                         .map_or(StartupMode::Configured, StartupMode::Managed)
                 } else {
                     StartupMode::Deferred
-                };
+                }
+                .after_trial(worker_admission.as_ref());
                 Worker::open_with_policy(
                     config,
                     clock.clone(),
@@ -318,18 +340,21 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         path(&config.private_key),
     )
     .map_err(|_| "host_listener_invalid")?;
-    let transport = Transport::start_host(router.clone(), &listener)
+    let listener = if trial.is_some() {
+        listener.paused()
+    } else {
+        listener
+    };
+    let mut transport = Transport::start_host(router.clone(), &listener)
         .map_err(|_| "host_listener_unavailable")?;
-    let local = crate::host_local::Server::start(&state_path, identity.clone())
-        .await
-        .map_err(|_| "host_local_unavailable")?;
+    let mut local =
+        crate::host_local::Server::start(&state_path, identity.clone(), trial.is_some())
+            .await
+            .map_err(|_| "host_local_unavailable")?;
     let snap = state.snapshot().map_err(|_| "host_state_unavailable")?;
     // If launched by `vesta-updater` for a readiness trial, emit the verified receipt
     // proving HostState, HostIdentity, TLS binding, and live supervisor reattachment.
-    if let (Some(trial_file), Some(trial_token)) = (
-        std::env::var_os("VESTA_UPDATE_TRIAL_FILE"),
-        std::env::var("VESTA_UPDATE_TRIAL_TOKEN").ok(),
-    ) {
+    if let Some((trial_file, trial_token, state_dir)) = trial {
         let reattached_supervisors = router
             .live_supervisions()
             .into_iter()
@@ -349,26 +374,26 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
             host_identity_ok: transport.tls_fingerprint().is_ok(),
             reattached_supervisors,
         };
-        if let Ok(bytes) = serde_json::to_vec(&receipt) {
-            let target = PathBuf::from(trial_file);
-            if std::env::var_os("VESTA_UPDATE_TRIAL_PRECREATED").as_deref()
-                == Some(std::ffi::OsStr::new("1"))
-            {
-                use std::io::Write;
-                if let Ok(mut receipt_file) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&target)
-                {
-                    let _ = receipt_file.write_all(&bytes);
-                }
-            } else {
-                let tmp = target.with_extension("tmp");
-                if std::fs::write(&tmp, &bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, &target);
-                }
+        write_trial_receipt(&trial_file, &receipt)?;
+        let admission = async {
+            while !vesta_update::trial_committed(&state_dir, &receipt.version) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = signals.wait() => return Err("host_trial_stopped"),
+            result = tokio::time::timeout(Duration::from_secs(120), admission) => {
+                result.map_err(|_| "host_trial_commit_timeout")?;
             }
         }
+        if let Some(admission) = worker_admission {
+            admission.store(true, Ordering::Release);
+        }
+        transport
+            .resume_accepting()
+            .map_err(|_| "host_listener_unavailable")?;
+        local.resume_accepting()?;
     }
     println!("Vesta Server is running on {}", transport.local_addr());
     let claim_state = || {
@@ -486,5 +511,29 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         Ok(())
     } else {
         Err("host_shutdown_incomplete")
+    }
+}
+
+fn write_trial_receipt(
+    path: &Path,
+    receipt: &vesta_update::TrialReceipt,
+) -> Result<(), &'static str> {
+    use std::io::Write;
+    let failed = |_| "host_trial_receipt_unavailable";
+    let bytes = serde_json::to_vec(receipt).map_err(|_| "host_trial_receipt_unavailable")?;
+    if std::env::var_os("VESTA_UPDATE_TRIAL_PRECREATED").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(&bytes))
+            .map_err(failed)
+    } else {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &bytes)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(failed)
     }
 }
