@@ -1,6 +1,41 @@
 //! Format constraints remain reviewable; historical buffer sizes are not install limits.
 use super::*;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
+
+use super::super::super::PackError;
+
+const MAX_IMPORT_BYTES: u64 = super::super::create_pack::CREATE_UPLOAD_MAX_EXTRACTED;
+const MAX_IMPORT_ENTRIES: usize = super::super::create_pack::CREATE_UPLOAD_MAX_FILES;
+
+pub(in crate::packs::workspace) fn open_package<R: Read + Seek>(
+    mut reader: R,
+) -> std::result::Result<zip::ZipArchive<R>, PackError> {
+    if reader
+        .seek(SeekFrom::End(0))
+        .map_err(|_| PackError::InvalidArchive)?
+        > MAX_IMPORT_BYTES
+    {
+        return Err(PackError::TooLarge);
+    }
+    reader.rewind().map_err(|_| PackError::InvalidArchive)?;
+    let mut zip = crate::zip_archive::open(reader).map_err(|_| PackError::InvalidArchive)?;
+    if zip.len() > MAX_IMPORT_ENTRIES
+        || zip
+            .decompressed_size()
+            .is_none_or(|size| size > MAX_IMPORT_BYTES as u128)
+    {
+        return Err(PackError::TooLarge);
+    }
+    for index in 0..zip.len() {
+        let member = zip
+            .by_index_raw(index)
+            .map_err(|_| PackError::InvalidArchive)?;
+        if member.size() > vesta_protocol::pack::catalogue::MAX_FILE_SIZE {
+            return Err(PackError::TooLarge);
+        }
+    }
+    Ok(zip)
+}
 
 fn warning(rule: &str, item: &str, actual: u64, limit: u64) -> InstallWarning {
     InstallWarning {
@@ -25,8 +60,10 @@ pub(crate) fn inspect(
     compressed: u64,
     item: &str,
 ) -> Result<Vec<InstallWarning>> {
-    let mut zip =
-        zip::ZipArchive::new(reader).map_err(|_| super::super::super::PackError::InvalidArchive)?;
+    if compressed > MAX_IMPORT_BYTES {
+        return Err(PackError::TooLarge.into());
+    }
+    let mut zip = open_package(reader)?;
     let mut warnings = Vec::new();
     exceeded(
         &mut warnings,
@@ -164,6 +201,19 @@ pub(super) fn manifest_warnings(
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn oversized_upload_is_rejected_before_opening_the_archive() {
+        let result = inspect(
+            Cursor::new(Vec::<u8>::new()),
+            MAX_IMPORT_BYTES + 1,
+            "upload",
+        );
+        assert!(matches!(
+            result,
+            Err(ReleaseError::Pack(PackError::TooLarge))
+        ));
+    }
     #[test]
     fn thresholds_are_inclusive_and_have_reviewable_identity() {
         let mut warnings = Vec::new();

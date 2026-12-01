@@ -38,6 +38,7 @@ pub mod worker;
 pub mod world;
 
 mod error;
+mod zip_archive;
 
 pub use error::{ControlError, IdentityErrorCode};
 pub type Result<T> = std::result::Result<T, ControlError>;

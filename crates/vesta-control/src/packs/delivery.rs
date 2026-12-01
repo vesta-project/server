@@ -254,7 +254,7 @@ fn rebase(format: ArtifactFormat, bytes: &[u8], revision: u64, minimum: u64) -> 
     if format != ArtifactFormat::Vesta {
         return Ok(bytes.to_vec());
     }
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| unavailable())?;
+    let mut zip = crate::zip_archive::open(Cursor::new(bytes)).map_err(|_| unavailable())?;
     let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for n in 0..zip.len() {
         let mut entry = zip.by_index(n).map_err(|_| unavailable())?;

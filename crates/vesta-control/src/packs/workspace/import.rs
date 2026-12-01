@@ -1,4 +1,5 @@
 //! Bounded archive ingestion. Imported download URLs never become fetch authority.
+use super::install::archive_policy::open_package;
 use super::*;
 use crate::content::{Provider, ProviderClient, UreqProviderClient};
 use crate::packs::payload::{Payload, Store};
@@ -100,12 +101,11 @@ impl PackWorkspace {
             .with_deadline(std::time::Instant::now() + std::time::Duration::from_secs(120))
             .map_err(ReleaseError::from)?;
         let providers = &bounded_providers;
-        let zip = zip::ZipArchive::new(
+        let zip = open_package(
             store
                 .verify(&payload)
                 .map_err(super::super::PackError::from)?,
-        )
-        .map_err(|_| invalid())?;
+        )?;
         let names: Vec<_> = zip.file_names().map(str::to_owned).collect();
         let format = if names.iter().any(|n| n == "modrinth.index.json") {
             "mrpack"
@@ -464,13 +464,19 @@ pub(super) fn parse_curseforge_runtime(payload: &Payload, store: &Store) -> Resu
 pub(super) fn parse_curseforge_runtime_reader(
     file: impl Read + std::io::Seek,
 ) -> Result<PackManifest> {
-    let mut zip = zip::ZipArchive::new(file).map_err(|_| invalid())?;
-    let mut manifest = zip.by_name("manifest.json").map_err(|_| invalid())?;
+    let mut zip = open_package(file)?;
+    let manifest = zip.by_name("manifest.json").map_err(|_| invalid())?;
     if manifest.size() > 1024 * 1024 {
         return Err(invalid());
     }
     let mut bytes = Vec::new();
-    manifest.read_to_end(&mut bytes).map_err(|_| invalid())?;
+    manifest
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(invalid());
+    }
     let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let loader = document["minecraft"]["modLoaders"]
         .as_array()
@@ -513,12 +519,13 @@ pub(super) fn parse_curseforge_runtime_reader(
     Ok(result)
 }
 pub(super) fn parse_modrinth_runtime_reader(file: impl Read + Seek) -> Result<PackManifest> {
-    let mut zip = zip::ZipArchive::new(file).map_err(|_| invalid())?;
+    let mut zip = open_package(file)?;
     let manifest = zip.by_name("modrinth.index.json").map_err(|_| invalid())?;
     if manifest.size() > 1024 * 1024 {
         return Err(invalid());
     }
-    let document: serde_json::Value = serde_json::from_reader(manifest).map_err(|_| invalid())?;
+    let document: serde_json::Value =
+        serde_json::from_reader(manifest.take(1024 * 1024 + 1)).map_err(|_| invalid())?;
     let deps = &document["dependencies"];
     let (loader, version) = [
         ("forge", ClientLoader::Forge),
@@ -604,7 +611,7 @@ fn parse_zip(
     progress: Option<&dyn Fn(usize, usize, u64) -> Result<()>>,
 ) -> Result<(PackManifest, Vec<ArchiveBody>)> {
     let invalid = || ReleaseError::Pack(super::super::PackError::InvalidArchive);
-    let mut zip = zip::ZipArchive::new(reader).map_err(|_| invalid())?;
+    let mut zip = open_package(reader)?;
     let store = store.map(|store| std::sync::Arc::new(store.clone()));
     let mut files = std::collections::BTreeMap::new();
     let mut total = 0u64;
@@ -614,8 +621,15 @@ fn parse_zip(
         {
             progress(i, zip.len(), total)?;
         }
-        let mut f = zip.by_index(i).map_err(|_| invalid())?;
+        let f = zip.by_index(i).map_err(|_| invalid())?;
         let name = f.name().to_string();
+        if matches!(
+            name.as_str(),
+            "manifest.json" | "modrinth.index.json" | vesta_protocol::pack::INDEX_NAME
+        ) && f.size() > vesta_protocol::pack::catalogue::MAX_JSON_BYTES as u64
+        {
+            return Err(super::super::PackError::TooLarge.into());
+        }
         vesta_protocol::pack::catalogue::RelativePath::parse(name.trim_end_matches('/')).map_err(
             |_| ReleaseError::Refusal {
                 code: "pack_path_invalid",
@@ -649,16 +663,25 @@ fn parse_zip(
         total = total
             .checked_add(f.size())
             .ok_or(super::super::PackError::TooLarge)?;
+        if store.is_none() && total > MAX_BLOBS as u64 {
+            return Err(super::super::PackError::TooLarge.into());
+        }
+        let declared = f.size();
+        let mut bounded = f.take(declared + 1);
         let body = if let Some(store) = &store {
-            let declared = f.size();
-            let payload = store.put(&mut f).map_err(super::super::PackError::from)?;
+            let payload = store
+                .put(&mut bounded)
+                .map_err(super::super::PackError::from)?;
             if payload.size != declared {
                 return Err(invalid());
             }
             ArchiveBody::Disk(store.clone(), payload)
         } else {
             let mut body = Vec::new();
-            f.read_to_end(&mut body).map_err(|_| invalid())?;
+            bounded.read_to_end(&mut body).map_err(|_| invalid())?;
+            if body.len() as u64 != declared {
+                return Err(invalid());
+            }
             ArchiveBody::Memory(body)
         };
         if files.insert(name, body).is_some() {
@@ -720,7 +743,11 @@ fn parse_zip(
             };
             if icon_path.as_deref() == Some(&file.path) {
                 if let EntrySource::Upload { sha256 } = source {
-                    icon_mime(&blobs.last().ok_or_else(invalid)?.bytes()?)?;
+                    let icon = blobs.last().ok_or_else(invalid)?;
+                    if icon.size() > 262144 {
+                        return Err(super::super::PackError::TooLarge.into());
+                    }
+                    icon_mime(&icon.bytes()?)?;
                     manifest.icon = Some(sha256);
                     continue;
                 } else {

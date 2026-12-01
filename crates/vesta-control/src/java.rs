@@ -397,7 +397,8 @@ fn extract(bytes: &[u8], stage: &Path, zip: bool) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut links = Vec::new();
     if zip {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| bad())?;
+        let mut archive =
+            crate::zip_archive::open(std::io::Cursor::new(bytes)).map_err(|_| bad())?;
         if archive.len() > 20000 {
             return Err(bad());
         }

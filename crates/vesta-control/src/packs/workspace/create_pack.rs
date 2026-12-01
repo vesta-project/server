@@ -100,7 +100,7 @@ fn manifest_review(
 /// rule the server's pack engine uses for mod entries). Such a pack cannot run
 /// on Vanilla, and the pack install would refuse it, so planning blocks it.
 fn lists_mods(file: impl Read + std::io::Seek) -> std::result::Result<bool, &'static str> {
-    let mut zip = zip::ZipArchive::new(file).map_err(|_| "pack_invalid")?;
+    let mut zip = super::install::archive_policy::open_package(file).map_err(|_| "pack_invalid")?;
     let mut index = Vec::new();
     zip.by_name("modrinth.index.json")
         .map_err(|_| "pack_invalid")?
@@ -224,7 +224,8 @@ pub fn review_create_uploaded_pack(
             blocking: false,
         })
         .collect();
-    let mut zip = zip::ZipArchive::new(open()?).map_err(|_| "pack_invalid")?;
+    let mut zip =
+        super::install::archive_policy::open_package(open()?).map_err(|_| "pack_invalid")?;
     let modrinth = zip.by_name("modrinth.index.json").is_ok();
     let curseforge = !modrinth && zip.by_name("manifest.json").is_ok();
     let manifest = if modrinth {
@@ -269,7 +270,13 @@ pub const CREATE_UPLOAD_MAX_FILES: usize = 100_000;
 /// files and 16 GiB extracted. `unsafe_archive` or `source_too_large`.
 pub fn check_create_upload_archive(path: &Path) -> std::result::Result<u64, &'static str> {
     let file = std::fs::File::open(path).map_err(|_| "unsafe_archive")?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|_| "unsafe_archive")?;
+    let mut zip = super::install::archive_policy::open_package(file).map_err(|error| {
+        if matches!(error, crate::packs::PackError::TooLarge) {
+            "source_too_large"
+        } else {
+            "unsafe_archive"
+        }
+    })?;
     if zip.len() > CREATE_UPLOAD_MAX_FILES {
         return Err("source_too_large");
     }

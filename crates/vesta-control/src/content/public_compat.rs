@@ -207,7 +207,7 @@ fn live_public_compat_range() -> std::result::Result<(), String> {
     // Precharge the existing48-request guard to allow at most16additional requests.
     // This is solely a stricter test budget; production range policy is untouched.
     remote.requests = 32;
-    let mut zip = zip::ZipArchive::new(remote).map_err(|_| "range_zip")?;
+    let mut zip = crate::zip_archive::open(remote).map_err(|_| "range_zip")?;
     let mut file = zip
         .by_name("modrinth.index.json")
         .map_err(|e| format!("range_manifest:{e}"))?;

@@ -145,7 +145,7 @@ pub(crate) fn open(input: Input, limits: BuildLimits, deadline: Instant) -> Resu
         return Err(Error::ChangedInput);
     }
     preflight(&mut file, metadata.len(), limits.entries)?;
-    let zip = ZipArchive::new(file).map_err(|_| Error::InvalidArchive)?;
+    let zip = crate::zip_archive::open(file).map_err(|_| Error::InvalidArchive)?;
     if zip.len() > limits.entries {
         return Err(Error::TooLarge);
     }
