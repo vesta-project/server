@@ -205,8 +205,16 @@ fn write_journal(state_dir: &Path, journal: &TransactionJournal) -> Result<(), S
     write_atomic(&state_dir.join("transaction.json"), &bytes)
 }
 
-fn clear_journal(state_dir: &Path) {
-    let _ = fs::remove_file(state_dir.join("transaction.json"));
+fn clear_journal(state_dir: &Path) -> Result<(), String> {
+    remove_if_present(&state_dir.join("transaction.json"))
+        .map_err(|_| "updater_journal_remove_failed".into())
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -305,61 +313,73 @@ pub fn execute_cutover(
     // 3. Install verified binaries into immutable `releases/<target_version>/`.
     layout.install_verified_files(&manifest, &manifest_bytes, &manifest_sig, &req.staged_dir)?;
 
-    let prior_pointer = layout.current()?;
-    let prev_version_label = prior_pointer
-        .as_ref()
-        .map(|p| p.version.clone())
-        .unwrap_or_else(|| "initial".into());
+    let prior_pointer = layout.current()?.ok_or("update_previous_release_missing")?;
+    let previous_agent = layout.executable_in(&prior_pointer.version, "vesta-agent")?;
+    let candidate_exe = layout.executable_in(&req.target_version, "vesta-agent")?;
     let snapshot_dir = req
         .data_root
         .join("updates")
         .join("snapshots")
-        .join(format!("{prev_version_label}-{now}"));
-
-    let mut journal = TransactionJournal {
-        stage: "prepared".into(),
-        target_version: req.target_version.clone(),
-        previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
-        snapshot_dir: snapshot_dir.clone(),
-        started_at_ms: now,
-    };
-    write_journal(state_dir, &journal)?;
-
-    // 4. Gracefully stop old vesta-agent (never touches supervisors/games).
-    runtime.stop_agent()?;
-
-    // 5. Snapshot every registered SQLite DB (`host.db` + server DBs) into standalone DELETE-mode files.
-    let mut snapshot_map: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if let Err(err) = snapshot_databases(&req.db_paths, &snapshot_dir, &mut snapshot_map) {
-        // Restore previous agent before returning failure.
-        if let Some(prev) = &prior_pointer
-            && let Ok(prev_exe) = layout.executable_in(&prev.version, "vesta-agent")
-        {
-            let _ = runtime.start_restored_agent(&prev_exe);
-        }
-        clear_journal(state_dir);
-        return Err(err);
-    }
-
-    journal.stage = "snapshotted".into();
-    write_journal(state_dir, &journal)?;
-
-    // 6. Atomically flip `current` -> `<target_version>`.
+        .join(format!("{}-{now}", prior_pointer.version));
     let next_pointer = ReleasePointer {
         version: req.target_version.clone(),
         manifest_sha256: meta.manifest_sha256.clone(),
         sequence: meta.sequence,
         activated_at_ms: now,
     };
-    layout.set_current(&next_pointer)?;
-
-    let candidate_exe = layout.executable_in(&req.target_version, "vesta-agent")?;
     let trial_token = generate_trial_token();
     let trial_file = state_dir.join(format!("trial-{}.json", std::process::id()));
-    let _ = fs::remove_file(&trial_file);
 
-    journal.stage = "candidate_started".into();
+    let mut journal = TransactionJournal {
+        stage: "prepared".into(),
+        target_version: req.target_version.clone(),
+        previous_version: Some(prior_pointer.version.clone()),
+        snapshot_dir: snapshot_dir.clone(),
+        started_at_ms: now,
+    };
     write_journal(state_dir, &journal)?;
+
+    // 4. Gracefully stop old vesta-agent (never touches supervisors/games).
+    if let Err(error) = runtime.stop_agent() {
+        return Err(record_recovery_required(
+            state_dir,
+            &mut journal,
+            &mut updater_state,
+            &error,
+        ));
+    }
+
+    // Prepare the trial with one recovery path for every failure after stopping.
+    let mut snapshot_map = Vec::new();
+    let mut pointer_attempted = false;
+    let prepared = (|| {
+        snapshot_databases(&req.db_paths, &snapshot_dir, &mut snapshot_map)?;
+        journal.stage = "snapshotted".into();
+        write_journal(state_dir, &journal)?;
+        remove_if_present(&trial_file).map_err(|_| "updater_trial_file_unavailable")?;
+        pointer_attempted = true;
+        layout.set_current(&next_pointer)?;
+        journal.stage = "candidate_started".into();
+        write_journal(state_dir, &journal)
+    })();
+    if let Err(error) = prepared {
+        let restored = (|| {
+            if pointer_attempted {
+                layout.restore_current(&prior_pointer)?;
+            }
+            runtime.start_restored_agent(&previous_agent)?;
+            clear_journal(state_dir)
+        })();
+        return Err(match restored {
+            Ok(()) => error,
+            Err(recovery) => record_recovery_required(
+                state_dir,
+                &mut journal,
+                &mut updater_state,
+                &format!("update_pretrial_recovery_failed:{error}:{recovery}"),
+            ),
+        });
+    }
 
     // 7. Start candidate agent and wait for verified readiness receipt.
     let trial_result = runtime
@@ -384,14 +404,14 @@ pub fn execute_cutover(
             let outcome = UpdateOutcome {
                 state: "completed".into(),
                 active_version: req.target_version.clone(),
-                previous_version: prior_pointer.as_ref().map(|p| p.version.clone()),
+                previous_version: Some(prior_pointer.version.clone()),
                 failed_version: None,
                 reason: None,
                 updated_at_ms: now_ms(),
             };
             updater_state.last_outcome = Some(outcome.clone());
             save_updater_state(state_dir, &updater_state)?;
-            clear_journal(state_dir);
+            clear_journal(state_dir)?;
 
             let _ = layout.self_update_updater_from(&req.target_version);
             let _ = fs::remove_dir_all(&snapshot_dir);
@@ -413,11 +433,7 @@ pub fn execute_cutover(
                     vesta_state::restore_sqlite_snapshot(snap_path, orig_path)
                         .map_err(|_| "update_rollback_db_restore_failed".to_owned())?;
                 }
-                let previous = prior_pointer
-                    .as_ref()
-                    .ok_or("update_previous_release_missing")?;
-                layout.restore_current(previous)?;
-                let previous_agent = layout.executable_in(&previous.version, "vesta-agent")?;
+                layout.restore_current(&prior_pointer)?;
                 runtime.start_restored_agent(&previous_agent)
             })();
             if let Err(error) = rollback {
@@ -428,13 +444,9 @@ pub fn execute_cutover(
                     &error,
                 ));
             }
-            let active_version = prior_pointer
-                .as_ref()
-                .map(|p| p.version.clone())
-                .unwrap_or_default();
             let outcome = UpdateOutcome {
                 state: "rolled_back".into(),
-                active_version,
+                active_version: prior_pointer.version,
                 previous_version: None,
                 failed_version: Some(req.target_version.clone()),
                 reason: Some(reason),
@@ -443,7 +455,7 @@ pub fn execute_cutover(
             updater_state.last_seen_ms = updater_state.last_seen_ms.max(now);
             updater_state.last_outcome = Some(outcome.clone());
             save_updater_state(state_dir, &updater_state)?;
-            clear_journal(state_dir);
+            clear_journal(state_dir)?;
             Ok(outcome)
         }
     }
@@ -652,12 +664,18 @@ mod tests {
         CrashEarly,
         CrashWithMissingSnapshot(PathBuf),
         CrashWithStopFailure,
+        PretrialJournalError(PathBuf),
         MissSupervisor,
     }
 
     impl UpdaterRuntime for FakeRuntime {
         fn stop_agent(&mut self) -> Result<(), String> {
             self.stopped_count += 1;
+            if self.stopped_count == 1
+                && let FakeMode::PretrialJournalError(path) = &self.mode
+            {
+                fs::create_dir(path).unwrap();
+            }
             if self.stopped_count == 2 && matches!(self.mode, FakeMode::CrashWithStopFailure) {
                 return Err("fixture_stop_failure".into());
             }
@@ -716,6 +734,9 @@ mod tests {
                 }
                 FakeMode::CrashWithMissingSnapshot(snapshot) => fs::remove_file(snapshot).unwrap(),
                 FakeMode::CrashEarly | FakeMode::CrashWithStopFailure => {}
+                FakeMode::PretrialJournalError(_) => {
+                    panic!("trial must not start after a journal failure")
+                }
             }
             Ok(())
         }
@@ -864,6 +885,11 @@ mod tests {
         check_candidate_rollback(Some("update_rollback_db_restore_failed"));
     }
 
+    #[test]
+    fn pretrial_journal_write_failure_restarts_previous_agent_before_returning_error() {
+        check_candidate_rollback(Some("release_write_failed"));
+    }
+
     fn check_candidate_rollback(expected_failure: Option<&str>) {
         let tmp = TempDir::new().unwrap();
         let install_root = tmp.path().join("install");
@@ -933,6 +959,9 @@ mod tests {
         let mut rt = FakeRuntime {
             mode: match expected_failure {
                 Some("update_rollback_stop_failed") => FakeMode::CrashWithStopFailure,
+                Some("release_write_failed") => FakeMode::PretrialJournalError(
+                    state_dir.join(format!("transaction.tmp.{}", std::process::id())),
+                ),
                 Some(_) => FakeMode::CrashWithMissingSnapshot(
                     data_root
                         .join("updates/snapshots")
@@ -955,6 +984,18 @@ mod tests {
             Duration::from_secs(2),
             now + 100,
         );
+        if expected_failure == Some("release_write_failed") {
+            assert_eq!(result.unwrap_err(), "release_write_failed");
+            assert_eq!(rt.stopped_count, 1);
+            assert_eq!(
+                rt.restored_exe.as_deref(),
+                layout.executable_in("0.5.0", "vesta-agent").ok().as_deref(),
+            );
+            assert_eq!(layout.current().unwrap().unwrap().version, "0.5.0");
+            assert!(!state_dir.join("transaction.json").exists());
+            assert_eq!(read_kv(&db_path), vec![("v1".into(), "ok".into())]);
+            return;
+        }
         if let Some(expected) = expected_failure {
             let reason = result.unwrap_err();
             assert!(reason.starts_with(&format!("update_recovery_required:{expected}")));
