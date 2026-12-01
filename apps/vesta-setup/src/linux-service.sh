@@ -3,6 +3,10 @@ set -euo pipefail
 umask 077
 fail() { echo "Vesta Server: $*" >&2; exit 1; }
 unit() {
+local admission=
+if [[ -n ${updater_trust:-} && -x "$binaries/vesta-updater" ]]; then
+ admission='ExecCondition=/usr/local/lib/vesta/vesta-updater check-agent-start --state-dir /var/lib/vesta-updater'
+fi
 cat <<EOF
 [Unit]
 Description=Vesta Server
@@ -13,6 +17,7 @@ Type=simple
 User=vesta
 Group=vesta
 WorkingDirectory=$root
+$admission
 ExecStart=/usr/local/lib/vesta/current/vesta-agent host $root/host.toml
 Restart=on-failure
 RestartSec=3
@@ -80,6 +85,7 @@ if [[ $mode == print-unit ]]; then root=$1; unit; exit; fi
 if [[ $mode == print-updater-units ]]; then updater_socket_unit; echo '---'; updater_service_unit; exit; fi
 removal=
 updater_trust=
+updater_layout=
 declare -A explicit=()
 root=/var/lib/vesta; port=25500; source_dir=; local_only=false; start=true; service=true; answers=; yes=false; json=false
 if [[ $mode == install ]]; then binaries=${1:?}; shift; fi
@@ -99,6 +105,7 @@ while (($#)); do
  --root) explicit[root]=true; root=${2:?}; shift 2;; --port) explicit[port]=true; port=${2:?}; shift 2;; --server-dir) explicit[server_dir]=true; source_dir=${2:?}; shift 2;;
  --local-only) explicit[local_only]=true; local_only=true; shift;; --no-start) start=false; shift;; --no-service) service=false; start=false; shift;;
  --updater-trust-file) [[ $mode == install ]] || fail 'Updater trust requires an installation'; updater_trust=${2:?}; shift 2;;
+ --updater-layout) [[ $mode == install ]] || fail 'Updater layout requires an installation'; updater_layout=${2:?}; shift 2;;
  --answers) answers=${2:?}; shift 2;; --yes) yes=true; shift;; --json) json=true; shift;; *) fail "Unknown option $1";;
  esac
 done
@@ -284,7 +291,7 @@ finish_install() {
    systemctl stop vesta.service || recovered=false
   fi
   for ((i=swapped-1;i>=0;i--)); do
-   if [[ -e ${staged[i]} ]]; then continue; fi
+   if [[ -e ${staged[i]} || -L ${staged[i]} ]]; then continue; fi
    if [[ -e ${previous[i]} || -L ${previous[i]} ]]; then
     mv -fT -- "${previous[i]}" "${destinations[i]}" || recovered=false
    else
@@ -322,6 +329,33 @@ lib_stage=$(mktemp -d /usr/local/lib/vesta/.install-XXXXXXXX)
 stage_dirs+=("$lib_stage")
 bin_stage=$(mktemp -d /usr/local/bin/.vesta-install-XXXXXXXX)
 stage_dirs+=("$bin_stage")
+if [[ -n $updater_layout || -n $updater_trust ]]; then
+ [[ -n $updater_layout && -n $updater_trust ]] || fail 'Verified updater layout and trust must be staged together.'
+ [[ ! -e /var/lib/vesta-updater/transaction.json && ! -L /var/lib/vesta-updater/transaction.json ]] ||
+  fail 'An updater transaction requires recovery before installing.'
+ release_slot=$(readlink -- "$updater_layout/current")
+ [[ $release_slot =~ ^releases/[a-zA-Z0-9][a-zA-Z0-9._+-]*$ && -d $updater_layout/$release_slot ]] ||
+  fail 'Invalid verified updater release slot.'
+ [[ ! -L /usr/local/lib/vesta/releases ]] || fail 'The updater releases directory cannot be a link.'
+ install -d -m 755 -o root -g root /usr/local/lib/vesta/releases
+ installed_slot=/usr/local/lib/vesta/$release_slot
+ if [[ -e $installed_slot || -L $installed_slot ]]; then
+  [[ -d $installed_slot && ! -L $installed_slot ]] &&
+   [[ -z $(find "$installed_slot" -type l -print -quit) ]] &&
+   diff -qr -- "$updater_layout/$release_slot" "$installed_slot" ||
+   fail 'Existing updater release differs from the verified package.'
+ else
+  cp -a -- "$updater_layout/$release_slot" "$lib_stage/prepared-release"
+  chmod 755 "$lib_stage/prepared-release"
+  mv -T -- "$lib_stage/prepared-release" "$installed_slot"
+ fi
+ stage_file "$lib_stage" /usr/local/lib/vesta/current.json
+ install -m 644 "$updater_layout/current.json" "$lib_stage/current.json"
+ stage_file "$lib_stage" /usr/local/lib/vesta/current
+ ln -s -- "$release_slot" "$lib_stage/current"
+elif [[ -e /usr/local/lib/vesta/current.json || -L /usr/local/lib/vesta/current.json ]]; then
+ fail 'A versioned installation requires a verified updater package.'
+fi
 for name in vesta vesta-agent vesta-setup vesta-supervisor; do
  stage_file "$lib_stage" "/usr/local/lib/vesta/$name"
  install -m 755 -o root -g root "$binaries/$name" "$lib_stage/$name"
@@ -411,9 +445,8 @@ fi
 if [[ $service == true ]]; then
  systemctl daemon-reload
  if [[ -n $updater_trust && -x "$binaries/vesta-updater" ]]; then
-  /usr/local/lib/vesta/vesta-updater provision-trust --descriptor "$updater_trust" --state-dir /var/lib/vesta-updater
-  systemctl enable vesta-updater.socket
-  systemctl restart vesta-updater.socket
+  [[ ! -L /var/lib/vesta-updater ]] || fail 'The updater state directory cannot be a link.'
+  install -d -m 2750 -o root -g vesta /var/lib/vesta-updater
  fi
  if [[ $start == true ]]; then
   start_attempted=true
@@ -430,6 +463,11 @@ if [[ $start == true ]]; then
  claimed=$(python3 -c 'import json,sys; print(str(json.loads(sys.argv[1])["claimed"]).lower())' "$status")
 fi
 if [[ $service == true ]]; then systemctl enable vesta.service; fi
+if [[ $service == true && -n $updater_trust && -x "$binaries/vesta-updater" ]]; then
+ /usr/local/lib/vesta/vesta-updater provision-trust --descriptor "$updater_trust" --state-dir /var/lib/vesta-updater
+ systemctl enable vesta-updater.socket
+ systemctl restart vesta-updater.socket
+fi
 # The installation is committed. An optional import or setup-code failure can be retried separately.
 trap - EXIT HUP INT TERM
 remove_install_stages

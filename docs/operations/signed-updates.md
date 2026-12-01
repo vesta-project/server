@@ -42,6 +42,49 @@ manifest hash alone does not prove that a newly supplied key is authoritative.
 Initialization never replaces an existing key/channel or resets its sequence floor.
 Trust is stored under `private/update-state` with OS-restricted state storage.
 
+## Host updater trust and recovery
+
+The Linux systemd installer seeds the coordinator from the verified installed
+release when the bundle contains signed update metadata and `vesta-updater`.
+The socket accepts local root operators. The setup-managed Windows installation
+uses the native update store described above. A Windows or portable installation
+using `vesta-updater run` provisions its separate state from the active release's
+signed bundle and an independently obtained public pin.
+
+```text
+vesta-updater provision-trust --install-root <install-root> --state-dir <state-dir> --bundle-dir <installed-release-bundle> --release-key <trusted-public-hex>
+```
+
+This checks the active pointer, signed metadata, and installed binary hashes.
+Use the same state directory when starting the portable runner.
+
+If `vesta-updater status --install-root <install-root> --state-dir <state-dir>`
+reports `transactionPending`, keep the coordinator and Agent stopped while
+recovering. On a systemd install, use `/usr/local/lib/vesta` and
+`/var/lib/vesta-updater` for the two roots. Preserve the journal and snapshots.
+The journal records the previous version and each original database path beside
+its snapshot path. For journals produced before those mappings were recorded,
+recover from independently identified, verified backups.
+
+1. Verify the backups and restore each required database with its original
+   ownership and permissions. Keep writers to those databases stopped during
+   restoration. Verify the restored data before confirming recovery.
+2. Select the previous release recorded in the journal.
+
+   ```text
+   vesta-updater restore-recovery-pointer --install-root <install-root> --state-dir <state-dir>
+   ```
+
+3. Confirm the restored version and resume the normal service or portable runner.
+
+   ```text
+   vesta-updater confirm-recovery --install-root <install-root> --state-dir <state-dir> --restored-version <previous-version>
+   ```
+
+   Confirmation archives the journal, preserves snapshots, records an operator
+   recovery outcome, and clears the pending transaction. Check Agent health
+   and supervisor reattachment after starting the service again.
+
 ## Metadata and packaging
 
 Packaging supports `--channel nightly|stable --sequence <positive-integer>` in

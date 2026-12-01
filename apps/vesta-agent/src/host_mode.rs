@@ -351,9 +351,22 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         };
         if let Ok(bytes) = serde_json::to_vec(&receipt) {
             let target = PathBuf::from(trial_file);
-            let tmp = target.with_extension("tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &target);
+            if std::env::var_os("VESTA_UPDATE_TRIAL_PRECREATED").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                use std::io::Write;
+                if let Ok(mut receipt_file) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&target)
+                {
+                    let _ = receipt_file.write_all(&bytes);
+                }
+            } else {
+                let tmp = target.with_extension("tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &target);
+                }
             }
         }
     }
