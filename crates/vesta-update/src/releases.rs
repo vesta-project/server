@@ -119,6 +119,12 @@ impl ReleaseLayout {
         fs::create_dir_all(&tmp_dir).map_err(|_| "release_stage_unavailable")?;
 
         let copy_result = (|| -> Result<(), String> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o755))
+                    .map_err(|_| "release_stage_permissions_failed")?;
+            }
             for artifact in &manifest.files {
                 validate_artifact_filename(&artifact.name)?;
                 let src = locate_staged_artifact(staged_dir, &artifact.name)?;
@@ -375,7 +381,10 @@ fn copy_and_verify(
     Ok(())
 }
 
-fn verify_installed_dir(dir: &Path, manifest: &crate::release::Manifest) -> Result<(), String> {
+pub(crate) fn verify_installed_dir(
+    dir: &Path,
+    manifest: &crate::release::Manifest,
+) -> Result<(), String> {
     for artifact in &manifest.files {
         validate_artifact_filename(&artifact.name)?;
         let path = dir.join(&artifact.name);
@@ -430,11 +439,23 @@ fn write_pointer(path: &Path, pointer: &ReleasePointer) -> Result<(), String> {
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_with_permissions(path, bytes, None)
+}
+
+pub(crate) fn write_atomic_with_permissions(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<fs::Permissions>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|_| "release_write_failed")?;
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let mut file = File::create(&tmp).map_err(|_| "release_write_failed")?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)
+            .map_err(|_| "release_write_failed")?;
+    }
     file.write_all(bytes).map_err(|_| "release_write_failed")?;
     file.sync_all().map_err(|_| "release_write_failed")?;
     drop(file);

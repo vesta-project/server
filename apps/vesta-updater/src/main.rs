@@ -10,7 +10,7 @@
 //!    automatically roll back + restore DB snapshots on any failure.
 //!
 //! Modes:
-//! - `vesta-updater apply --request <json> --install-root <dir> --state-dir <dir> [--host-config <host.toml>] [--systemd-unit <unit>] [--trial-timeout-secs 15]`
+//! - `vesta-updater apply --request <json> --install-root <dir> --state-dir <dir> --systemd-unit <unit>` (Linux)
 //! - `vesta-updater status --install-root <dir> --state-dir <dir>`
 //! - `vesta-updater run --install-root <dir> --host-config <host.toml> --state-dir <dir>` (Windows/portable runner)
 //! - `vesta-updater serve-socket --socket <path> --install-root <dir> --state-dir <dir> [--systemd-unit <unit>]` (Linux systemd socket helper)
@@ -21,8 +21,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use vesta_update::{
-    CutoverRequest, ReleaseLayout, UpdaterRuntime, UpdaterState, execute_cutover,
-    load_updater_state, save_updater_state,
+    CutoverRequest, ReleaseLayout, UpdaterRuntime, UpdaterState, confirm_recovery,
+    ensure_no_pending_cutover, execute_cutover, load_updater_state, provision_updater_state,
+    restore_recovery_pointer, trust_installed_bundle,
 };
 #[cfg(target_os = "linux")]
 mod linux_socket;
@@ -59,15 +60,53 @@ fn require_path(args: &[String], flag: &str) -> Result<PathBuf, String> {
 fn dispatch(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Err(
-            "usage: vesta-updater <apply|status|run|serve-socket|provision-trust> [options]".into(),
+            "usage: vesta-updater <apply|status|run|serve-socket|provision-trust|restore-recovery-pointer|confirm-recovery> [options]".into(),
         );
     };
     let rest = &args[1..];
     match cmd {
         "provision-trust" => {
             let state_dir = require_path(rest, "--state-dir")?;
-            let descriptor = require_path(rest, "--descriptor")?;
-            provision_trust(&state_dir, &descriptor)
+            let trust = if let Some(bundle) = flag_value(rest, "--bundle-dir") {
+                let install_root = require_path(rest, "--install-root")?;
+                let key = flag_value(rest, "--release-key")
+                    .ok_or("missing required argument --release-key")?;
+                trust_installed_bundle(
+                    &ReleaseLayout::new(install_root),
+                    bundle.into(),
+                    key,
+                    now_ms(),
+                )?
+            } else {
+                let descriptor = require_path(rest, "--descriptor")?;
+                let bytes =
+                    fs::read(descriptor).map_err(|_| "updater_trust_descriptor_unreadable")?;
+                serde_json::from_slice(&bytes).map_err(|_| "updater_trust_descriptor_invalid")?
+            };
+            provision_trust(&state_dir, trust)
+        }
+        #[cfg(target_os = "linux")]
+        "check-agent-start" => {
+            let state_dir = require_path(rest, "--state-dir")?;
+            if env::var("VESTA_UPDATE_CONTROLLED_START").as_deref() == Ok("1") {
+                return Ok(());
+            }
+            ensure_no_pending_cutover(&state_dir)
+        }
+        "restore-recovery-pointer" | "confirm-recovery" => {
+            let install_root = require_path(rest, "--install-root")?;
+            let state_dir = require_path(rest, "--state-dir")?;
+            #[cfg(target_os = "linux")]
+            if state_dir.starts_with("/var/lib/vesta-updater") {
+                linux_socket::validate_trust_directory(&state_dir)?;
+            }
+            let layout = ReleaseLayout::new(install_root);
+            if cmd == "restore-recovery-pointer" {
+                return restore_recovery_pointer(&layout, &state_dir);
+            }
+            let version = flag_value(rest, "--restored-version")
+                .ok_or("missing required argument --restored-version")?;
+            confirm_recovery(&layout, &state_dir, &version)
         }
         "status" => {
             let install_root = require_path(rest, "--install-root")?;
@@ -80,18 +119,22 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 "current": current,
                 "previous": previous,
                 "outcome": state.as_ref().and_then(|s| s.last_outcome.clone()),
+                "transactionPending": ensure_no_pending_cutover(&state_dir).is_err(),
                 "sequenceFloor": state.as_ref().map(|s| s.sequence_floor),
                 "channel": state.as_ref().map(|s| s.channel.clone()),
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
             Ok(())
         }
+        #[cfg(not(target_os = "linux"))]
+        "apply" => Err("update_requires_supervised_runner".into()),
+        #[cfg(target_os = "linux")]
         "apply" => {
             let request_path = require_path(rest, "--request")?;
             let install_root = require_path(rest, "--install-root")?;
             let state_dir = require_path(rest, "--state-dir")?;
-            let host_config = flag_value(rest, "--host-config").map(PathBuf::from);
-            let systemd_unit = flag_value(rest, "--systemd-unit");
+            let systemd_unit = flag_value(rest, "--systemd-unit")
+                .ok_or("update_requires_supervised_runner_or_systemd_unit")?;
             let timeout_secs: u64 = flag_value(rest, "--trial-timeout-secs")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(15);
@@ -102,39 +145,19 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 serde_json::from_slice(&bytes).map_err(|_| "cutover_request_invalid".to_owned())?;
             let layout = ReleaseLayout::new(install_root);
 
-            let outcome = if let Some(unit) = systemd_unit {
-                #[cfg(target_os = "linux")]
-                linux_socket::validate_trust_directory(&state_dir)?;
-                let mut rt = SystemdRuntime {
-                    unit,
-                    dropin_dir: None,
-                };
-                execute_cutover(
-                    &layout,
-                    &state_dir,
-                    &req,
-                    &mut rt,
-                    Duration::from_secs(timeout_secs),
-                    now_ms(),
-                )?
-            } else {
-                let host_config = host_config.ok_or("missing --host-config or --systemd-unit")?;
-                let mut rt = ChildProcessRuntime {
-                    host_config,
-                    child: None,
-                };
-                let outcome = execute_cutover(
-                    &layout,
-                    &state_dir,
-                    &req,
-                    &mut rt,
-                    Duration::from_secs(timeout_secs),
-                    now_ms(),
-                )?;
-                // Intentionally detach the live healthy/restored child process on exit.
-                std::mem::forget(rt.child.take());
-                outcome
+            linux_socket::validate_trust_directory(&state_dir)?;
+            let mut rt = SystemdRuntime {
+                unit: systemd_unit,
+                dropin_dir: None,
             };
+            let outcome = execute_cutover(
+                &layout,
+                &state_dir,
+                &req,
+                &mut rt,
+                Duration::from_secs(timeout_secs),
+                now_ms(),
+            )?;
             println!("{}", serde_json::to_string(&outcome).unwrap());
             if outcome.state == "completed" {
                 Ok(())
@@ -180,7 +203,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 }
 
 /// Called by the verified installer or a local operator with an independent pin.
-fn provision_trust(state_dir: &Path, descriptor: &Path) -> Result<(), String> {
+fn provision_trust(state_dir: &Path, trust: UpdaterState) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         linux_socket::validate_state_path(state_dir, true)?;
@@ -190,27 +213,7 @@ fn provision_trust(state_dir: &Path, descriptor: &Path) -> Result<(), String> {
             linux_socket::validate_trust_directory(state_dir)?;
         }
     }
-    let bytes = fs::read(descriptor).map_err(|_| "updater_trust_descriptor_unreadable")?;
-    let mut trust: UpdaterState =
-        serde_json::from_slice(&bytes).map_err(|_| "updater_trust_descriptor_invalid")?;
-    if trust.schema != 1 || trust.last_outcome.is_some() {
-        return Err("updater_trust_descriptor_invalid".into());
-    }
-    vesta_update::Trust::new(&trust.release_key, &trust.channel, trust.last_seen_ms)?;
-    if let Some(existing) = load_updater_state(state_dir)? {
-        if existing.schema != 1
-            || !existing
-                .release_key
-                .eq_ignore_ascii_case(&trust.release_key)
-            || existing.channel != trust.channel
-        {
-            return Err("updater_trust_conflicts_with_provisioned_state".into());
-        }
-        trust.sequence_floor = trust.sequence_floor.max(existing.sequence_floor);
-        trust.last_seen_ms = trust.last_seen_ms.max(existing.last_seen_ms);
-        trust.last_outcome = existing.last_outcome;
-    }
-    save_updater_state(state_dir, &trust)
+    provision_updater_state(state_dir, trust)
 }
 
 /// Windows/portable runner: launches the active `releases/<ver>/vesta-agent` without
@@ -222,6 +225,7 @@ fn run_supervised_loop(
     state_dir: &Path,
     trial_timeout: Duration,
 ) -> Result<(), String> {
+    ensure_no_pending_cutover(state_dir)?;
     let layout = ReleaseLayout::new(install_root);
     layout.cleanup_old_updater();
     let data_root = host_config
@@ -257,6 +261,7 @@ fn run_supervised_loop(
                 } {
                     let _ = fs::write(&response_file, payload);
                 }
+                ensure_no_pending_cutover(state_dir)?;
             }
         }
 
@@ -287,12 +292,110 @@ struct ChildProcessRuntime {
     child: Option<Child>,
 }
 
+trait StoppableChild {
+    fn has_exited(&mut self) -> std::io::Result<bool>;
+    fn kill_child(&mut self) -> std::io::Result<()>;
+    fn wait_child(&mut self) -> std::io::Result<()>;
+}
+
+impl StoppableChild for Child {
+    fn has_exited(&mut self) -> std::io::Result<bool> {
+        self.try_wait().map(|status| status.is_some())
+    }
+    fn kill_child(&mut self) -> std::io::Result<()> {
+        self.kill()
+    }
+    fn wait_child(&mut self) -> std::io::Result<()> {
+        self.wait().map(|_| ())
+    }
+}
+
+fn stop_child(child: &mut impl StoppableChild) -> Result<(), String> {
+    if child.has_exited().map_err(|_| "agent_wait_failed")? {
+        return Ok(());
+    }
+    if child.kill_child().is_err() {
+        // A fresh observation must prove the process exited in the kill race.
+        return match child.has_exited() {
+            Ok(true) => Ok(()),
+            _ => Err("agent_kill_failed".into()),
+        };
+    }
+    child.wait_child().map_err(|_| "agent_wait_failed".into())
+}
+
+#[cfg(test)]
+mod child_stop_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct FakeChild {
+        observations: VecDeque<std::io::Result<bool>>,
+        kill_fails: bool,
+        wait_fails: bool,
+        kills: usize,
+        waits: usize,
+    }
+    impl StoppableChild for FakeChild {
+        fn has_exited(&mut self) -> std::io::Result<bool> {
+            self.observations.pop_front().unwrap()
+        }
+        fn kill_child(&mut self) -> std::io::Result<()> {
+            self.kills += 1;
+            if self.kill_fails {
+                Err(std::io::Error::other("kill"))
+            } else {
+                Ok(())
+            }
+        }
+        fn wait_child(&mut self) -> std::io::Result<()> {
+            self.waits += 1;
+            if self.wait_fails {
+                Err(std::io::Error::other("wait"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    fn child(
+        observations: Vec<std::io::Result<bool>>,
+        kill_fails: bool,
+        wait_fails: bool,
+    ) -> FakeChild {
+        FakeChild {
+            observations: observations.into(),
+            kill_fails,
+            wait_fails,
+            kills: 0,
+            waits: 0,
+        }
+    }
+    #[test]
+    fn stop_requires_observed_exit_and_propagates_errors() {
+        let mut exited = child(vec![Ok(true)], false, false);
+        assert_eq!(stop_child(&mut exited), Ok(()));
+        assert_eq!((exited.kills, exited.waits), (0, 0));
+        let mut running = child(vec![Ok(false)], false, false);
+        assert_eq!(stop_child(&mut running), Ok(()));
+        assert_eq!((running.kills, running.waits), (1, 1));
+        let mut race = child(vec![Ok(false), Ok(true)], true, false);
+        assert_eq!(stop_child(&mut race), Ok(()));
+        let mut kill = child(vec![Ok(false), Ok(false)], true, false);
+        assert_eq!(stop_child(&mut kill).unwrap_err(), "agent_kill_failed");
+        let mut wait = child(vec![Ok(false)], false, true);
+        assert_eq!(stop_child(&mut wait).unwrap_err(), "agent_wait_failed");
+        let mut observe = child(vec![Err(std::io::Error::other("observe"))], false, false);
+        assert_eq!(stop_child(&mut observe).unwrap_err(), "agent_wait_failed");
+        assert_eq!(observe.kills, 0);
+    }
+}
+
 impl UpdaterRuntime for ChildProcessRuntime {
     fn stop_agent(&mut self) -> Result<(), String> {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.child.as_mut() {
+            stop_child(child)?;
         }
+        self.child = None;
         Ok(())
     }
 
@@ -336,35 +439,88 @@ impl UpdaterRuntime for ChildProcessRuntime {
 
 /// Linux systemd runtime: stops/starts `vesta.service` (`KillMode=process`, `SendSIGKILL=no`)
 /// so detached `vesta-supervisor` + Minecraft Java processes are never signalled.
+#[cfg(target_os = "linux")]
 struct SystemdRuntime {
     unit: String,
     dropin_dir: Option<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
 impl SystemdRuntime {
-    fn clear_trial_dropin(&mut self) {
-        if let Some(dir) = self.dropin_dir.take() {
-            let _ = fs::remove_file(dir.join("99-vesta-update-trial.conf"));
-            let _ = Command::new("systemctl").arg("daemon-reload").status();
+    fn controlled_start(&mut self, trial_settings: &str) -> Result<(), String> {
+        let dir = PathBuf::from(format!("/run/systemd/system/{}.d", self.unit));
+        fs::create_dir_all(&dir).map_err(|_| "systemd_dropin_create_failed")?;
+        let conf = format!(
+            "[Service]\nEnvironment=VESTA_UPDATE_CONTROLLED_START=1\nRestart=no\n{trial_settings}"
+        );
+        self.dropin_dir = Some(dir.clone());
+        fs::write(dir.join("99-vesta-update-trial.conf"), conf)
+            .map_err(|_| "systemd_dropin_write_failed")?;
+        reload_systemd()?;
+        let status = Command::new("systemctl")
+            .args(["start", &self.unit])
+            .status()
+            .map_err(|_| "systemctl_start_failed")?;
+        if !status.success() || self.candidate_exited().is_some() {
+            return Err("systemctl_start_nonzero".into());
         }
+        Ok(())
+    }
+
+    fn clear_trial_dropin(&mut self) -> Result<(), String> {
+        if let Some(dir) = &self.dropin_dir {
+            match fs::remove_file(dir.join("99-vesta-update-trial.conf")) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err("systemd_trial_dropin_remove_failed".into()),
+            }
+            reload_systemd()?;
+            self.dropin_dir = None;
+        }
+        Ok(())
     }
 }
 
+#[cfg(target_os = "linux")]
+fn reload_systemd() -> Result<(), String> {
+    let status = Command::new("systemctl")
+        .arg("daemon-reload")
+        .status()
+        .map_err(|_| "systemd_daemon_reload_failed")?;
+    if !status.success() {
+        return Err("systemd_daemon_reload_failed".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for SystemdRuntime {
     fn drop(&mut self) {
-        self.clear_trial_dropin();
+        let _ = self.clear_trial_dropin();
     }
 }
 
+#[cfg(target_os = "linux")]
 impl UpdaterRuntime for SystemdRuntime {
+    fn trial_receipt_path(&self, _state_dir: &Path) -> Result<PathBuf, String> {
+        let directory = Path::new("/run/vesta-updater-trials");
+        linux_socket::validate_state_path(directory, true)?;
+        if !directory.exists() {
+            fs::create_dir(directory).map_err(|_| "updater_trial_dir_failed")?;
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o755))
+                .map_err(|_| "updater_trial_dir_permissions_failed")?;
+        }
+        Ok(directory.join(format!("trial-{}.json", std::process::id())))
+    }
+
     fn stop_agent(&mut self) -> Result<(), String> {
-        self.clear_trial_dropin();
         let status = Command::new("systemctl")
             .args(["stop", &self.unit])
             .status()
             .map_err(|_| "systemctl_stop_failed".to_owned())?;
         if status.success() {
-            Ok(())
+            self.clear_trial_dropin()
         } else {
             Err("systemctl_stop_nonzero".into())
         }
@@ -376,39 +532,41 @@ impl UpdaterRuntime for SystemdRuntime {
         trial_file: &Path,
         trial_token: &str,
     ) -> Result<(), String> {
-        let dropin_dir = PathBuf::from(format!("/run/systemd/system/{}.d", self.unit));
-        fs::create_dir_all(&dropin_dir).map_err(|_| "systemd_dropin_create_failed")?;
-        let conf = format!(
-            "[Service]\nEnvironment=VESTA_UPDATE_TRIAL_FILE={}\nEnvironment=VESTA_UPDATE_TRIAL_TOKEN={}\n",
-            trial_file.display(),
-            trial_token
-        );
-        fs::write(dropin_dir.join("99-vesta-update-trial.conf"), conf)
-            .map_err(|_| "systemd_dropin_write_failed")?;
-        self.dropin_dir = Some(dropin_dir);
-        let _ = Command::new("systemctl").arg("daemon-reload").status();
-        let status = Command::new("systemctl")
-            .args(["start", &self.unit])
-            .status()
-            .map_err(|_| "systemctl_start_failed".to_owned())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("systemctl_start_nonzero".into())
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(trial_file)
+                .map_err(|_| "updater_trial_file_create_failed")?;
+            let status = Command::new("chgrp")
+                .args(["--", "vesta"])
+                .arg(trial_file)
+                .status()
+                .map_err(|_| "updater_trial_group_failed")?;
+            if !status.success() {
+                return Err("updater_trial_group_failed".into());
+            }
+            fs::set_permissions(trial_file, fs::Permissions::from_mode(0o660))
+                .map_err(|_| "updater_trial_file_permissions_failed")?;
         }
+        let conf = format!(
+            "Environment=VESTA_UPDATE_TRIAL_FILE={}\nEnvironment=VESTA_UPDATE_TRIAL_TOKEN={}\nEnvironment=VESTA_UPDATE_TRIAL_PRECREATED=1\nReadWritePaths={}\n",
+            trial_file.display(),
+            trial_token,
+            trial_file.display(),
+        );
+        self.controlled_start(&conf)
     }
 
     fn start_restored_agent(&mut self, _agent_exe: &Path) -> Result<(), String> {
-        self.clear_trial_dropin();
-        let status = Command::new("systemctl")
-            .args(["start", &self.unit])
-            .status()
-            .map_err(|_| "systemctl_restore_failed".to_owned())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("systemctl_restore_nonzero".into())
-        }
+        self.controlled_start("")?;
+        self.clear_trial_dropin()
+    }
+
+    fn finish_trial(&mut self) -> Result<(), String> {
+        self.clear_trial_dropin()
     }
 
     fn candidate_exited(&mut self) -> Option<i32> {

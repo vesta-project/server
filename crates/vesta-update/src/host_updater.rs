@@ -15,7 +15,6 @@ use crate::{
     releases::{ReleaseLayout, ReleasePointer, write_atomic},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -158,13 +157,27 @@ pub struct TransactionJournal {
     pub target_version: String,
     pub previous_version: Option<String>,
     pub snapshot_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<DatabaseBackup>,
     pub started_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseBackup {
+    pub snapshot: PathBuf,
+    pub original: PathBuf,
 }
 
 /// OS/service-specific lifecycle hooks for `vesta-updater`.
 pub trait UpdaterRuntime {
     /// Gracefully stop the currently running `vesta-agent` WITHOUT touching supervisors/games.
     fn stop_agent(&mut self) -> Result<(), String>;
+
+    /// Select a receipt path the candidate can write without access to updater trust.
+    fn trial_receipt_path(&self, state_dir: &Path) -> Result<PathBuf, String> {
+        Ok(state_dir.join(format!("trial-{}.json", std::process::id())))
+    }
 
     /// Start the active `vesta-agent` for a readiness trial, passing `trial_file` and `trial_token`
     /// so the candidate writes a `TrialReceipt` once healthy and reattached.
@@ -177,6 +190,10 @@ pub trait UpdaterRuntime {
 
     /// Start the restored previous `vesta-agent` after a rollback (normal mode, no trial).
     fn start_restored_agent(&mut self, agent_exe: &Path) -> Result<(), String>;
+
+    fn finish_trial(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Optional: check if the candidate process already exited early (for fast fail rollback).
     fn candidate_exited(&mut self) -> Option<i32> {
@@ -197,7 +214,18 @@ pub fn load_updater_state(state_dir: &Path) -> Result<Option<UpdaterState>, Stri
 
 pub fn save_updater_state(state_dir: &Path, state: &UpdaterState) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(state).map_err(|_| "updater_state_encode_failed")?;
-    write_atomic(&state_dir.join("updater-state.json"), &bytes)
+    let path = state_dir.join("updater-state.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        crate::releases::write_atomic_with_permissions(
+            &path,
+            &bytes,
+            Some(fs::Permissions::from_mode(0o640)),
+        )
+    }
+    #[cfg(not(unix))]
+    write_atomic(&path, &bytes)
 }
 
 fn write_journal(state_dir: &Path, journal: &TransactionJournal) -> Result<(), String> {
@@ -208,6 +236,163 @@ fn write_journal(state_dir: &Path, journal: &TransactionJournal) -> Result<(), S
 fn clear_journal(state_dir: &Path) -> Result<(), String> {
     remove_if_present(&state_dir.join("transaction.json"))
         .map_err(|_| "updater_journal_remove_failed".into())
+}
+
+pub fn ensure_no_pending_cutover(state_dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(state_dir.join("transaction.json")) {
+        Ok(_) => Err("update_recovery_required:transaction_pending".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("updater_journal_unreadable".into()),
+    }
+}
+
+fn lock_cutover(state_dir: &Path) -> Result<fs::File, String> {
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state_dir.join("transaction.lock"))
+        .map_err(|_| "updater_lock_unavailable".to_owned())?;
+    lock.try_lock()
+        .map_err(|_| "updater_cutover_busy".to_owned())?;
+    Ok(lock)
+}
+
+/// Persist a local trust decision without racing a cutover or resetting an existing pin.
+pub fn provision_updater_state(state_dir: &Path, mut trust: UpdaterState) -> Result<(), String> {
+    if trust.schema != 1 || trust.last_outcome.is_some() {
+        return Err("updater_trust_descriptor_invalid".into());
+    }
+    crate::Trust::new(&trust.release_key, &trust.channel, trust.last_seen_ms)?;
+    fs::create_dir_all(state_dir).map_err(|_| "updater_trust_directory_unavailable")?;
+    let _lock = lock_cutover(state_dir)?;
+    ensure_no_pending_cutover(state_dir)?;
+    if let Some(existing) = load_updater_state(state_dir)? {
+        if existing.schema != 1
+            || !existing
+                .release_key
+                .eq_ignore_ascii_case(&trust.release_key)
+            || existing.channel != trust.channel
+        {
+            return Err("updater_trust_conflicts_with_provisioned_state".into());
+        }
+        if trust.sequence_floor < existing.sequence_floor {
+            return Err("updater_trust_descriptor_below_sequence_floor".into());
+        }
+        trust.last_seen_ms = trust.last_seen_ms.max(existing.last_seen_ms);
+        trust.last_outcome = existing.last_outcome;
+    }
+    save_updater_state(state_dir, &trust)
+}
+
+/// Provision portable coordination from the active, independently pinned signed release.
+pub fn trust_installed_bundle(
+    layout: &ReleaseLayout,
+    bundle_dir: PathBuf,
+    public_pin: String,
+    now: i64,
+) -> Result<UpdaterState, String> {
+    let pointer = layout.current()?.ok_or("release_current_missing")?;
+    let bundle = release::load(release::Source {
+        local: Some(bundle_dir),
+        base_url: None,
+        manifest_sha256: pointer.manifest_sha256,
+        release_key: public_pin,
+        asset_prefix: None,
+    })?;
+    let metadata = bundle.verified_update_metadata(now)?;
+    if metadata.version != pointer.version || metadata.sequence != pointer.sequence {
+        return Err("updater_trust_installed_release_mismatch".into());
+    }
+    crate::releases::verify_installed_dir(
+        &layout.release_dir(&pointer.version)?,
+        &bundle.manifest,
+    )?;
+    Ok(UpdaterState {
+        schema: 1,
+        release_key: bundle.release_key().to_owned(),
+        channel: metadata.channel,
+        sequence_floor: metadata.sequence,
+        last_seen_ms: now,
+        last_outcome: None,
+    })
+}
+
+fn load_journal(state_dir: &Path) -> Result<(Vec<u8>, TransactionJournal), String> {
+    let bytes =
+        fs::read(state_dir.join("transaction.json")).map_err(|_| "updater_journal_unreadable")?;
+    let journal = serde_json::from_slice(&bytes).map_err(|_| "updater_journal_invalid")?;
+    Ok((bytes, journal))
+}
+
+/// Reset only the release pointer. The journal continues to block new cutovers.
+pub fn restore_recovery_pointer(layout: &ReleaseLayout, state_dir: &Path) -> Result<(), String> {
+    let _lock = lock_cutover(state_dir)?;
+    let (_, journal) = load_journal(state_dir)?;
+    let version = journal
+        .previous_version
+        .ok_or("update_previous_release_missing")?;
+    let pointer = match layout
+        .current()
+        .ok()
+        .flatten()
+        .filter(|p| p.version == version)
+    {
+        Some(pointer) => pointer,
+        None => layout
+            .previous()?
+            .filter(|p| p.version == version)
+            .ok_or("updater_recovery_version_mismatch")?,
+    };
+    layout.executable_in(&version, "vesta-agent")?;
+    layout.restore_current(&pointer)
+}
+
+/// Record an operator-confirmed restoration while retaining the recovery evidence.
+pub fn confirm_recovery(
+    layout: &ReleaseLayout,
+    state_dir: &Path,
+    restored_version: &str,
+) -> Result<(), String> {
+    let _lock = lock_cutover(state_dir)?;
+    let path = state_dir.join("transaction.json");
+    let (bytes, journal) = load_journal(state_dir)?;
+    if journal.previous_version.as_deref() != Some(restored_version)
+        || layout.current()?.as_ref().map(|p| p.version.as_str()) != Some(restored_version)
+    {
+        return Err("updater_recovery_version_mismatch".into());
+    }
+    layout.executable_in(restored_version, "vesta-agent")?;
+    #[cfg(unix)]
+    if fs::read_link(layout.current_symlink()).ok().as_deref()
+        != Some(Path::new("releases").join(restored_version).as_path())
+    {
+        return Err("updater_recovery_version_mismatch".into());
+    }
+
+    let mut state = load_updater_state(state_dir)?.ok_or("updater_trust_missing")?;
+    let archive = state_dir.join(format!("recovery-{}.json", journal.started_at_ms));
+    match fs::hard_link(&path, &archive) {
+        Ok(()) => (),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && fs::read(&archive).ok().as_deref() == Some(&bytes) =>
+        {
+            ()
+        }
+        Err(_) => return Err("updater_journal_archive_failed".into()),
+    }
+    state.last_outcome = Some(UpdateOutcome {
+        state: "rolled_back".into(),
+        active_version: restored_version.to_owned(),
+        previous_version: None,
+        failed_version: Some(journal.target_version),
+        reason: Some("operator_confirmed_recovery".into()),
+        updated_at_ms: now_ms(),
+    });
+    save_updater_state(state_dir, &state)?;
+    clear_journal(state_dir)
 }
 
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -225,11 +410,13 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn generate_trial_token() -> String {
-    let mut seed = Vec::new();
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    seed.extend_from_slice(&now_ms().to_le_bytes());
-    hex::encode(Sha256::digest(&seed))
+fn generate_trial_token() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut nonce = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "updater_trial_nonce_failed")?;
+    Ok(hex::encode(nonce))
 }
 
 /// Verify a staged directory containing `update.json`, `update.sig`, `manifest.json`, `manifest.sig`,
@@ -289,6 +476,8 @@ pub fn execute_cutover(
     now: i64,
 ) -> Result<UpdateOutcome, String> {
     // Trust must be provisioned independently, never by a cutover request.
+    load_updater_state(state_dir)?.ok_or("updater_trust_missing")?;
+    let _lock = lock_cutover(state_dir)?;
     let mut updater_state = load_updater_state(state_dir)?.ok_or("updater_trust_missing")?;
     if updater_state.schema != 1 {
         return Err("update_trust_invalid".into());
@@ -298,11 +487,7 @@ pub fn execute_cutover(
         &updater_state.channel,
         updater_state.last_seen_ms,
     )?;
-    match fs::symlink_metadata(state_dir.join("transaction.json")) {
-        Ok(_) => return Err("update_recovery_required:transaction_pending".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-        Err(_) => return Err("updater_journal_unreadable".into()),
-    }
+    ensure_no_pending_cutover(state_dir)?;
 
     // 2. Re-verify Ed25519 signatures, anti-rollback sequence, and manifest BEFORE stopping agent!
     let (meta, manifest, manifest_bytes, manifest_sig) =
@@ -316,25 +501,22 @@ pub fn execute_cutover(
     let prior_pointer = layout.current()?.ok_or("update_previous_release_missing")?;
     let previous_agent = layout.executable_in(&prior_pointer.version, "vesta-agent")?;
     let candidate_exe = layout.executable_in(&req.target_version, "vesta-agent")?;
-    let snapshot_dir = req
-        .data_root
-        .join("updates")
-        .join("snapshots")
-        .join(format!("{}-{now}", prior_pointer.version));
+    let snapshot_dir = state_dir.join(format!("snapshots-{}-{now}", prior_pointer.version));
     let next_pointer = ReleasePointer {
         version: req.target_version.clone(),
         manifest_sha256: meta.manifest_sha256.clone(),
         sequence: meta.sequence,
         activated_at_ms: now,
     };
-    let trial_token = generate_trial_token();
-    let trial_file = state_dir.join(format!("trial-{}.json", std::process::id()));
+    let trial_token = generate_trial_token()?;
+    let trial_file = runtime.trial_receipt_path(state_dir)?;
 
     let mut journal = TransactionJournal {
         stage: "prepared".into(),
         target_version: req.target_version.clone(),
         previous_version: Some(prior_pointer.version.clone()),
         snapshot_dir: snapshot_dir.clone(),
+        snapshots: Vec::new(),
         started_at_ms: now,
     };
     write_journal(state_dir, &journal)?;
@@ -350,10 +532,9 @@ pub fn execute_cutover(
     }
 
     // Prepare the trial with one recovery path for every failure after stopping.
-    let mut snapshot_map = Vec::new();
     let mut pointer_attempted = false;
     let prepared = (|| {
-        snapshot_databases(&req.db_paths, &snapshot_dir, &mut snapshot_map)?;
+        snapshot_databases(&req.db_paths, &snapshot_dir, &mut journal.snapshots)?;
         journal.stage = "snapshotted".into();
         write_journal(state_dir, &journal)?;
         remove_if_present(&trial_file).map_err(|_| "updater_trial_file_unavailable")?;
@@ -393,14 +574,9 @@ pub fn execute_cutover(
                 runtime,
                 trial_timeout,
             )
-        });
-    let _ = fs::remove_file(&trial_file);
-
-    match trial_result {
-        Ok(_receipt) => {
-            // 8a. Trial passed! Advance anti-rollback floor, record outcome, self-update updater, GC.
-            updater_state.sequence_floor = updater_state.sequence_floor.max(meta.sequence);
-            updater_state.last_seen_ms = updater_state.last_seen_ms.max(now);
+        })
+        .and_then(|_| runtime.finish_trial())
+        .and_then(|()| {
             let outcome = UpdateOutcome {
                 state: "completed".into(),
                 active_version: req.target_version.clone(),
@@ -409,9 +585,27 @@ pub fn execute_cutover(
                 reason: None,
                 updated_at_ms: now_ms(),
             };
-            updater_state.last_outcome = Some(outcome.clone());
-            save_updater_state(state_dir, &updater_state)?;
-            clear_journal(state_dir)?;
+            let mut committed_state = updater_state.clone();
+            committed_state.sequence_floor = committed_state.sequence_floor.max(meta.sequence);
+            committed_state.last_seen_ms = committed_state.last_seen_ms.max(now);
+            committed_state.last_outcome = Some(outcome.clone());
+            save_updater_state(state_dir, &committed_state)?;
+            updater_state = committed_state;
+            Ok(outcome)
+        });
+    let _ = fs::remove_file(&trial_file);
+
+    match trial_result {
+        Ok(outcome) => {
+            // 8a. Trial passed! Advance anti-rollback floor, record outcome, self-update updater, GC.
+            if let Err(error) = clear_journal(state_dir) {
+                return Err(record_recovery_required(
+                    state_dir,
+                    &mut journal,
+                    &mut updater_state,
+                    &error,
+                ));
+            }
 
             let _ = layout.self_update_updater_from(&req.target_version);
             let _ = fs::remove_dir_all(&snapshot_dir);
@@ -429,8 +623,8 @@ pub fn execute_cutover(
                 runtime
                     .stop_agent()
                     .map_err(|error| format!("update_rollback_stop_failed:{error}"))?;
-                for (snap_path, orig_path) in &snapshot_map {
-                    vesta_state::restore_sqlite_snapshot(snap_path, orig_path)
+                for backup in &journal.snapshots {
+                    vesta_state::restore_sqlite_snapshot(&backup.snapshot, &backup.original)
                         .map_err(|_| "update_rollback_db_restore_failed".to_owned())?;
                 }
                 layout.restore_current(&prior_pointer)?;
@@ -454,8 +648,16 @@ pub fn execute_cutover(
             };
             updater_state.last_seen_ms = updater_state.last_seen_ms.max(now);
             updater_state.last_outcome = Some(outcome.clone());
-            save_updater_state(state_dir, &updater_state)?;
-            clear_journal(state_dir)?;
+            if let Err(error) = save_updater_state(state_dir, &updater_state)
+                .and_then(|()| clear_journal(state_dir))
+            {
+                return Err(record_recovery_required(
+                    state_dir,
+                    &mut journal,
+                    &mut updater_state,
+                    &error,
+                ));
+            }
             Ok(outcome)
         }
     }
@@ -493,12 +695,23 @@ fn record_recovery_required(
 fn snapshot_databases(
     db_paths: &[PathBuf],
     snapshot_dir: &Path,
-    out: &mut Vec<(PathBuf, PathBuf)>,
+    out: &mut Vec<DatabaseBackup>,
 ) -> Result<(), String> {
     if db_paths.is_empty() {
         return Ok(());
     }
-    fs::create_dir_all(snapshot_dir).map_err(|_| "update_snapshot_dir_failed")?;
+    #[cfg(unix)]
+    let directory = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut directory = fs::DirBuilder::new();
+        directory.mode(0o700);
+        directory
+    };
+    #[cfg(not(unix))]
+    let directory = fs::DirBuilder::new();
+    directory
+        .create(snapshot_dir)
+        .map_err(|_| "update_snapshot_dir_failed")?;
     for (idx, db) in db_paths.iter().enumerate() {
         if !db.exists() {
             continue;
@@ -506,7 +719,10 @@ fn snapshot_databases(
         let snap_path = snapshot_dir.join(format!("db-{idx}.sqlite"));
         vesta_state::snapshot_sqlite_file(db, &snap_path)
             .map_err(|_| "update_db_snapshot_failed")?;
-        out.push((snap_path, db.clone()));
+        out.push(DatabaseBackup {
+            snapshot: snap_path,
+            original: db.clone(),
+        });
     }
     Ok(())
 }
@@ -521,7 +737,7 @@ fn wait_for_trial_receipt(
 ) -> Result<TrialReceipt, String> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(bytes) = fs::read(trial_file)
+        if let Ok(bytes) = read_trial_receipt(trial_file)
             && let Ok(receipt) = serde_json::from_slice::<TrialReceipt>(&bytes)
         {
             return validate_receipt(
@@ -539,6 +755,19 @@ fn wait_for_trial_receipt(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn read_trial_receipt(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    const MAX_TRIAL_RECEIPT_BYTES: u64 = 256 * 1024;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_TRIAL_RECEIPT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TRIAL_RECEIPT_BYTES {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
 }
 
 fn validate_receipt(
@@ -581,6 +810,7 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     fn sign_ed25519(pair: &Ed25519KeyPair, bytes: &[u8]) -> Vec<u8> {
@@ -775,6 +1005,60 @@ mod tests {
     }
 
     #[test]
+    fn portable_trust_requires_matching_signed_and_installed_release() {
+        let tmp = TempDir::new().unwrap();
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[19; 32]).unwrap();
+        let pin = hex::encode(pair.public_key().as_ref());
+        let now = 1_700_000_000_000;
+        let bundle = tmp.path().join("bundle");
+        let hash = build_signed_bundle(&bundle, &pair, "0.5.0", 17, now);
+        let manifest = fs::read(bundle.join("manifest.json")).unwrap();
+        let signature = fs::read(bundle.join("manifest.sig")).unwrap();
+        let layout = ReleaseLayout::new(tmp.path().join("install"));
+        layout
+            .install_verified_files(
+                &serde_json::from_slice(&manifest).unwrap(),
+                &manifest,
+                &signature,
+                &bundle,
+            )
+            .unwrap();
+        layout
+            .set_current(&ReleasePointer {
+                version: "0.5.0".into(),
+                manifest_sha256: hash,
+                sequence: 17,
+                activated_at_ms: now,
+            })
+            .unwrap();
+
+        let trust = trust_installed_bundle(&layout, bundle.clone(), pin.clone(), now).unwrap();
+        assert_eq!(trust.sequence_floor, 17);
+        assert_eq!(trust.release_key, pin);
+        let state_dir = tmp.path().join("state");
+        provision_updater_state(&state_dir, trust.clone()).unwrap();
+        assert_eq!(
+            provision_updater_state(
+                &state_dir,
+                UpdaterState {
+                    sequence_floor: 16,
+                    ..trust.clone()
+                }
+            )
+            .unwrap_err(),
+            "updater_trust_descriptor_below_sequence_floor",
+        );
+        assert_eq!(load_updater_state(&state_dir).unwrap(), Some(trust));
+        assert!(trust_installed_bundle(&layout, bundle.clone(), "55".repeat(32), now).is_err());
+        fs::write(
+            layout.executable_in("0.5.0", "vesta-agent").unwrap(),
+            b"unverified",
+        )
+        .unwrap();
+        assert!(trust_installed_bundle(&layout, bundle, pin, now).is_err());
+    }
+
+    #[test]
     fn happy_path_hot_swap_and_locked_old_release_gc() {
         let tmp = TempDir::new().unwrap();
         let install_root = tmp.path().join("install");
@@ -925,6 +1209,11 @@ mod tests {
 
         let stage_v2 = tmp.path().join("stage-v2");
         let h2 = build_signed_bundle(&stage_v2, &pair, "0.5.2-bad", 2, now + 100);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
         let req = CutoverRequest {
             target_version: "0.5.2-bad".into(),
             manifest_sha256: h2,
@@ -963,9 +1252,8 @@ mod tests {
                     state_dir.join(format!("transaction.tmp.{}", std::process::id())),
                 ),
                 Some(_) => FakeMode::CrashWithMissingSnapshot(
-                    data_root
-                        .join("updates/snapshots")
-                        .join(format!("0.5.0-{}", now + 100))
+                    state_dir
+                        .join(format!("snapshots-0.5.0-{}", now + 100))
                         .join("db-0.sqlite"),
                 ),
                 None => FakeMode::CrashEarly,
@@ -1031,6 +1319,38 @@ mod tests {
                 "update_recovery_required:transaction_pending",
             );
             assert_eq!(rt.stopped_count, 2);
+            assert_eq!(
+                confirm_recovery(&layout, &state_dir, "0.5.0").unwrap_err(),
+                "updater_recovery_version_mismatch",
+            );
+            restore_recovery_pointer(&layout, &state_dir).unwrap();
+            assert_eq!(
+                ensure_no_pending_cutover(&state_dir).unwrap_err(),
+                "update_recovery_required:transaction_pending"
+            );
+            assert_eq!(journal.snapshots[0].original, db_path);
+            assert_eq!(
+                confirm_recovery(&layout, &state_dir, &req.target_version).unwrap_err(),
+                "updater_recovery_version_mismatch",
+            );
+            confirm_recovery(&layout, &state_dir, "0.5.0").unwrap();
+            ensure_no_pending_cutover(&state_dir).unwrap();
+            let archive = state_dir.join(format!("recovery-{}.json", journal.started_at_ms));
+            assert_eq!(
+                serde_json::from_slice::<TransactionJournal>(&fs::read(archive).unwrap()).unwrap(),
+                journal
+            );
+            assert!(journal.snapshot_dir.is_dir());
+            let outcome = load_updater_state(&state_dir)
+                .unwrap()
+                .unwrap()
+                .last_outcome
+                .unwrap();
+            assert_eq!(
+                outcome.reason.as_deref(),
+                Some("operator_confirmed_recovery")
+            );
+            assert_eq!(outcome.active_version, "0.5.0");
             return;
         }
         let outcome = result.unwrap();
@@ -1041,8 +1361,16 @@ mod tests {
         assert_eq!(layout.current().unwrap().unwrap().version, "0.5.0");
         assert!(rt.restored_exe.is_some());
 
-        // Candidate's mutation was completely rolled back from the pre-cutover SQLite snapshot!
+        // Candidate mutations are discarded and the previous Agent retains DB access.
         assert_eq!(read_kv(&db_path), vec![("v1".into(), "ok".into())]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
     }
 
     #[test]
