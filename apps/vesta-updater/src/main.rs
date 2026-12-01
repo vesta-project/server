@@ -88,10 +88,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         "check-agent-start" => {
             let state_dir = require_path(rest, "--state-dir")?;
-            if env::var("VESTA_UPDATE_CONTROLLED_START").as_deref() == Ok("1") {
-                return Ok(());
-            }
-            ensure_no_pending_cutover(&state_dir)
+            check_agent_start(
+                &state_dir,
+                env::var("VESTA_UPDATE_CONTROLLED_START").as_deref() == Ok("1"),
+            )
         }
         "restore-recovery-pointer" | "confirm-recovery" => {
             let install_root = require_path(rest, "--install-root")?;
@@ -102,7 +102,15 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             }
             let layout = ReleaseLayout::new(install_root);
             if cmd == "restore-recovery-pointer" {
-                return restore_recovery_pointer(&layout, &state_dir);
+                restore_recovery_pointer(&layout, &state_dir)?;
+                #[cfg(target_os = "linux")]
+                if state_dir == Path::new("/var/lib/vesta-updater") {
+                    let unit = flag_value(rest, "--systemd-unit")
+                        .unwrap_or_else(|| "vesta.service".into());
+                    let dir = trial_dropin_dir(&unit)?;
+                    clear_trial_dropin(&dir)?;
+                }
+                return Ok(());
             }
             let version = flag_value(rest, "--restored-version")
                 .ok_or("missing required argument --restored-version")?;
@@ -148,6 +156,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             linux_socket::validate_trust_directory(&state_dir)?;
             let mut rt = SystemdRuntime {
                 unit: systemd_unit,
+                state_dir: state_dir.clone(),
                 dropin_dir: None,
             };
             let outcome = execute_cutover(
@@ -442,13 +451,86 @@ impl UpdaterRuntime for ChildProcessRuntime {
 #[cfg(target_os = "linux")]
 struct SystemdRuntime {
     unit: String,
+    state_dir: PathBuf,
     dropin_dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+fn check_agent_start(state_dir: &Path, controlled_start: bool) -> Result<(), String> {
+    if !controlled_start {
+        return ensure_no_pending_cutover(state_dir);
+    }
+    let lock = fs::File::open(state_dir.join("agent-start.lock"))
+        .map_err(|_| "updater_controlled_start_not_active")?;
+    match lock.try_lock_shared() {
+        Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+        _ => Err("updater_controlled_start_not_active".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lock_agent_start(state_dir: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let unavailable = |_| "updater_agent_start_lock_unavailable";
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state_dir.join("agent-start.lock"))
+        .map_err(unavailable)?;
+    lock.set_permissions(fs::Permissions::from_mode(0o640))
+        .map_err(unavailable)?;
+    lock.try_lock()
+        .map_err(|_| "updater_agent_start_lock_unavailable")?;
+    Ok(lock)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn stale_controlled_start_cannot_bypass_recovery() {
+    let state = tempfile::tempdir().unwrap();
+    let state = state.path();
+    fs::write(state.join("transaction.json"), b"{}").unwrap();
+    assert!(check_agent_start(state, false).is_err());
+    let started = lock_agent_start(state).unwrap();
+    assert!(check_agent_start(state, true).is_ok());
+    drop(started);
+    assert_eq!(
+        check_agent_start(state, true).unwrap_err(),
+        "updater_controlled_start_not_active"
+    );
+    fs::remove_file(state.join("transaction.json")).unwrap();
+    assert!(check_agent_start(state, false).is_ok());
+    assert!(check_agent_start(state, true).is_err());
+}
+
+#[cfg(target_os = "linux")]
+fn trial_dropin_dir(unit: &str) -> Result<PathBuf, String> {
+    if !unit.ends_with(".service")
+        || !unit
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-@".contains(&byte))
+    {
+        return Err("systemd_unit_invalid".into());
+    }
+    Ok(Path::new("/run/systemd/system").join(format!("{unit}.d")))
+}
+
+#[cfg(target_os = "linux")]
+fn clear_trial_dropin(dir: &Path) -> Result<(), String> {
+    match fs::remove_file(dir.join("99-vesta-update-trial.conf")) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err("systemd_trial_dropin_remove_failed".into()),
+    }
+    reload_systemd()
 }
 
 #[cfg(target_os = "linux")]
 impl SystemdRuntime {
     fn controlled_start(&mut self, trial_settings: &str) -> Result<(), String> {
-        let dir = PathBuf::from(format!("/run/systemd/system/{}.d", self.unit));
+        let dir = trial_dropin_dir(&self.unit)?;
         fs::create_dir_all(&dir).map_err(|_| "systemd_dropin_create_failed")?;
         let conf = format!(
             "[Service]\nEnvironment=VESTA_UPDATE_CONTROLLED_START=1\nRestart=no\n{trial_settings}"
@@ -457,6 +539,7 @@ impl SystemdRuntime {
         fs::write(dir.join("99-vesta-update-trial.conf"), conf)
             .map_err(|_| "systemd_dropin_write_failed")?;
         reload_systemd()?;
+        let _lock = lock_agent_start(&self.state_dir)?;
         let status = Command::new("systemctl")
             .args(["start", &self.unit])
             .status()
@@ -469,12 +552,7 @@ impl SystemdRuntime {
 
     fn clear_trial_dropin(&mut self) -> Result<(), String> {
         if let Some(dir) = &self.dropin_dir {
-            match fs::remove_file(dir.join("99-vesta-update-trial.conf")) {
-                Ok(()) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(_) => return Err("systemd_trial_dropin_remove_failed".into()),
-            }
-            reload_systemd()?;
+            clear_trial_dropin(dir)?;
             self.dropin_dir = None;
         }
         Ok(())
@@ -615,6 +693,7 @@ fn serve_linux_socket(
             Ok(req) => {
                 let mut rt = SystemdRuntime {
                     unit: unit.to_owned(),
+                    state_dir: state_dir.to_owned(),
                     dropin_dir: None,
                 };
                 match execute_cutover(&layout, state_dir, &req, &mut rt, trial_timeout, now_ms()) {
