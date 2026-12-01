@@ -216,8 +216,13 @@ fn trigger_linux_socket(socket_path: &Path, req: &CutoverRequest) -> Result<Upda
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
-    let mut stream =
-        UnixStream::connect(socket_path).map_err(|_| "updater_socket_unavailable".to_owned())?;
+    let mut stream = UnixStream::connect(socket_path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            "updater_socket_requires_root_operator".to_owned()
+        } else {
+            "updater_socket_unavailable".to_owned()
+        }
+    })?;
     let payload = serde_json::to_vec(req).map_err(|_| "cutover_request_encode_failed")?;
     stream
         .write_all(&payload)
@@ -226,7 +231,7 @@ fn trigger_linux_socket(socket_path: &Path, req: &CutoverRequest) -> Result<Upda
     let mut reply = Vec::new();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.read_to_end(&mut reply);
-    serde_json::from_slice(&reply).map_err(|_| "updater_socket_invalid_reply".to_owned())
+    parse_file_handoff_result(&reply).unwrap_or_else(|| Err("updater_socket_invalid_reply".into()))
 }
 
 fn trigger_file_handoff(data_root: &Path, req: &CutoverRequest) -> Result<UpdateOutcome, String> {

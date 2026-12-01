@@ -50,8 +50,8 @@ Description=Vesta Server Updater Socket
 [Socket]
 ListenStream=/run/vesta-updater/updater.sock
 SocketUser=root
-SocketGroup=vesta
-SocketMode=0660
+SocketGroup=root
+SocketMode=0600
 DirectoryMode=0750
 
 [Install]
@@ -79,6 +79,7 @@ fi
 if [[ $mode == print-unit ]]; then root=$1; unit; exit; fi
 if [[ $mode == print-updater-units ]]; then updater_socket_unit; echo '---'; updater_service_unit; exit; fi
 removal=
+updater_trust=
 declare -A explicit=()
 root=/var/lib/vesta; port=25500; source_dir=; local_only=false; start=true; service=true; answers=; yes=false; json=false
 if [[ $mode == install ]]; then binaries=${1:?}; shift; fi
@@ -97,6 +98,7 @@ while (($#)); do
  --keep-data|--remove-data) [[ -z $removal ]] || fail "Choose one data-removal option"; removal=$1; shift;;
  --root) explicit[root]=true; root=${2:?}; shift 2;; --port) explicit[port]=true; port=${2:?}; shift 2;; --server-dir) explicit[server_dir]=true; source_dir=${2:?}; shift 2;;
  --local-only) explicit[local_only]=true; local_only=true; shift;; --no-start) start=false; shift;; --no-service) service=false; start=false; shift;;
+ --updater-trust-file) [[ $mode == install ]] || fail 'Updater trust requires an installation'; updater_trust=${2:?}; shift 2;;
  --answers) answers=${2:?}; shift 2;; --yes) yes=true; shift;; --json) json=true; shift;; *) fail "Unknown option $1";;
  esac
 done
@@ -381,7 +383,7 @@ if [[ $service == true ]]; then
  stage_file "$unit_stage" /etc/systemd/system/vesta.service
  unit > "$unit_stage/vesta.service"
  chmod 644 "$unit_stage/vesta.service"
- if [[ -x "$binaries/vesta-updater" ]]; then
+ if [[ -x "$binaries/vesta-updater" && -n $updater_trust ]]; then
   stage_file "$bin_stage" /usr/local/lib/vesta/vesta-updater
   cp -- "$binaries/vesta-updater" "$bin_stage/vesta-updater"
   chmod 755 "$bin_stage/vesta-updater"
@@ -408,8 +410,10 @@ if [[ ! -e /usr/local/lib/vesta/current && ! -L /usr/local/lib/vesta/current ]];
 fi
 if [[ $service == true ]]; then
  systemctl daemon-reload
- if [[ -f /etc/systemd/system/vesta-updater.socket ]]; then
-  systemctl enable --now vesta-updater.socket || true
+ if [[ -n $updater_trust && -x "$binaries/vesta-updater" ]]; then
+  /usr/local/lib/vesta/vesta-updater provision-trust --descriptor "$updater_trust" --state-dir /var/lib/vesta-updater
+  systemctl enable vesta-updater.socket
+  systemctl restart vesta-updater.socket
  fi
  if [[ $start == true ]]; then
   start_attempted=true

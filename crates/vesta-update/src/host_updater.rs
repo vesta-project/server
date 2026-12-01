@@ -280,25 +280,22 @@ pub fn execute_cutover(
     trial_timeout: Duration,
     now: i64,
 ) -> Result<UpdateOutcome, String> {
-    fs::create_dir_all(state_dir).map_err(|_| "updater_state_dir_unavailable")?;
-    layout.cleanup_old_updater();
-
-    // 1. Load pinned updater trust state (or initialize from request if first cutover).
-    let mut updater_state = match load_updater_state(state_dir)? {
-        Some(s) => s,
-        None => UpdaterState {
-            schema: 1,
-            release_key: req.release_key.to_ascii_lowercase(),
-            channel: req.channel.clone(),
-            sequence_floor: 0,
-            last_seen_ms: now,
-            last_outcome: None,
-        },
-    };
+    // Trust must be provisioned independently, never by a cutover request.
+    let mut updater_state = load_updater_state(state_dir)?.ok_or("updater_trust_missing")?;
+    if updater_state.schema != 1 {
+        return Err("update_trust_invalid".into());
+    }
+    crate::Trust::new(
+        &updater_state.release_key,
+        &updater_state.channel,
+        updater_state.last_seen_ms,
+    )?;
 
     // 2. Re-verify Ed25519 signatures, anti-rollback sequence, and manifest BEFORE stopping agent!
     let (meta, manifest, manifest_bytes, manifest_sig) =
         verify_staged_bundle(req, &updater_state, now)?;
+
+    layout.cleanup_old_updater();
 
     // 3. Install verified binaries into immutable `releases/<target_version>/`.
     layout.install_verified_files(&manifest, &manifest_bytes, &manifest_sig, &req.staged_dir)?;
@@ -771,6 +768,20 @@ mod tests {
             release_key: key_hex,
         };
 
+        fs::create_dir_all(&state_dir).unwrap();
+        save_updater_state(
+            &state_dir,
+            &UpdaterState {
+                schema: 1,
+                release_key: req.release_key.clone(),
+                channel: "stable".into(),
+                sequence_floor: 1,
+                last_seen_ms: now,
+                last_outcome: None,
+            },
+        )
+        .unwrap();
+
         let mut rt = FakeRuntime {
             mode: FakeMode::Healthy,
             db_to_mutate_on_candidate: None,
@@ -853,6 +864,20 @@ mod tests {
             release_key: key_hex,
         };
 
+        fs::create_dir_all(&state_dir).unwrap();
+        save_updater_state(
+            &state_dir,
+            &UpdaterState {
+                schema: 1,
+                release_key: req.release_key.clone(),
+                channel: "stable".into(),
+                sequence_floor: 1,
+                last_seen_ms: now,
+                last_outcome: None,
+            },
+        )
+        .unwrap();
+
         let mut rt = FakeRuntime {
             mode: FakeMode::CrashEarly,
             db_to_mutate_on_candidate: Some(db_path.clone()),
@@ -931,6 +956,20 @@ mod tests {
             release_key: key_hex,
         };
 
+        fs::create_dir_all(&state_dir).unwrap();
+        save_updater_state(
+            &state_dir,
+            &UpdaterState {
+                schema: 1,
+                release_key: req.release_key.clone(),
+                channel: "stable".into(),
+                sequence_floor: 1,
+                last_seen_ms: now,
+                last_outcome: None,
+            },
+        )
+        .unwrap();
+
         let mut rt = FakeRuntime {
             mode: FakeMode::MissSupervisor,
             db_to_mutate_on_candidate: None,
@@ -986,6 +1025,20 @@ mod tests {
             channel: "stable".into(),
             release_key: key_hex,
         };
+        fs::create_dir_all(&state_dir).unwrap();
+        save_updater_state(
+            &state_dir,
+            &UpdaterState {
+                schema: 1,
+                release_key: req.release_key.clone(),
+                channel: "stable".into(),
+                sequence_floor: 1,
+                last_seen_ms: now,
+                last_outcome: None,
+            },
+        )
+        .unwrap();
+
         let mut rt = FakeRuntime {
             mode: FakeMode::Healthy,
             db_to_mutate_on_candidate: None,
@@ -1007,5 +1060,80 @@ mod tests {
             rt.stopped_count, 0,
             "must never stop agent on tampered bundle"
         );
+    }
+
+    #[test]
+    fn request_cannot_initialize_or_replace_independent_trust() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("missing-state");
+        let install_root = tmp.path().join("install");
+        let layout = ReleaseLayout::new(&install_root);
+        let req = CutoverRequest {
+            target_version: "1.0.0".into(),
+            manifest_sha256: "00".repeat(32),
+            staged_dir: tmp.path().join("stage"),
+            data_root: tmp.path().join("data"),
+            db_paths: vec![],
+            live_supervisors: vec![],
+            channel: "stable".into(),
+            release_key: "11".repeat(32),
+        };
+        let mut rt = FakeRuntime {
+            mode: FakeMode::Healthy,
+            db_to_mutate_on_candidate: None,
+            supervisors: vec![],
+            stopped_count: 0,
+            restored_exe: None,
+        };
+        assert_eq!(
+            execute_cutover(
+                &layout,
+                &state_dir,
+                &req,
+                &mut rt,
+                Duration::from_secs(1),
+                1
+            )
+            .unwrap_err(),
+            "updater_trust_missing"
+        );
+        assert_eq!(rt.stopped_count, 0);
+        assert!(!state_dir.exists());
+        assert!(!install_root.exists());
+        assert!(!req.data_root.exists());
+
+        save_updater_state(
+            &state_dir,
+            &UpdaterState {
+                schema: 1,
+                release_key: "22".repeat(32),
+                channel: "stable".into(),
+                sequence_floor: 7,
+                last_seen_ms: 1,
+                last_outcome: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            execute_cutover(
+                &layout,
+                &state_dir,
+                &req,
+                &mut rt,
+                Duration::from_secs(1),
+                2
+            )
+            .unwrap_err(),
+            "update_release_key_mismatch"
+        );
+        assert_eq!(
+            load_updater_state(&state_dir)
+                .unwrap()
+                .unwrap()
+                .sequence_floor,
+            7
+        );
+        assert_eq!(rt.stopped_count, 0);
+        assert!(!install_root.exists());
     }
 }

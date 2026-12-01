@@ -21,8 +21,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use vesta_update::{
-    CutoverRequest, ReleaseLayout, UpdaterRuntime, execute_cutover, load_updater_state,
+    CutoverRequest, ReleaseLayout, UpdaterRuntime, UpdaterState, execute_cutover,
+    load_updater_state, save_updater_state,
 };
+#[cfg(target_os = "linux")]
+mod linux_socket;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -55,10 +58,17 @@ fn require_path(args: &[String], flag: &str) -> Result<PathBuf, String> {
 
 fn dispatch(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
-        return Err("usage: vesta-updater <apply|status|run|serve-socket> [options]".into());
+        return Err(
+            "usage: vesta-updater <apply|status|run|serve-socket|provision-trust> [options]".into(),
+        );
     };
     let rest = &args[1..];
     match cmd {
+        "provision-trust" => {
+            let state_dir = require_path(rest, "--state-dir")?;
+            let descriptor = require_path(rest, "--descriptor")?;
+            provision_trust(&state_dir, &descriptor)
+        }
         "status" => {
             let install_root = require_path(rest, "--install-root")?;
             let state_dir = require_path(rest, "--state-dir")?;
@@ -93,6 +103,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let layout = ReleaseLayout::new(install_root);
 
             let outcome = if let Some(unit) = systemd_unit {
+                #[cfg(target_os = "linux")]
+                linux_socket::validate_trust_directory(&state_dir)?;
                 let mut rt = SystemdRuntime {
                     unit,
                     dropin_dir: None,
@@ -165,6 +177,40 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         _ => Err(format!("unknown subcommand: {cmd}")),
     }
+}
+
+/// Called by the verified installer or a local operator with an independent pin.
+fn provision_trust(state_dir: &Path, descriptor: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_socket::validate_state_path(state_dir, true)?;
+        let state_path = state_dir.join("updater-state.json");
+        if !matches!(fs::symlink_metadata(state_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            linux_socket::validate_trust_directory(state_dir)?;
+        }
+    }
+    let bytes = fs::read(descriptor).map_err(|_| "updater_trust_descriptor_unreadable")?;
+    let mut trust: UpdaterState =
+        serde_json::from_slice(&bytes).map_err(|_| "updater_trust_descriptor_invalid")?;
+    if trust.schema != 1 || trust.last_outcome.is_some() {
+        return Err("updater_trust_descriptor_invalid".into());
+    }
+    vesta_update::Trust::new(&trust.release_key, &trust.channel, trust.last_seen_ms)?;
+    if let Some(existing) = load_updater_state(state_dir)? {
+        if existing.schema != 1
+            || !existing
+                .release_key
+                .eq_ignore_ascii_case(&trust.release_key)
+            || existing.channel != trust.channel
+        {
+            return Err("updater_trust_conflicts_with_provisioned_state".into());
+        }
+        trust.sequence_floor = trust.sequence_floor.max(existing.sequence_floor);
+        trust.last_seen_ms = trust.last_seen_ms.max(existing.last_seen_ms);
+        trust.last_outcome = existing.last_outcome;
+    }
+    save_updater_state(state_dir, &trust)
 }
 
 /// Windows/portable runner: launches the active `releases/<ver>/vesta-agent` without
@@ -383,19 +429,30 @@ fn serve_linux_socket(
     trial_timeout: Duration,
 ) -> Result<(), String> {
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
-
-    if let Some(parent) = socket_path.parent() {
-        fs::create_dir_all(parent).map_err(|_| "updater_socket_dir_failed")?;
-    }
-    let _ = fs::remove_file(socket_path);
-    let listener = UnixListener::bind(socket_path).map_err(|_| "updater_socket_bind_failed")?;
+    let listener = linux_socket::from_systemd(socket_path)?;
+    linux_socket::validate_trust_directory(state_dir)?;
     let layout = ReleaseLayout::new(install_root);
 
-    if let Ok((mut stream, _)) = listener.accept() {
+    let (mut stream, _) = listener
+        .accept()
+        .map_err(|_| "updater_socket_accept_failed")?;
+    linux_socket::require_root_peer(&stream)?;
+    {
+        const MAX_REQUEST: usize = 256 * 1024;
         let mut buf = Vec::new();
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = (&mut stream).take(256 * 1024).read_to_end(&mut buf);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| "updater_socket_timeout_failed")?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| "updater_socket_timeout_failed")?;
+        (&mut stream)
+            .take((MAX_REQUEST + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|_| "updater_socket_read_failed")?;
+        if buf.len() > MAX_REQUEST {
+            return Err("cutover_request_too_large".into());
+        }
         let reply = match serde_json::from_slice::<CutoverRequest>(&buf) {
             Ok(req) => {
                 let mut rt = SystemdRuntime {
@@ -417,8 +474,9 @@ fn serve_linux_socket(
             }))
             .unwrap_or_default(),
         };
-        let _ = stream.write_all(&reply);
+        stream
+            .write_all(&reply)
+            .map_err(|_| "updater_socket_reply_failed")?;
     }
-    let _ = fs::remove_file(socket_path);
     Ok(())
 }

@@ -81,6 +81,30 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 )?
             };
             release.install(&stage, &mut |_, _, _| {})?;
+            if release.update_metadata_present()? {
+                use std::time::{SystemTime, UNIX_EPOCH};
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+                    .ok_or("Updater trust clock unavailable")?;
+                let metadata = release.verified_update_metadata(now)?;
+                let descriptor = stage.join("updater-trust.json");
+                let trust = vesta_update::UpdaterState {
+                    schema: 1,
+                    release_key: release.release_key().to_owned(),
+                    channel: metadata.channel,
+                    sequence_floor: metadata.sequence,
+                    last_seen_ms: now,
+                    last_outcome: None,
+                };
+                let bytes =
+                    serde_json::to_vec(&trust).map_err(|_| "Updater trust could not be encoded")?;
+                std::fs::write(&descriptor, bytes)
+                    .map_err(|_| "Updater trust could not be staged")?;
+                forwarded.push("--updater-trust-file".into());
+                forwarded.push(descriptor.to_string_lossy().into_owned());
+            }
             stage.join("bin")
         };
         let status = Command::new("bash")
