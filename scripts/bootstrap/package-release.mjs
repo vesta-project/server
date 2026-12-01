@@ -78,7 +78,7 @@ try {
   await writeFile(path.join(resolvedOutput, 'bootstrap.txt'), descriptor, { flag: 'wx' });
   await writeFile(path.join(resolvedOutput, 'bootstrap.sig'), sign(null, descriptor, privateKey).toString('base64') + '\n', { flag: 'wx' });
   if(hasUpdates) {
-    const activation=readActivationCapabilities(names.map(name=>path.join(resolvedOutput,name)),options.target);
+    const activation=readActivationCapabilities(targetFiles[options.target].map(name=>path.join(resolvedOutput,name)),options.target);
     if(!activation)console.warn('Release has no compiled activation declaration; updates are staging-only.');
     const issued=Date.now();
     const metadata={schema:1,purpose:'vesta-update-release-v1',channel:options.channel,sequence,version:options.version,target:options.target,manifest_sha256:manifestHash,issued_at_ms:issued,expires_at_ms:issued+7*24*60*60*1000,...(activation?{activation}:{})};

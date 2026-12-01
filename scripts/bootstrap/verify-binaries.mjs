@@ -48,11 +48,11 @@ function matchesTarget(header, target) {
     && header.readUInt16LE(18) === expected[target].machine;
 }
 
-export async function verifyBinaries(directory, target, installerOnly = false) {
+export async function verifyBinaries(directory, target, installerOnly = false, requireUpdater = false) {
   if (!expected[target]) throw new Error(`Unsupported target: ${target}`);
   const available = await readdir(directory);
   const files = installerOnly ? targetFiles[target].slice(0, 1) : [...targetFiles[target]];
-  if (!installerOnly && available.includes(optionalUpdaterFile[target])) {
+  if (!installerOnly && (requireUpdater || available.includes(optionalUpdaterFile[target]))) {
     files.push(optionalUpdaterFile[target]);
   }
   for (const name of files) {
@@ -69,15 +69,15 @@ export async function verifyBinaries(directory, target, installerOnly = false) {
 }
 
 function usage() {
-  throw new Error('Usage: node verify-binaries.mjs --binaries DIR --target windows-x86_64|linux-x86_64|linux-aarch64');
+  throw new Error('Usage: node verify-binaries.mjs --binaries DIR --target windows-x86_64|linux-x86_64|linux-aarch64 [--installer-only|--require-updater]');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   const options = {};
-  if (![4,5].includes(args.length) || args[0] !== '--binaries' || args[2] !== '--target' || (args.length === 5 && args[4] !== '--installer-only')) usage();
+  if (![4,5].includes(args.length) || args[0] !== '--binaries' || args[2] !== '--target' || (args.length === 5 && !['--installer-only', '--require-updater'].includes(args[4]))) usage();
   options.binaries = args[1];
   options.target = args[3];
-  await verifyBinaries(options.binaries, options.target, args.length === 5);
+  await verifyBinaries(options.binaries, options.target, args[4] === '--installer-only', args[4] === '--require-updater');
   console.log(`Verified ${options.target} executable headers in ${path.resolve(options.binaries)}`);
 }
