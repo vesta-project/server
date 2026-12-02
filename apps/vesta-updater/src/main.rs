@@ -275,7 +275,14 @@ fn run_supervised_loop(
                 } {
                     let _ = fs::write(&response_file, payload);
                 }
-                ensure_no_pending_cutover(state_dir)?;
+                if let Err(recovery) = ensure_no_pending_cutover(state_dir) {
+                    // Keep ownership until the child exits, including after a transient stop error.
+                    while let Err(error) = rt.stop_agent() {
+                        eprintln!("updater_recovery_waiting_for_agent_stop: {error}");
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    return Err(recovery);
+                }
             }
         }
 

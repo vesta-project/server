@@ -672,7 +672,8 @@ pub fn execute_cutover(
         Ok(outcome) => {
             // 8a. Trial passed! Advance anti-rollback floor, record outcome, self-update updater, GC.
             if let Err(error) = clear_journal(state_dir) {
-                return Err(record_recovery_required(
+                return Err(stop_unconfirmed_activation(
+                    runtime,
                     state_dir,
                     &mut journal,
                     &mut updater_state,
@@ -690,11 +691,12 @@ pub fn execute_cutover(
             let _ = layout.gc_releases(&live_versions);
             Ok(outcome)
         }
-        Err(reason) if journal.activation_authorized => Err(record_recovery_required(
+        Err(reason) if journal.activation_authorized => Err(stop_unconfirmed_activation(
+            runtime,
             state_dir,
             &mut journal,
             &mut updater_state,
-            &format!("update_activation_unconfirmed:{reason}"),
+            &reason,
         )),
         Err(reason) => {
             // 8b. Trial failed! Automatic self-healing rollback without touching live games!
@@ -740,6 +742,20 @@ pub fn execute_cutover(
             Ok(outcome)
         }
     }
+}
+
+fn stop_unconfirmed_activation(
+    runtime: &mut dyn UpdaterRuntime,
+    state_dir: &Path,
+    journal: &mut TransactionJournal,
+    updater_state: &mut UpdaterState,
+    reason: &str,
+) -> String {
+    let mut detail = format!("update_activation_unconfirmed:{reason}");
+    if let Err(error) = runtime.stop_agent() {
+        detail.push_str(&format!(":candidate_stop_failed:{error}"));
+    }
+    record_recovery_required(state_dir, journal, updater_state, &detail)
 }
 
 fn record_recovery_required(
@@ -1087,11 +1103,10 @@ mod tests {
                 let mut receipt: TrialReceipt =
                     serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
                 if trial_authorized(state_dir, &receipt.version) {
-                    if matches!(self.mode, FakeMode::ActivationFailure) {
-                        return Some(73);
+                    if matches!(self.mode, FakeMode::Healthy) {
+                        receipt.serving = true;
+                        fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
                     }
-                    receipt.serving = true;
-                    fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
                 }
             }
             matches!(
@@ -1398,7 +1413,11 @@ mod tests {
             &state_dir,
             &req,
             &mut rt,
-            Duration::from_secs(2),
+            if expected_failure == Some("update_activation_unconfirmed") {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(2)
+            },
             now + 100,
         );
         if expected_failure == Some("release_write_failed") {
@@ -1428,7 +1447,7 @@ mod tests {
             assert!(journal.snapshot_dir.is_dir());
             if expected == "update_activation_unconfirmed" {
                 assert!(journal.activation_authorized);
-                assert_eq!(rt.stopped_count, 1);
+                assert_eq!(rt.stopped_count, 2);
                 assert!(
                     read_kv(&db_path)
                         .iter()
