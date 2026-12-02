@@ -43,8 +43,8 @@ pub use stream::{
     FILE_CHUNK_BYTES, FileStream, LinePage, MAX_RANGE_BYTES, MAX_TEXT_LINES, encoding_hint,
 };
 
-pub(crate) use local_document::create_local_directory;
 pub(crate) use local_document::read_local_document;
+pub(crate) use local_document::{create_local_directory, validate_local_directory};
 pub use mutation::{
     FileChange, MAX_FILE_INTENTS, MAX_INTENT_STAGED_BYTES, MAX_TRASH_FILE_BYTES, MAX_WRITE_BYTES,
     SPACE_RESERVE_BYTES, TrashEntry, TrashPolicy, WritePrecondition,

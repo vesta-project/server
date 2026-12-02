@@ -4,6 +4,11 @@ use std::{fs, io::Read, path::Path};
 
 pub(crate) const MAX_LOCAL_DOCUMENT_BYTES: usize = 1_048_576;
 
+pub(crate) fn validate_local_directory(path: &Path) -> Result<()> {
+    root::absolute(path)?;
+    root::plain_ancestors(path)
+}
+
 /// Trusted composition only. Creates one directory under observed plain ancestors;
 /// no recursive traversal through caller-selected links or replacement of entries.
 pub(crate) fn create_local_directory(path: &Path, allow_existing: bool) -> Result<()> {
@@ -57,6 +62,19 @@ pub(crate) fn read_local_document(path: &Path, limit: usize) -> Result<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn observed_local_directory_refuses_linked_roots_and_ancestors() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("plain");
+        fs::create_dir_all(root.join("child")).unwrap();
+        let link = fixture.path().join("linked");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert!(validate_local_directory(&root.join("child")).is_ok());
+        assert!(validate_local_directory(&link).is_err());
+        assert!(validate_local_directory(&link.join("child")).is_err());
+    }
 
     fn refused<T>(result: Result<T>, code: &str) {
         assert_eq!(result.err().expect("local read must refuse").code(), code);

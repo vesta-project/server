@@ -463,6 +463,7 @@ impl ImportJobs {
         servers: &Path,
         env: Arc<dyn ImportEnvironment>,
     ) -> JobResult<Self> {
+        files::validate_local_directory(servers).map_err(|_| JobError::UNAVAILABLE)?;
         let servers = fs::canonicalize(servers).map_err(|_| JobError::UNAVAILABLE)?;
         Ok(Self(Arc::new(Inner {
             host,
