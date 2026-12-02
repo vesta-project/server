@@ -196,14 +196,19 @@ pub trait UpdaterRuntime {
     /// Start the restored previous `vesta-agent` after a rollback (normal mode, no trial).
     fn start_restored_agent(&mut self, agent_exe: &Path) -> Result<(), String>;
 
+    fn verify_restored_agent(
+        &mut self,
+        agent_exe: &Path,
+        host_state: &Path,
+        timeout: Duration,
+    ) -> Result<(), String>;
+
     fn finish_trial(&mut self) -> Result<(), String> {
         Ok(())
     }
 
-    /// Optional: check if the candidate process already exited early (for fast fail rollback).
-    fn candidate_exited(&mut self) -> Option<i32> {
-        None
-    }
+    /// Observe whether the process exited. An observation failure cannot prove liveness.
+    fn candidate_exited(&mut self) -> Result<Option<i32>, String>;
 }
 
 pub fn load_updater_state(state_dir: &Path) -> Result<Option<UpdaterState>, String> {
@@ -604,7 +609,7 @@ pub fn execute_cutover(
             if pointer_attempted {
                 layout.restore_current(&prior_pointer)?;
             }
-            runtime.start_restored_agent(&previous_agent)?;
+            restart_previous_agent(runtime, &previous_agent, req, trial_timeout)?;
             clear_journal(state_dir)
         })();
         return Err(match restored {
@@ -709,7 +714,7 @@ pub fn execute_cutover(
                         .map_err(|_| "update_rollback_db_restore_failed".to_owned())?;
                 }
                 layout.restore_current(&prior_pointer)?;
-                runtime.start_restored_agent(&previous_agent)
+                restart_previous_agent(runtime, &previous_agent, req, trial_timeout)
             })();
             if let Err(error) = rollback {
                 return Err(record_recovery_required(
@@ -742,6 +747,29 @@ pub fn execute_cutover(
             Ok(outcome)
         }
     }
+}
+
+fn restart_previous_agent(
+    runtime: &mut dyn UpdaterRuntime,
+    agent: &Path,
+    request: &CutoverRequest,
+    timeout: Duration,
+) -> Result<(), String> {
+    let host_state = request
+        .db_paths
+        .first()
+        .and_then(|db| db.parent())
+        .map(Path::to_owned)
+        .unwrap_or_else(|| request.data_root.join("host"));
+    runtime.start_restored_agent(agent)?;
+    if let Err(error) = runtime.verify_restored_agent(agent, &host_state, timeout) {
+        let stop_error = runtime.stop_agent().err();
+        return Err(match stop_error {
+            Some(stop) => format!("update_restored_agent_unavailable:{error}:stop_failed:{stop}"),
+            None => format!("update_restored_agent_unavailable:{error}"),
+        });
+    }
+    Ok(())
 }
 
 fn stop_unconfirmed_activation(
@@ -854,7 +882,7 @@ fn wait_for_trial_receipt(
             .ok()
             .and_then(|bytes| serde_json::from_slice::<TrialReceipt>(&bytes).ok())
             .filter(|receipt| receipt.serving == serving);
-        if let Some(code) = runtime.candidate_exited() {
+        if let Some(code) = runtime.candidate_exited()? {
             return Err(format!("candidate_exited_early:{code}"));
         }
         if let Some(receipt) = receipt {
@@ -1014,6 +1042,8 @@ mod tests {
         Healthy,
         ActivationFailure,
         ExitAfterServingReceipt,
+        ObservationFailsAfterServingReceipt,
+        RestoreUnavailable,
         CrashEarly,
         CrashWithMissingSnapshot(PathBuf),
         CrashWithStopFailure,
@@ -1062,7 +1092,8 @@ mod tests {
             match &self.mode {
                 FakeMode::Healthy
                 | FakeMode::ActivationFailure
-                | FakeMode::ExitAfterServingReceipt => {
+                | FakeMode::ExitAfterServingReceipt
+                | FakeMode::ObservationFailsAfterServingReceipt => {
                     let version = agent_exe
                         .parent()
                         .unwrap()
@@ -1102,7 +1133,9 @@ mod tests {
                     fs::write(trial_file, serde_json::to_vec(&receipt).unwrap()).unwrap();
                 }
                 FakeMode::CrashWithMissingSnapshot(snapshot) => fs::remove_file(snapshot).unwrap(),
-                FakeMode::CrashEarly | FakeMode::CrashWithStopFailure => {}
+                FakeMode::CrashEarly
+                | FakeMode::CrashWithStopFailure
+                | FakeMode::RestoreUnavailable => {}
                 FakeMode::PretrialJournalError(_) => {
                     panic!("trial must not start after a journal failure")
                 }
@@ -1115,14 +1148,34 @@ mod tests {
             Ok(())
         }
 
-        fn candidate_exited(&mut self) -> Option<i32> {
+        fn verify_restored_agent(
+            &mut self,
+            agent: &Path,
+            _state: &Path,
+            _timeout: Duration,
+        ) -> Result<(), String> {
+            assert_eq!(self.restored_exe.as_deref(), Some(agent));
+            if matches!(self.mode, FakeMode::RestoreUnavailable) {
+                return Err("restored_agent_probe_timeout".into());
+            }
+            Ok(())
+        }
+
+        fn candidate_exited(&mut self) -> Result<Option<i32>, String> {
             if let Some((state_dir, path)) = &self.activation_receipt {
                 let mut receipt: TrialReceipt =
                     serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
                 if trial_authorized(state_dir, &receipt.version) {
                     match self.mode {
-                        FakeMode::ExitAfterServingReceipt if receipt.serving => return Some(73),
-                        FakeMode::Healthy | FakeMode::ExitAfterServingReceipt => {
+                        FakeMode::ExitAfterServingReceipt if receipt.serving => {
+                            return Ok(Some(73));
+                        }
+                        FakeMode::ObservationFailsAfterServingReceipt if receipt.serving => {
+                            return Err("agent_wait_failed".into());
+                        }
+                        FakeMode::Healthy
+                        | FakeMode::ExitAfterServingReceipt
+                        | FakeMode::ObservationFailsAfterServingReceipt => {
                             receipt.serving = true;
                             fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
                         }
@@ -1130,13 +1183,14 @@ mod tests {
                     }
                 }
             }
-            matches!(
+            Ok(matches!(
                 self.mode,
                 FakeMode::CrashEarly
                     | FakeMode::CrashWithMissingSnapshot(_)
                     | FakeMode::CrashWithStopFailure
+                    | FakeMode::RestoreUnavailable
             )
-            .then_some(42)
+            .then_some(42))
         }
     }
 
@@ -1333,6 +1387,12 @@ mod tests {
         check_candidate_rollback(Some(
             "update_activation_unconfirmed:candidate_exited_early:73",
         ));
+        check_candidate_rollback(Some("update_activation_unconfirmed:agent_wait_failed"));
+    }
+
+    #[test]
+    fn rollback_preserves_recovery_when_the_restored_agent_cannot_serve() {
+        check_candidate_rollback(Some("update_restored_agent_unavailable"));
     }
 
     #[test]
@@ -1417,6 +1477,10 @@ mod tests {
                 Some("update_activation_unconfirmed:candidate_exited_early:73") => {
                     FakeMode::ExitAfterServingReceipt
                 }
+                Some("update_activation_unconfirmed:agent_wait_failed") => {
+                    FakeMode::ObservationFailsAfterServingReceipt
+                }
+                Some("update_restored_agent_unavailable") => FakeMode::RestoreUnavailable,
                 Some("update_rollback_stop_failed") => FakeMode::CrashWithStopFailure,
                 Some("release_write_failed") => FakeMode::PretrialJournalError(
                     state_dir.join(format!("transaction.tmp.{}", std::process::id())),
@@ -1466,6 +1530,24 @@ mod tests {
         if let Some(expected) = expected_failure {
             let reason = result.unwrap_err();
             assert!(reason.starts_with(&format!("update_recovery_required:{expected}")));
+            if expected == "update_restored_agent_unavailable" {
+                assert_eq!(layout.current().unwrap().unwrap().version, "0.5.0");
+                assert!(rt.restored_exe.is_some());
+                assert_eq!(rt.stopped_count, 3);
+                let (_, journal) = load_journal(&state_dir).unwrap();
+                assert!(journal.snapshots[0].snapshot.is_file());
+                assert!(!journal.activation_authorized);
+                assert_eq!(
+                    load_updater_state(&state_dir)
+                        .unwrap()
+                        .unwrap()
+                        .last_outcome
+                        .unwrap()
+                        .state,
+                    "recovery_required"
+                );
+                return;
+            }
             assert!(rt.restored_exe.is_none());
             assert_eq!(
                 layout.current().unwrap().unwrap().version,

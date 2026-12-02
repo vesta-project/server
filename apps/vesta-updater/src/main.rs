@@ -18,7 +18,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use vesta_update::{
     CutoverRequest, ReleaseLayout, UpdaterRuntime, UpdaterState, confirm_activation,
@@ -350,6 +350,28 @@ mod child_stop_tests {
     use super::*;
     use std::collections::VecDeque;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restored_child_must_answer_the_configured_host_status_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path();
+        let agent = state.join("fixture-agent");
+        fs::write(&agent, b"#!/bin/sh\nif [ \"$1\" = host ]; then exec /bin/sleep 10; fi\n[ \"$1\" = host-status ] && [ \"$2\" = --json ] && [ \"$3\" = --state ] && [ -f \"$4/serving\" ]\n").unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut runtime = ChildProcessRuntime {
+            host_config: state.join("host.toml"),
+            child: None,
+        };
+        runtime.start_restored_agent(&agent).unwrap();
+        let unavailable = runtime.verify_restored_agent(&agent, state, Duration::from_millis(200));
+        fs::write(state.join("serving"), b"").unwrap();
+        let available = runtime.verify_restored_agent(&agent, state, Duration::from_secs(2));
+        runtime.stop_agent().unwrap();
+        assert_eq!(unavailable.unwrap_err(), "restored_agent_probe_timeout");
+        assert_eq!(available, Ok(()));
+    }
+
     struct FakeChild {
         observations: VecDeque<std::io::Result<bool>>,
         kill_fails: bool,
@@ -451,13 +473,69 @@ impl UpdaterRuntime for ChildProcessRuntime {
         Ok(())
     }
 
-    fn candidate_exited(&mut self) -> Option<i32> {
-        let child = self.child.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
-            _ => None,
-        }
+    fn verify_restored_agent(
+        &mut self,
+        agent: &Path,
+        state: &Path,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        probe_restored_agent(self, agent, state, timeout)
     }
+
+    fn candidate_exited(&mut self) -> Result<Option<i32>, String> {
+        let child = self.child.as_mut().ok_or("agent_process_unavailable")?;
+        child
+            .try_wait()
+            .map(|status| status.map(|status| status.code().unwrap_or(-1)))
+            .map_err(|_| "agent_wait_failed".into())
+    }
+}
+
+fn probe_restored_agent(
+    runtime: &mut dyn UpdaterRuntime,
+    agent: &Path,
+    state: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(code) = runtime.candidate_exited()? {
+            return Err(format!("restored_agent_exited:{code}"));
+        }
+        let mut probe = Command::new(agent)
+            .args(["host-status", "--json", "--state"])
+            .arg(state)
+            .env_remove("VESTA_INSTALLATION_ROOT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "restored_agent_probe_spawn_failed")?;
+        loop {
+            match probe.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    return match runtime.candidate_exited()? {
+                        Some(code) => Err(format!("restored_agent_exited:{code}")),
+                        None => Ok(()),
+                    };
+                }
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                Ok(None) => {
+                    stop_child(&mut probe)?;
+                    return Err("restored_agent_probe_timeout".into());
+                }
+                Err(_) => {
+                    stop_child(&mut probe)?;
+                    return Err("restored_agent_probe_wait_failed".into());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("restored_agent_probe_timeout".into())
 }
 
 /// Linux systemd runtime: stops/starts `vesta.service` (`KillMode=process`, `SendSIGKILL=no`)
@@ -580,7 +658,7 @@ impl SystemdRuntime {
             .args(["start", &self.unit])
             .status()
             .map_err(|_| "systemctl_start_failed")?;
-        if !status.success() || self.candidate_exited().is_some() {
+        if !status.success() || self.candidate_exited()?.is_some() {
             return Err("systemctl_start_nonzero".into());
         }
         Ok(())
@@ -685,12 +763,25 @@ impl UpdaterRuntime for SystemdRuntime {
         self.clear_trial_dropin()
     }
 
-    fn candidate_exited(&mut self) -> Option<i32> {
+    fn verify_restored_agent(
+        &mut self,
+        agent: &Path,
+        state: &Path,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        probe_restored_agent(self, agent, state, timeout)
+    }
+
+    fn candidate_exited(&mut self) -> Result<Option<i32>, String> {
         let output = Command::new("systemctl")
             .args(["is-active", "--quiet", &self.unit])
             .status()
-            .ok()?;
-        if !output.success() { Some(1) } else { None }
+            .map_err(|_| "systemctl_agent_observation_failed")?;
+        match output.code() {
+            Some(0) => Ok(None),
+            Some(3 | 4) => Ok(output.code()),
+            _ => Err("systemctl_agent_observation_failed".into()),
+        }
     }
 }
 
