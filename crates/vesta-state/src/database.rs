@@ -751,10 +751,12 @@ pub fn snapshot_sqlite_file(
     for companion in directory::database_paths(&tmp).into_iter().skip(1) {
         let _ = std::fs::remove_file(&companion);
     }
-    if let Ok(f) = std::fs::File::open(&tmp) {
-        let _ = f.sync_all();
-    }
-    std::fs::rename(&tmp, destination_path).map_err(|_| {
+    let published = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| crate::persist_rename(&tmp, destination_path));
+    published.map_err(|_| {
         let _ = std::fs::remove_file(&tmp);
         failure()
     })?;
@@ -820,7 +822,7 @@ pub fn restore_sqlite_snapshot(
             }
         }
     }
-    std::fs::rename(&tmp, target_path).map_err(|_| {
+    crate::persist_rename(&tmp, target_path).map_err(|_| {
         let _ = std::fs::remove_file(&tmp);
         failure()
     })?;

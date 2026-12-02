@@ -808,22 +808,35 @@ fn snapshot_databases(
     };
     #[cfg(not(unix))]
     let directory = fs::DirBuilder::new();
+    let name = snapshot_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("update_snapshot_dir_failed")?;
+    let staging = snapshot_dir.with_file_name(format!(".{name}.preparing"));
     directory
-        .create(snapshot_dir)
+        .create(&staging)
         .map_err(|_| "update_snapshot_dir_failed")?;
-    for (idx, db) in db_paths.iter().enumerate() {
-        if !db.exists() {
-            continue;
+    let result = (|| {
+        for (idx, db) in db_paths.iter().enumerate() {
+            if !db.try_exists().map_err(|_| "update_db_snapshot_failed")? {
+                continue;
+            }
+            let name = format!("db-{idx}.sqlite");
+            vesta_state::snapshot_sqlite_file(db, &staging.join(&name))
+                .map_err(|_| "update_db_snapshot_failed")?;
+            out.push(DatabaseBackup {
+                snapshot: snapshot_dir.join(name),
+                original: db.clone(),
+            });
         }
-        let snap_path = snapshot_dir.join(format!("db-{idx}.sqlite"));
-        vesta_state::snapshot_sqlite_file(db, &snap_path)
-            .map_err(|_| "update_db_snapshot_failed")?;
-        out.push(DatabaseBackup {
-            snapshot: snap_path,
-            original: db.clone(),
-        });
+        vesta_state::persist_rename(&staging, snapshot_dir)
+            .map_err(|_| "update_snapshot_dir_failed")
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(staging);
+        out.clear();
     }
-    Ok(())
+    result.map_err(str::to_owned)
 }
 
 fn wait_for_trial_receipt(
