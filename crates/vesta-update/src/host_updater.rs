@@ -120,6 +120,8 @@ pub struct TrialReceipt {
     pub version: String,
     pub host_id: String,
     pub host_identity_ok: bool,
+    #[serde(default)]
+    pub serving: bool,
     pub reattached_supervisors: Vec<ReattachedSupervisor>,
 }
 
@@ -160,6 +162,8 @@ pub struct TransactionJournal {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snapshots: Vec<DatabaseBackup>,
     pub started_at_ms: i64,
+    #[serde(default)]
+    pub activation_authorized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,16 +251,13 @@ pub fn ensure_no_pending_cutover(state_dir: &Path) -> Result<(), String> {
     }
 }
 
-/// A candidate may open its control plane only after durable local commit.
-pub fn trial_committed(state_dir: &Path, version: &str) -> bool {
-    ensure_no_pending_cutover(state_dir).is_ok()
-        && load_updater_state(state_dir)
-            .ok()
-            .flatten()
-            .and_then(|state| state.last_outcome)
-            .is_some_and(|outcome| {
-                outcome.state == "completed" && outcome.active_version == version
-            })
+/// A candidate may open its control plane only after durable authorization.
+pub fn trial_authorized(state_dir: &Path, version: &str) -> bool {
+    load_updater_state(state_dir)
+        .ok()
+        .flatten()
+        .and_then(|state| state.last_outcome)
+        .is_some_and(|outcome| outcome.state == "activating" && outcome.active_version == version)
 }
 
 fn lock_cutover(state_dir: &Path) -> Result<fs::File, String> {
@@ -343,6 +344,9 @@ fn load_journal(state_dir: &Path) -> Result<(Vec<u8>, TransactionJournal), Strin
 pub fn restore_recovery_pointer(layout: &ReleaseLayout, state_dir: &Path) -> Result<(), String> {
     let _lock = lock_cutover(state_dir)?;
     let (_, journal) = load_journal(state_dir)?;
+    if journal.activation_authorized {
+        return Err("updater_activation_recovery_required".into());
+    }
     let version = journal
         .previous_version
         .ok_or("update_previous_release_missing")?;
@@ -368,10 +372,34 @@ pub fn confirm_recovery(
     state_dir: &Path,
     restored_version: &str,
 ) -> Result<(), String> {
+    confirm_recovered_version(layout, state_dir, restored_version, false)
+}
+
+/// Keep the selected candidate and its data after a forward recovery.
+pub fn confirm_activation(
+    layout: &ReleaseLayout,
+    state_dir: &Path,
+    version: &str,
+) -> Result<(), String> {
+    confirm_recovered_version(layout, state_dir, version, true)
+}
+
+fn confirm_recovered_version(
+    layout: &ReleaseLayout,
+    state_dir: &Path,
+    restored_version: &str,
+    keep_activated: bool,
+) -> Result<(), String> {
     let _lock = lock_cutover(state_dir)?;
     let path = state_dir.join("transaction.json");
     let (bytes, journal) = load_journal(state_dir)?;
-    if journal.previous_version.as_deref() != Some(restored_version)
+    let expected = if keep_activated {
+        Some(journal.target_version.as_str())
+    } else {
+        journal.previous_version.as_deref()
+    };
+    if journal.activation_authorized != keep_activated
+        || expected != Some(restored_version)
         || layout.current()?.as_ref().map(|p| p.version.as_str()) != Some(restored_version)
     {
         return Err("updater_recovery_version_mismatch".into());
@@ -396,11 +424,20 @@ pub fn confirm_recovery(
         }
         Err(_) => return Err("updater_journal_archive_failed".into()),
     }
+    if keep_activated {
+        let pointer = layout.current()?.ok_or("release_current_missing")?;
+        state.sequence_floor = state.sequence_floor.max(pointer.sequence);
+    }
     state.last_outcome = Some(UpdateOutcome {
-        state: "rolled_back".into(),
+        state: if keep_activated {
+            "activation_reconciled"
+        } else {
+            "rolled_back"
+        }
+        .into(),
         active_version: restored_version.to_owned(),
         previous_version: None,
-        failed_version: Some(journal.target_version),
+        failed_version: (!keep_activated).then_some(journal.target_version),
         reason: Some("operator_confirmed_recovery".into()),
         updated_at_ms: now_ms(),
     });
@@ -531,6 +568,7 @@ pub fn execute_cutover(
         snapshot_dir: snapshot_dir.clone(),
         snapshots: Vec::new(),
         started_at_ms: now,
+        activation_authorized: false,
     };
     write_journal(state_dir, &journal)?;
 
@@ -586,24 +624,41 @@ pub fn execute_cutover(
                 &req.live_supervisors,
                 runtime,
                 trial_timeout,
+                false,
             )
         })
         .and_then(|_| runtime.finish_trial())
         .and_then(|()| {
-            let outcome = UpdateOutcome {
-                state: "completed".into(),
+            let mut activated_journal = journal.clone();
+            activated_journal.activation_authorized = true;
+            activated_journal.stage = "activating".into();
+            write_journal(state_dir, &activated_journal)?;
+            journal = activated_journal;
+            let mut outcome = UpdateOutcome {
+                state: "activating".into(),
                 active_version: req.target_version.clone(),
                 previous_version: Some(prior_pointer.version.clone()),
                 failed_version: None,
                 reason: None,
                 updated_at_ms: now_ms(),
             };
-            let mut committed_state = updater_state.clone();
-            committed_state.sequence_floor = committed_state.sequence_floor.max(meta.sequence);
-            committed_state.last_seen_ms = committed_state.last_seen_ms.max(now);
-            committed_state.last_outcome = Some(outcome.clone());
-            save_updater_state(state_dir, &committed_state)?;
-            updater_state = committed_state;
+            updater_state.sequence_floor = updater_state.sequence_floor.max(meta.sequence);
+            updater_state.last_seen_ms = updater_state.last_seen_ms.max(now);
+            updater_state.last_outcome = Some(outcome.clone());
+            save_updater_state(state_dir, &updater_state)?;
+            wait_for_trial_receipt(
+                &trial_file,
+                &trial_token,
+                &req.target_version,
+                &req.live_supervisors,
+                runtime,
+                trial_timeout,
+                true,
+            )?;
+            outcome.state = "completed".into();
+            outcome.updated_at_ms = now_ms();
+            updater_state.last_outcome = Some(outcome.clone());
+            save_updater_state(state_dir, &updater_state)?;
             Ok(outcome)
         });
     let _ = fs::remove_file(&trial_file);
@@ -630,6 +685,12 @@ pub fn execute_cutover(
             let _ = layout.gc_releases(&live_versions);
             Ok(outcome)
         }
+        Err(reason) if journal.activation_authorized => Err(record_recovery_required(
+            state_dir,
+            &mut journal,
+            &mut updater_state,
+            &format!("update_activation_unconfirmed:{reason}"),
+        )),
         Err(reason) => {
             // 8b. Trial failed! Automatic self-healing rollback without touching live games!
             let rollback = (|| {
@@ -687,7 +748,11 @@ fn record_recovery_required(
     updater_state.last_seen_ms = updater_state.last_seen_ms.max(journal.started_at_ms);
     updater_state.last_outcome = Some(UpdateOutcome {
         state: journal.stage.clone(),
-        active_version: String::new(),
+        active_version: if journal.activation_authorized {
+            journal.target_version.clone()
+        } else {
+            String::new()
+        },
         previous_version: journal.previous_version.clone(),
         failed_version: Some(journal.target_version.clone()),
         reason: Some(error.to_owned()),
@@ -747,11 +812,13 @@ fn wait_for_trial_receipt(
     expected_supervisors: &[LiveSupervisorEntry],
     runtime: &mut dyn UpdaterRuntime,
     timeout: Duration,
+    serving: bool,
 ) -> Result<TrialReceipt, String> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(bytes) = read_trial_receipt(trial_file)
             && let Ok(receipt) = serde_json::from_slice::<TrialReceipt>(&bytes)
+            && receipt.serving == serving
         {
             return validate_receipt(
                 receipt,
@@ -764,7 +831,12 @@ fn wait_for_trial_receipt(
             return Err(format!("candidate_exited_early:{code}"));
         }
         if Instant::now() >= deadline {
-            return Err("candidate_readiness_timeout".into());
+            return Err(if serving {
+                "candidate_activation_timeout"
+            } else {
+                "candidate_readiness_timeout"
+            }
+            .into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -899,11 +971,13 @@ mod tests {
         db_to_mutate_on_candidate: Option<PathBuf>,
         supervisors: Vec<ReattachedSupervisor>,
         stopped_count: usize,
+        activation_receipt: Option<(PathBuf, PathBuf)>,
         restored_exe: Option<PathBuf>,
     }
 
     enum FakeMode {
         Healthy,
+        ActivationFailure,
         CrashEarly,
         CrashWithMissingSnapshot(PathBuf),
         CrashWithStopFailure,
@@ -933,7 +1007,7 @@ mod tests {
             state_dir: &Path,
         ) -> Result<(), String> {
             assert!(agent_exe.is_file(), "candidate exe must exist on disk");
-            assert!(!trial_committed(
+            assert!(!trial_authorized(
                 state_dir,
                 agent_exe
                     .parent()
@@ -950,7 +1024,7 @@ mod tests {
                     .unwrap();
             }
             match &self.mode {
-                FakeMode::Healthy => {
+                FakeMode::Healthy | FakeMode::ActivationFailure => {
                     let version = agent_exe
                         .parent()
                         .unwrap()
@@ -964,9 +1038,11 @@ mod tests {
                         version,
                         host_id: "host-1".into(),
                         host_identity_ok: true,
+                        serving: false,
                         reattached_supervisors: self.supervisors.clone(),
                     };
                     fs::write(trial_file, serde_json::to_vec(&receipt).unwrap()).unwrap();
+                    self.activation_receipt = Some((state_dir.to_owned(), trial_file.to_owned()));
                 }
                 FakeMode::MissSupervisor => {
                     let version = agent_exe
@@ -982,6 +1058,7 @@ mod tests {
                         version,
                         host_id: "host-1".into(),
                         host_identity_ok: true,
+                        serving: false,
                         reattached_supervisors: vec![],
                     };
                     fs::write(trial_file, serde_json::to_vec(&receipt).unwrap()).unwrap();
@@ -1001,6 +1078,17 @@ mod tests {
         }
 
         fn candidate_exited(&mut self) -> Option<i32> {
+            if let Some((state_dir, path)) = &self.activation_receipt {
+                let mut receipt: TrialReceipt =
+                    serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                if trial_authorized(state_dir, &receipt.version) {
+                    if matches!(self.mode, FakeMode::ActivationFailure) {
+                        return Some(73);
+                    }
+                    receipt.serving = true;
+                    fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+                }
+            }
             matches!(
                 self.mode,
                 FakeMode::CrashEarly
@@ -1162,6 +1250,7 @@ mod tests {
                 supervisor_version: Some("0.5.0".into()),
             }],
             stopped_count: 0,
+            activation_receipt: None,
             restored_exe: None,
         };
 
@@ -1191,6 +1280,11 @@ mod tests {
     fn failed_candidate_preserves_recovery_when_stop_or_database_restore_fails() {
         check_candidate_rollback(Some("update_rollback_stop_failed"));
         check_candidate_rollback(Some("update_rollback_db_restore_failed"));
+    }
+
+    #[test]
+    fn candidate_that_fails_after_authorization_preserves_current_data_and_recovery() {
+        check_candidate_rollback(Some("update_activation_unconfirmed"));
     }
 
     #[test]
@@ -1271,6 +1365,7 @@ mod tests {
 
         let mut rt = FakeRuntime {
             mode: match expected_failure {
+                Some("update_activation_unconfirmed") => FakeMode::ActivationFailure,
                 Some("update_rollback_stop_failed") => FakeMode::CrashWithStopFailure,
                 Some("release_write_failed") => FakeMode::PretrialJournalError(
                     state_dir.join(format!("transaction.tmp.{}", std::process::id())),
@@ -1283,8 +1378,13 @@ mod tests {
                 None => FakeMode::CrashEarly,
             },
             db_to_mutate_on_candidate: Some(db_path.clone()),
-            supervisors: vec![],
+            supervisors: vec![ReattachedSupervisor {
+                server_id: "srv-1".into(),
+                generation_id: "gen-live".into(),
+                supervisor_version: Some("0.5.0".into()),
+            }],
             stopped_count: 0,
+            activation_receipt: None,
             restored_exe: None,
         };
 
@@ -1321,6 +1421,33 @@ mod tests {
                 serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             assert_eq!(journal.stage, "recovery_required");
             assert!(journal.snapshot_dir.is_dir());
+            if expected == "update_activation_unconfirmed" {
+                assert!(journal.activation_authorized);
+                assert_eq!(rt.stopped_count, 1);
+                assert!(
+                    read_kv(&db_path)
+                        .iter()
+                        .any(|(key, _)| key == "candidate_bad")
+                );
+                assert_eq!(
+                    restore_recovery_pointer(&layout, &state_dir).unwrap_err(),
+                    "updater_activation_recovery_required"
+                );
+                assert!(confirm_recovery(&layout, &state_dir, "0.5.0").is_err());
+                confirm_activation(&layout, &state_dir, &req.target_version).unwrap();
+                ensure_no_pending_cutover(&state_dir).unwrap();
+                assert!(journal.snapshots[0].snapshot.is_file());
+                assert_eq!(
+                    load_updater_state(&state_dir)
+                        .unwrap()
+                        .unwrap()
+                        .last_outcome
+                        .unwrap()
+                        .state,
+                    "activation_reconciled"
+                );
+                return;
+            }
             assert_eq!(
                 load_updater_state(&state_dir)
                     .unwrap()
@@ -1466,6 +1593,7 @@ mod tests {
             db_to_mutate_on_candidate: None,
             supervisors: vec![],
             stopped_count: 0,
+            activation_receipt: None,
             restored_exe: None,
         };
 
@@ -1535,6 +1663,7 @@ mod tests {
             db_to_mutate_on_candidate: None,
             supervisors: vec![],
             stopped_count: 0,
+            activation_receipt: None,
             restored_exe: None,
         };
         let err = execute_cutover(
@@ -1574,6 +1703,7 @@ mod tests {
             db_to_mutate_on_candidate: None,
             supervisors: vec![],
             stopped_count: 0,
+            activation_receipt: None,
             restored_exe: None,
         };
         assert_eq!(

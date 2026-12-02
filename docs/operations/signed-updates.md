@@ -60,8 +60,9 @@ Use the same state directory when starting the portable runner.
 
 During a trial, the candidate binds its control endpoints and queries the live
 supervisor generations without reconfiguring them. It recovers server directories,
-opens workers, and accepts requests after the coordinator records the successful
-outcome and clears the journal. A Linux controlled start requires the root-only
+opens workers, and accepts requests after the coordinator records authorization.
+The journal and snapshots stay in place until the candidate confirms that it is
+serving. A Linux controlled start requires the root-only
 lock held by the live coordinator. Restoring the prior pointer on the systemd
 installation also clears its trial drop-in.
 
@@ -69,6 +70,17 @@ If `vesta-updater status --install-root <install-root> --state-dir <state-dir>`
 reports `transactionPending`, keep the coordinator and Agent stopped while
 recovering. On a systemd install, use `/usr/local/lib/vesta` and
 `/var/lib/vesta-updater` for the two roots. Preserve the journal and snapshots.
+If the journal records `activationAuthorized`, keep the selected candidate and
+its current databases. It may already have accepted writes. Correct the startup
+failure, confirm that version, then restart the coordinator or Agent and check
+its health. Confirmation archives the journal and preserves snapshots without
+claiming that the trial succeeded.
+
+```text
+vesta-updater confirm-activation --install-root <install-root> --state-dir <state-dir> --activated-version <candidate-version>
+```
+
+For a journal that never authorized activation, use the rollback procedure below.
 The journal records the previous version and each original database path beside
 its snapshot path. For journals produced before those mappings were recorded,
 recover from independently identified, verified backups.

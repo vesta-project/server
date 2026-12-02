@@ -349,6 +349,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
             .await
             .map_err(|_| "host_local_unavailable")?;
     let snap = state.snapshot().map_err(|_| "host_state_unavailable")?;
+    let mut activation_receipt = None;
     // If launched by `vesta-updater` for a readiness trial, emit the verified receipt
     // proving HostState, HostIdentity, TLS binding, and the live supervisor generations.
     if let Some((trial_file, trial_token, state_dir)) = trial {
@@ -382,11 +383,12 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
             version: vesta_supervisor::RELEASE_VERSION.to_owned(),
             host_id: snap.host_id.to_string(),
             host_identity_ok: transport.tls_fingerprint().is_ok(),
+            serving: false,
             reattached_supervisors,
         };
         write_trial_receipt(&trial_file, &receipt)?;
         let admission = async {
-            while !vesta_update::trial_committed(&state_dir, &receipt.version) {
+            while !vesta_update::trial_authorized(&state_dir, &receipt.version) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
@@ -405,6 +407,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
             .resume_accepting()
             .map_err(|_| "host_listener_unavailable")?;
         local.resume_accepting()?;
+        activation_receipt = Some((trial_file, receipt));
     }
     println!("Vesta Server is running on {}", transport.local_addr());
     let claim_state = || {
@@ -447,6 +450,30 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         state.clone(),
         scheduler_stop_rx,
     );
+    if let Some((trial_file, mut receipt)) = activation_receipt {
+        let status =
+            crate::host_local::request(&state_path, crate::host_local::LocalRequest::Status)
+                .await
+                .map_err(|_| "host_trial_local_control_unavailable")?;
+        if status["hostId"].as_str() != Some(receipt.host_id.as_str()) {
+            return Err("host_trial_identity_mismatch");
+        }
+        receipt.reattached_supervisors = router
+            .live_supervisions()
+            .into_iter()
+            .filter_map(|status| {
+                status
+                    .generation_id
+                    .map(|generation_id| vesta_update::ReattachedSupervisor {
+                        server_id: status.server_id.to_string(),
+                        generation_id,
+                        supervisor_version: status.supervisor_version,
+                    })
+            })
+            .collect();
+        receipt.serving = true;
+        write_trial_receipt(&trial_file, &receipt)?;
+    }
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {request=signals.wait()=>{let _ = scheduler_stop_tx.send(true); watchdog.begin(request?);break},_=tick.tick()=>{

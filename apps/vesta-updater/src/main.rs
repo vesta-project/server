@@ -21,9 +21,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use vesta_update::{
-    CutoverRequest, ReleaseLayout, UpdaterRuntime, UpdaterState, confirm_recovery,
-    ensure_no_pending_cutover, execute_cutover, load_updater_state, provision_updater_state,
-    restore_recovery_pointer, trust_installed_bundle,
+    CutoverRequest, ReleaseLayout, UpdaterRuntime, UpdaterState, confirm_activation,
+    confirm_recovery, ensure_no_pending_cutover, execute_cutover, load_updater_state,
+    provision_updater_state, restore_recovery_pointer, trust_installed_bundle,
 };
 #[cfg(target_os = "linux")]
 mod linux_socket;
@@ -60,7 +60,7 @@ fn require_path(args: &[String], flag: &str) -> Result<PathBuf, String> {
 fn dispatch(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Err(
-            "usage: vesta-updater <apply|status|run|serve-socket|provision-trust|restore-recovery-pointer|confirm-recovery> [options]".into(),
+            "usage: vesta-updater <apply|status|run|serve-socket|provision-trust|restore-recovery-pointer|confirm-recovery|confirm-activation> [options]".into(),
         );
     };
     let rest = &args[1..];
@@ -93,7 +93,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 env::var("VESTA_UPDATE_CONTROLLED_START").as_deref() == Ok("1"),
             )
         }
-        "restore-recovery-pointer" | "confirm-recovery" => {
+        "restore-recovery-pointer" | "confirm-recovery" | "confirm-activation" => {
             let install_root = require_path(rest, "--install-root")?;
             let state_dir = require_path(rest, "--state-dir")?;
             #[cfg(target_os = "linux")]
@@ -111,6 +111,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     clear_trial_dropin(&dir)?;
                 }
                 return Ok(());
+            }
+            if cmd == "confirm-activation" {
+                let version = flag_value(rest, "--activated-version")
+                    .ok_or("missing required argument --activated-version")?;
+                return confirm_activation(&layout, &state_dir, &version);
             }
             let version = flag_value(rest, "--restored-version")
                 .ok_or("missing required argument --restored-version")?;

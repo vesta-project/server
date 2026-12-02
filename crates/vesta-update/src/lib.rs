@@ -11,9 +11,9 @@ mod verification;
 pub use host_updater::{
     CutoverRequest, HostUpdateImpact, LiveSupervisorEntry, PendingSupervisorUpdate,
     ReattachedSupervisor, TrialReceipt, UpdateOutcome, UpdaterRuntime, UpdaterState,
-    confirm_recovery, ensure_no_pending_cutover, evaluate_host_impact, execute_cutover,
-    load_updater_state, provision_updater_state, restore_recovery_pointer, save_updater_state,
-    trial_committed, trust_installed_bundle,
+    confirm_activation, confirm_recovery, ensure_no_pending_cutover, evaluate_host_impact,
+    execute_cutover, load_updater_state, provision_updater_state, restore_recovery_pointer,
+    save_updater_state, trial_authorized, trust_installed_bundle,
 };
 pub use metadata::{ActivationCompatibility, Metadata, Trust};
 pub use releases::{ReleaseLayout, ReleasePointer};

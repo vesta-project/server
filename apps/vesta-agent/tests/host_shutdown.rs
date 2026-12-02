@@ -107,7 +107,7 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 #[test]
-fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
+fn candidate_recovers_state_and_confirms_serving_only_after_authorization() {
     use std::os::unix::net::UnixStream;
 
     let temp = tempfile::tempdir().unwrap();
@@ -138,14 +138,14 @@ fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
         fixtures.join("test-only-server-key.pem").display()
     );
     fs::write(base.join("host.toml"), config).unwrap();
-    let receipt = base.join("trial.json");
+    let receipt_path = base.join("trial.json");
     let journal = base.join("transaction.json");
     fs::write(&journal, b"{}").unwrap();
     let mut child = OwnedChild(
         Command::new(env!("CARGO_BIN_EXE_vesta-agent"))
             .args(["host", "host.toml"])
             .current_dir(base)
-            .env("VESTA_UPDATE_TRIAL_FILE", &receipt)
+            .env("VESTA_UPDATE_TRIAL_FILE", &receipt_path)
             .env("VESTA_UPDATE_TRIAL_TOKEN", "disposable-trial")
             .env("VESTA_UPDATE_TRIAL_STATE_DIR", base)
             .stdin(Stdio::null())
@@ -155,7 +155,7 @@ fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
     );
     let deadline = Instant::now() + Duration::from_secs(15);
     let receipt: vesta_update::TrialReceipt = loop {
-        if let Ok(bytes) = fs::read(&receipt) {
+        if let Ok(bytes) = fs::read(&receipt_path) {
             break serde_json::from_slice(&bytes).unwrap();
         }
         assert!(child.0.try_wait().unwrap().is_none());
@@ -177,26 +177,23 @@ fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
         .write_all(&(request.len() as u32).to_be_bytes())
         .unwrap();
     local.write_all(request).unwrap();
-    // Persisting a successful outcome alone must not admit requests while the journal still exists.
-    vesta_update::save_updater_state(
-        base,
-        &vesta_update::UpdaterState {
-            schema: 1,
-            release_key: "00".repeat(32),
-            channel: "stable".into(),
-            sequence_floor: 1,
-            last_seen_ms: 1,
-            last_outcome: Some(vesta_update::UpdateOutcome {
-                state: "completed".into(),
-                active_version: receipt.version,
-                previous_version: None,
-                failed_version: None,
-                reason: None,
-                updated_at_ms: 1,
-            }),
-        },
-    )
-    .unwrap();
+    assert!(!receipt.serving);
+    let mut updater = vesta_update::UpdaterState {
+        schema: 1,
+        release_key: "00".repeat(32),
+        channel: "stable".into(),
+        sequence_floor: 1,
+        last_seen_ms: 1,
+        last_outcome: Some(vesta_update::UpdateOutcome {
+            state: "completed".into(),
+            active_version: receipt.version,
+            previous_version: None,
+            failed_version: None,
+            reason: None,
+            updated_at_ms: 1,
+        }),
+    };
+    vesta_update::save_updater_state(base, &updater).unwrap();
     let mut response = [0; 4];
     let closed_timeout = Some(Duration::from_millis(150));
     tls.set_read_timeout(closed_timeout).unwrap();
@@ -212,7 +209,8 @@ fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
         "removal recovery ran during the trial"
     );
 
-    fs::remove_file(journal).unwrap();
+    updater.last_outcome.as_mut().unwrap().state = "activating".into();
+    vesta_update::save_updater_state(base, &updater).unwrap();
     local
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -230,5 +228,20 @@ fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
         Ok(_) => (),
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
         Err(error) => panic!("TLS listener did not resume accepting: {error}"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let current: vesta_update::TrialReceipt =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        if current.serving {
+            assert_eq!(current.host_id, receipt.host_id);
+            assert!(journal.is_file());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "candidate never confirmed that it was serving"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
