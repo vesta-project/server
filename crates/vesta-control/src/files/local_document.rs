@@ -6,6 +6,7 @@ pub(crate) const MAX_LOCAL_DOCUMENT_BYTES: usize = 1_048_576;
 
 pub(crate) fn validate_local_directory(path: &Path) -> Result<()> {
     root::absolute(path)?;
+    path.parent().ok_or(FileError::InvalidRoot)?;
     root::plain_ancestors(path)
 }
 
@@ -68,6 +69,7 @@ mod tests {
     fn observed_local_directory_refuses_linked_roots_and_ancestors() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("plain");
+        assert!(validate_local_directory(Path::new("/")).is_err());
         fs::create_dir_all(root.join("child")).unwrap();
         let link = fixture.path().join("linked");
         std::os::unix::fs::symlink(&root, &link).unwrap();
