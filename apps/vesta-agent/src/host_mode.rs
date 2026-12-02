@@ -3,10 +3,7 @@ use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use vesta_control::{
@@ -100,7 +97,6 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         )),
         _ => return Err("host_trial_configuration_invalid"),
     };
-    let worker_admission = trial.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
     let source = std::path::absolute(source).map_err(|_| "host_config_invalid")?;
     let base = source.parent().ok_or("host_config_invalid")?;
     let bytes = std::fs::read(&source).map_err(|_| "host_config_unreadable")?;
@@ -169,7 +165,9 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
     let servers_root = path(&config.servers);
     let java_root = path(&config.java_cache);
     for dir in [&servers_root, &java_root] {
-        std::fs::create_dir_all(dir).map_err(|_| "host_servers_unavailable")?;
+        if trial.is_none() {
+            std::fs::create_dir_all(dir).map_err(|_| "host_servers_unavailable")?;
+        }
         protected.push(dir.clone());
     }
     if let Some(parent) = servers_root.parent() {
@@ -237,7 +235,12 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
             })
             .collect())
     });
-    let jobs = ImportJobs::open(
+    let open_imports = if trial.is_some() {
+        ImportJobs::prepare_for_trial
+    } else {
+        ImportJobs::open
+    };
+    let jobs = open_imports(
         state.clone(),
         folders.clone(),
         &servers_root,
@@ -246,25 +249,24 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         }),
     )
     .map_err(|_| "host_imports_unavailable")?;
-    let factory = (jobs.clone(), clock.clone(), worker_admission.clone());
+    let factory = (jobs.clone(), clock.clone());
     let mut router = HostRouter::new(identity.clone(), config.name.clone(), folders)
         .with_update_backend(Arc::new(crate::host_updates::LiveHostUpdateBackend::new(
             base.to_path_buf(),
             state_path.join("host.db"),
         )))
         .with_startup_worker_factory(jobs.clone(), move |id, boot| {
-            factory.0.open_worker_after_trial(
+            factory.0.open_worker(
                 id,
                 factory.1.clone(),
                 boot,
                 crate::supervision::open_managed,
-                factory.2.as_ref(),
             )
         })
         .with_storage_java_cache(java_root.clone())
         .with_create_installer(Arc::new(
             vesta_control::machine::creates::LiveCreateInstaller::new(
-                java_root,
+                java_root.clone(),
                 jobs.servers_root().to_owned(),
             )
             .with_supervisor(crate::supervision::open_managed),
@@ -280,16 +282,17 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
     // Managed and explicitly configured servers share the Host worker registry,
     // including the enablement and shutdown paths.
     let imported = |id| jobs.server_dir(id).join("host.toml").is_file();
-    if let Some((entry, _)) = entries.iter().find(|(entry, _)| !imported(entry.server_id)) {
+    let configured = entries
+        .iter()
+        .find(|(entry, _)| !imported(entry.server_id))
+        .map(|(entry, _)| entry.server_id);
+    if let Some(configured) = configured {
         let worker_source = config.worker_config.as_ref().map(|p| path(p));
         let worker_base = base.to_path_buf();
         let clock = clock.clone();
         let state = state.clone();
-        let worker_admission = worker_admission.clone();
-        router = router.with_configured_worker(
-            entry.server_id,
-            worker_source.clone(),
-            move |id, boot| {
+        router =
+            router.with_configured_worker(configured, worker_source.clone(), move |id, boot| {
                 use vesta_control::machine::{imports::jobs::JobError, startup::StartupMode};
                 let entry = state.server(id)?.ok_or(JobError::NOT_FOUND)?;
                 let worker_source = worker_source
@@ -308,8 +311,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
                         .map_or(StartupMode::Configured, StartupMode::Managed)
                 } else {
                     StartupMode::Deferred
-                }
-                .after_trial(worker_admission.as_ref());
+                };
                 Worker::open_with_policy(
                     config,
                     clock.clone(),
@@ -318,15 +320,10 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
                     startup,
                 )
                 .map_err(|_| JobError("host_worker_unavailable"))
-            },
-        );
+            });
     }
-    if let Some(jobs) = router.imports() {
-        vesta_control::machine::removed::reconcile(&identity.state, jobs.servers_root())
-            .map_err(|_| "host_removal_recovery_failed")?;
-    }
-    for (id, e) in router.restore_registered_workers() {
-        eprintln!("Vesta Server could not open server {id}: {e}");
+    if trial.is_none() {
+        recover_workers(&router, &state, &jobs)?;
     }
     let bind = if config.local_only {
         "127.0.0.1".parse().unwrap()
@@ -353,20 +350,33 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
             .map_err(|_| "host_local_unavailable")?;
     let snap = state.snapshot().map_err(|_| "host_state_unavailable")?;
     // If launched by `vesta-updater` for a readiness trial, emit the verified receipt
-    // proving HostState, HostIdentity, TLS binding, and live supervisor reattachment.
+    // proving HostState, HostIdentity, TLS binding, and the live supervisor generations.
     if let Some((trial_file, trial_token, state_dir)) = trial {
-        let reattached_supervisors = router
-            .live_supervisions()
-            .into_iter()
-            .filter_map(|info| {
-                info.generation_id
-                    .map(|generation_id| vesta_update::ReattachedSupervisor {
-                        server_id: info.server_id.to_string(),
-                        generation_id,
-                        supervisor_version: info.supervisor_version,
-                    })
-            })
-            .collect();
+        let mut reattached_supervisors = Vec::new();
+        for (entry, _) in &entries {
+            if entry.state == vesta_control::machine::registry::ServerState::Disabled {
+                continue;
+            }
+            let id = entry.server_id;
+            let managed = jobs.server_dir(id);
+            let config = if imported(id) {
+                HostConfiguration::load_managed_file(&managed.join("host.toml"), &managed).ok()
+            } else if Some(id) == configured {
+                worker_configuration.clone()
+            } else {
+                None
+            };
+            if let Some(config) = config
+                && let Ok(Some(hello)) = crate::supervision::observe_managed(&config)
+                && let Some(generation_id) = hello.snapshot.generation
+            {
+                reattached_supervisors.push(vesta_update::ReattachedSupervisor {
+                    server_id: id.to_string(),
+                    generation_id,
+                    supervisor_version: hello.supervisor_version,
+                });
+            }
+        }
         let receipt = vesta_update::TrialReceipt {
             token: trial_token,
             version: vesta_supervisor::RELEASE_VERSION.to_owned(),
@@ -387,9 +397,10 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
                 result.map_err(|_| "host_trial_commit_timeout")?;
             }
         }
-        if let Some(admission) = worker_admission {
-            admission.store(true, Ordering::Release);
-        }
+        std::fs::create_dir_all(java_root).map_err(|_| "host_servers_unavailable")?;
+        jobs.recover_startup()
+            .map_err(|_| "host_imports_unavailable")?;
+        recover_workers(&router, &state, &jobs)?;
         transport
             .resume_accepting()
             .map_err(|_| "host_listener_unavailable")?;
@@ -512,6 +523,19 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
     } else {
         Err("host_shutdown_incomplete")
     }
+}
+
+fn recover_workers(
+    router: &HostRouter,
+    state: &HostState,
+    jobs: &ImportJobs,
+) -> Result<(), &'static str> {
+    vesta_control::machine::removed::reconcile(state, jobs.servers_root())
+        .map_err(|_| "host_removal_recovery_failed")?;
+    for (id, error) in router.restore_registered_workers() {
+        eprintln!("Vesta Server could not open server {id}: {error}");
+    }
+    Ok(())
 }
 
 fn write_trial_receipt(

@@ -347,17 +347,6 @@ impl ImportJobs {
         boot: bool,
         open_supervisor: crate::worker::SupervisorOpener,
     ) -> JobResult<Worker> {
-        self.open_worker_after_trial(server_id, clock, boot, open_supervisor, None)
-    }
-
-    pub fn open_worker_after_trial(
-        &self,
-        server_id: Uuid,
-        clock: Arc<dyn Clock>,
-        boot: bool,
-        open_supervisor: crate::worker::SupervisorOpener,
-        committed: Option<&Arc<std::sync::atomic::AtomicBool>>,
-    ) -> JobResult<Worker> {
         let entry = self
             .0
             .host
@@ -381,8 +370,7 @@ impl ImportJobs {
                 .map_or(StartupMode::Configured, StartupMode::Managed)
         } else {
             StartupMode::Deferred
-        }
-        .after_trial(committed);
+        };
         let remote = open_supervisor(&config).map_err(JobError)?;
         if pending_removal {
             let worker = Worker::open_with_startup(

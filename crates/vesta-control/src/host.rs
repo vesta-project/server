@@ -184,25 +184,14 @@ impl AutomationDriver {
                     }
                     thread::sleep(Duration::from_millis(20));
                 };
-                use crate::machine::startup::StartupMode;
-                let (config, sleep, mut mode) = (&startup.0, &startup.1, &startup.2);
-                while let StartupMode::AfterTrial { mode: deferred, committed } = mode {
-                    while !committed.load(Ordering::Acquire) {
-                        if flag.load(Ordering::Acquire) {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    mode = deferred;
-                }
                 let _ = automation.publish(AutomationEvent::AgentStarted);
                 let mut joins = crate::automation::joins::JoinTracker::new(game_directory.clone(), &runtime);
                 let mut generation = runtime.game_snapshot().ok().and_then(|s| s.generation);
-                use crate::{config::OnAgentStart, machine::startup::{StartupOutcome, StartupReport}};
+                use crate::{config::OnAgentStart, machine::startup::{StartupMode, StartupOutcome, StartupReport}};
+                let (config, sleep, mode) = &startup;
                 let configured = match mode {
                     StartupMode::Configured => sleep.on_agent_start_explicit(*config),
                     StartupMode::Deferred => Ok(Some(OnAgentStart::StayStopped)),
-                    StartupMode::AfterTrial { .. } => unreachable!("trial admission was resolved"),
                     StartupMode::Managed(settings) => Ok(if std::env::var_os("VESTA_AGENT_STAY_STOPPED").as_deref() == Some(std::ffi::OsStr::new("1")) {
                         Some(OnAgentStart::StayStopped)
                     } else {

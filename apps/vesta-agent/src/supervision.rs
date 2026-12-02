@@ -25,6 +25,22 @@ pub fn open_managed(config: &HostConfiguration) -> Result<RemoteProcess> {
     Ok(attached.remote)
 }
 
+/// Prove the running generation without spawning, reconfiguring or releasing a supervisor.
+pub fn observe_managed(config: &HostConfiguration) -> Result<Option<wire::Hello>> {
+    let launch = supervised_launch(config).map_err(|error| error.code())?;
+    let client = SupervisorClient::new(&launch.state)?;
+    let Some(hello) = vesta_supervisor::probe(&client)? else {
+        return Ok(None);
+    };
+    if hello.state != launch.state.path().to_string_lossy()
+        || hello.launch_identity != launch.identity
+    {
+        return Err("host_supervisor_binding_mismatch");
+    }
+    wire::snapshot_from_wire(&hello.snapshot)?;
+    Ok(Some(hello))
+}
+
 fn spawn(
     client: &SupervisorClient,
     source: &Path,

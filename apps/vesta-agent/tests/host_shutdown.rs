@@ -112,6 +112,17 @@ fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
 
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
+    fs::create_dir(base.join("servers")).unwrap();
+    let server_id = uuid::Uuid::new_v4();
+    let server_dir = base.join("servers").join(server_id.to_string());
+    fs::create_dir(&server_dir).unwrap();
+    let removal_marker = server_dir.join("removed.json");
+    let removal = serde_json::json!({
+        "serverId": server_id, "name": "Trial fixture", "removedAt": "2026-12-01T00:00:00Z",
+        "removedBy": uuid::Uuid::new_v4(), "restoreUntil": "2026-12-02T00:00:00Z",
+        "removedMs": 1, "restoreUntilMs": 2,
+    });
+    fs::write(&removal_marker, serde_json::to_vec(&removal).unwrap()).unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/vesta-transport/tests/fixtures")
         .canonicalize()
@@ -154,6 +165,10 @@ fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
+    assert!(
+        !base.join("java").exists(),
+        "candidate mutated runtime directories during readiness"
+    );
     let mut tls = TcpStream::connect(("127.0.0.1", port)).unwrap();
     tls.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
     let mut local = UnixStream::connect(base.join("host-state/host-local.sock")).unwrap();
@@ -192,6 +207,10 @@ fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
     assert!(
         matches!(local.read(&mut response), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     );
+    assert!(
+        removal_marker.is_file(),
+        "removal recovery ran during the trial"
+    );
 
     fs::remove_file(journal).unwrap();
     local
@@ -202,6 +221,10 @@ fn candidate_does_not_serve_control_until_the_journal_is_cleared() {
     local.read_exact(&mut reply).unwrap();
     let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
     assert_eq!(reply["data"]["hostId"], receipt.host_id);
+    assert!(
+        !removal_marker.exists(),
+        "removal recovery did not resume after commit"
+    );
     tls.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     match tls.read(&mut response) {
         Ok(_) => (),

@@ -58,11 +58,12 @@ vesta-updater provision-trust --install-root <install-root> --state-dir <state-d
 This checks the active pointer, signed metadata, and installed binary hashes.
 Use the same state directory when starting the portable runner.
 
-During a trial, the candidate binds its control endpoints and checks supervisor
-reattachment. It accepts requests and runs ordinary scheduled work after the
-coordinator records the successful outcome and clears the journal. A Linux
-controlled start requires a live coordinator. Restoring the prior pointer on the
-systemd installation also clears its trial drop-in.
+During a trial, the candidate binds its control endpoints and queries the live
+supervisor generations without reconfiguring them. It recovers server directories,
+opens workers, and accepts requests after the coordinator records the successful
+outcome and clears the journal. A Linux controlled start requires the root-only
+lock held by the live coordinator. Restoring the prior pointer on the systemd
+installation also clears its trial drop-in.
 
 If `vesta-updater status --install-root <install-root> --state-dir <state-dir>`
 reports `transactionPending`, keep the coordinator and Agent stopped while

@@ -451,7 +451,36 @@ impl ImportJobs {
         env: Arc<dyn ImportEnvironment>,
     ) -> JobResult<Self> {
         files::create_local_directory(servers, true).map_err(|_| JobError::UNAVAILABLE)?;
+        let jobs = Self::prepare_for_trial(host, browser, servers, env)?;
+        jobs.recover_startup()?;
+        Ok(jobs)
+    }
+
+    /// Construct the import service without changing the job store or server directories.
+    pub fn prepare_for_trial(
+        host: HostState,
+        browser: Arc<FolderBrowser>,
+        servers: &Path,
+        env: Arc<dyn ImportEnvironment>,
+    ) -> JobResult<Self> {
         let servers = fs::canonicalize(servers).map_err(|_| JobError::UNAVAILABLE)?;
+        Ok(Self(Arc::new(Inner {
+            host,
+            browser,
+            servers,
+            env,
+            cancels: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashSet::new()),
+            stopping: AtomicBool::new(false),
+            uploading: Mutex::new(HashSet::new()),
+            update_barrier: std::sync::OnceLock::new(),
+            #[cfg(all(test, target_os = "linux"))]
+            prepared_root: None,
+        })))
+    }
+
+    pub fn recover_startup(&self) -> JobResult<()> {
+        let host = &self.0.host;
         host.write(|c| {
             c.execute_batch(SCHEMA)?;
             // Creates share the store (H19); rows from before carry the import kind.
@@ -471,21 +500,8 @@ impl ImportJobs {
             )?;
             Ok(())
         })?;
-        let jobs = Self(Arc::new(Inner {
-            host,
-            browser,
-            servers,
-            env,
-            cancels: Mutex::new(HashMap::new()),
-            running: Mutex::new(HashSet::new()),
-            stopping: AtomicBool::new(false),
-            uploading: Mutex::new(HashSet::new()),
-            update_barrier: std::sync::OnceLock::new(),
-            #[cfg(all(test, target_os = "linux"))]
-            prepared_root: None,
-        }));
-        jobs.sweep_abandoned();
-        Ok(jobs)
+        self.sweep_abandoned();
+        Ok(())
     }
 
     /// Startup: a job that settled without committing (failed, cancelled or
