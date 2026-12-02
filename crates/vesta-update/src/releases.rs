@@ -142,9 +142,9 @@ impl ReleaseLayout {
             return Err(err);
         }
 
-        match fs::rename(&tmp_dir, &final_dir) {
+        match vesta_state::persist_rename(&tmp_dir, &final_dir) {
             Ok(()) => Ok(final_dir),
-            Err(_) => {
+            Err(_) if tmp_dir.exists() => {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 if final_dir.exists() {
                     verify_installed_dir(&final_dir, manifest)?;
@@ -153,6 +153,7 @@ impl ReleaseLayout {
                     Err("release_publish_failed".into())
                 }
             }
+            Err(_) => Err("release_publish_failed".into()),
         }
     }
 
@@ -459,7 +460,7 @@ pub(crate) fn write_atomic_with_permissions(
     file.write_all(bytes).map_err(|_| "release_write_failed")?;
     file.sync_all().map_err(|_| "release_write_failed")?;
     drop(file);
-    fs::rename(&tmp, path).map_err(|_| {
+    vesta_state::persist_rename(&tmp, path).map_err(|_| {
         let _ = fs::remove_file(&tmp);
         "release_write_failed".to_owned()
     })?;
@@ -471,7 +472,7 @@ fn update_symlink(link_path: &Path, target: PathBuf) -> Result<(), String> {
     let tmp = link_path.with_extension(format!("symlink.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
     std::os::unix::fs::symlink(&target, &tmp).map_err(|_| "release_symlink_failed")?;
-    fs::rename(&tmp, link_path).map_err(|_| {
+    vesta_state::persist_rename(&tmp, link_path).map_err(|_| {
         let _ = fs::remove_file(&tmp);
         "release_symlink_failed".to_owned()
     })?;

@@ -240,7 +240,12 @@ fn write_journal(state_dir: &Path, journal: &TransactionJournal) -> Result<(), S
 
 fn clear_journal(state_dir: &Path) -> Result<(), String> {
     remove_if_present(&state_dir.join("transaction.json"))
-        .map_err(|_| "updater_journal_remove_failed".into())
+        .map_err(|_| "updater_journal_remove_failed".to_owned())?;
+    #[cfg(unix)]
+    fs::File::open(state_dir)
+        .and_then(|parent| parent.sync_all())
+        .map_err(|_| "updater_journal_clear_sync_failed")?;
+    Ok(())
 }
 
 pub fn ensure_no_pending_cutover(state_dir: &Path) -> Result<(), String> {

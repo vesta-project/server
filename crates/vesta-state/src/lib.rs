@@ -18,6 +18,7 @@ mod database;
 mod directory;
 mod error;
 mod migrations;
+mod persistence;
 mod values;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -30,6 +31,7 @@ pub use database::{
 };
 pub use directory::{RunnerLock, StateDirectory};
 pub use error::{StateError, TransactionError};
+pub use persistence::persist_rename;
 
 pub type Result<T> = std::result::Result<T, StateError>;
 
