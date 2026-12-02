@@ -459,11 +459,24 @@ struct SystemdRuntime {
 
 #[cfg(target_os = "linux")]
 fn check_agent_start(state_dir: &Path, controlled_start: bool) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     if !controlled_start {
         return ensure_no_pending_cutover(state_dir);
     }
-    let lock = fs::File::open(state_dir.join("agent-start.lock"))
-        .map_err(|_| "updater_controlled_start_not_active")?;
+    let path = state_dir.join("agent-start.lock");
+    let lock_meta =
+        fs::symlink_metadata(&path).map_err(|_| "updater_controlled_start_not_active")?;
+    let state_meta =
+        fs::symlink_metadata(state_dir).map_err(|_| "updater_controlled_start_not_active")?;
+    if !lock_meta.is_file()
+        || lock_meta.mode() & 0o077 != 0
+        || !state_meta.is_dir()
+        || state_meta.mode() & 0o022 != 0
+        || state_meta.uid() != lock_meta.uid()
+    {
+        return Err("updater_controlled_start_not_active".into());
+    }
+    let lock = fs::File::open(path).map_err(|_| "updater_controlled_start_not_active")?;
     match lock.try_lock_shared() {
         Err(std::fs::TryLockError::WouldBlock) => Ok(()),
         _ => Err("updater_controlled_start_not_active".into()),
@@ -472,16 +485,17 @@ fn check_agent_start(state_dir: &Path, controlled_start: bool) -> Result<(), Str
 
 #[cfg(target_os = "linux")]
 fn lock_agent_start(state_dir: &Path) -> Result<fs::File, String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let unavailable = |_| "updater_agent_start_lock_unavailable";
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
+        .mode(0o600)
         .truncate(false)
         .open(state_dir.join("agent-start.lock"))
         .map_err(unavailable)?;
-    lock.set_permissions(fs::Permissions::from_mode(0o640))
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(unavailable)?;
     lock.try_lock()
         .map_err(|_| "updater_agent_start_lock_unavailable")?;
@@ -497,6 +511,14 @@ fn stale_controlled_start_cannot_bypass_recovery() {
     assert!(check_agent_start(state, false).is_err());
     let started = lock_agent_start(state).unwrap();
     assert!(check_agent_start(state, true).is_ok());
+    use std::os::unix::fs::PermissionsExt;
+    started
+        .set_permissions(fs::Permissions::from_mode(0o640))
+        .unwrap();
+    assert!(
+        check_agent_start(state, true).is_err(),
+        "a group-accessible held lock grants no authority"
+    );
     drop(started);
     assert_eq!(
         check_agent_start(state, true).unwrap_err(),

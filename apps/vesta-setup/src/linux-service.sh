@@ -5,7 +5,7 @@ fail() { echo "Vesta Server: $*" >&2; exit 1; }
 unit() {
 local admission=
 if [[ -n ${updater_trust:-} && -x "$binaries/vesta-updater" ]]; then
- admission='ExecCondition=/usr/local/lib/vesta/vesta-updater check-agent-start --state-dir /var/lib/vesta-updater'
+ admission='ExecCondition=!/usr/local/lib/vesta/vesta-updater check-agent-start --state-dir /var/lib/vesta-updater'
 fi
 cat <<EOF
 [Unit]

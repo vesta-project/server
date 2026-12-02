@@ -372,7 +372,11 @@ if [[ $FAILURE == start && $1 == start && $(cat "$TEST_ROOT/lib/vesta-agent") ==
                 assert!(
                     fs::read_to_string(path.join("units/vesta.service"))
                         .unwrap()
-                        .contains(" check-agent-start --state-dir ")
+                        .contains(&format!(
+                            "ExecCondition=!{} check-agent-start --state-dir {}",
+                            path.join("lib/vesta-updater").display(),
+                            path.join("updater-state").display()
+                        ))
                 );
                 assert!(calls.contains("restart vesta-updater.socket"));
             }
