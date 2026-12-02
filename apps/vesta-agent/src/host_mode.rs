@@ -323,7 +323,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
             });
     }
     if trial.is_none() {
-        recover_workers(&router, &state, &jobs)?;
+        recover_workers(&router, &state, &jobs, false)?;
     }
     let bind = if config.local_only {
         "127.0.0.1".parse().unwrap()
@@ -402,7 +402,7 @@ async fn run_inner(source: &Path) -> Result<(), &'static str> {
         std::fs::create_dir_all(java_root).map_err(|_| "host_servers_unavailable")?;
         jobs.recover_startup()
             .map_err(|_| "host_imports_unavailable")?;
-        recover_workers(&router, &state, &jobs)?;
+        recover_workers(&router, &state, &jobs, true)?;
         transport
             .resume_accepting()
             .map_err(|_| "host_listener_unavailable")?;
@@ -556,11 +556,16 @@ fn recover_workers(
     router: &HostRouter,
     state: &HostState,
     jobs: &ImportJobs,
+    require_workers: bool,
 ) -> Result<(), &'static str> {
     vesta_control::machine::removed::reconcile(state, jobs.servers_root())
         .map_err(|_| "host_removal_recovery_failed")?;
-    for (id, error) in router.restore_registered_workers() {
+    let failures = router.restore_registered_workers();
+    for (id, error) in &failures {
         eprintln!("Vesta Server could not open server {id}: {error}");
+    }
+    if require_workers && !failures.is_empty() {
+        return Err("host_trial_worker_recovery_failed");
     }
     Ok(())
 }

@@ -108,6 +108,17 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 #[test]
 fn candidate_recovers_state_and_confirms_serving_only_after_authorization() {
+    check_trial_activation(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn candidate_cannot_acknowledge_activation_with_an_unavailable_managed_worker() {
+    check_trial_activation(true);
+}
+
+#[cfg(target_os = "linux")]
+fn check_trial_activation(worker_unavailable: bool) {
     use std::os::unix::net::UnixStream;
 
     let temp = tempfile::tempdir().unwrap();
@@ -123,6 +134,41 @@ fn candidate_recovers_state_and_confirms_serving_only_after_authorization() {
         "removedMs": 1, "restoreUntilMs": 2,
     });
     fs::write(&removal_marker, serde_json::to_vec(&removal).unwrap()).unwrap();
+    if worker_unavailable {
+        use vesta_control::machine::{
+            HostState,
+            owners::Actor,
+            registry::{ServerEntry, ServerState, Visibility},
+        };
+        let state = HostState::open(
+            base.join("host-state"),
+            std::sync::Arc::new(vesta_state::SystemClock),
+        )
+        .unwrap();
+        let owner = uuid::Uuid::new_v4();
+        state
+            .claim(owner, "Disposable trial device", [8; 32])
+            .unwrap();
+        state
+            .register_server(
+                Actor::Account(owner),
+                &ServerEntry {
+                    server_id,
+                    name: "Unavailable suspended worker".into(),
+                    game_port: 25565,
+                    state: ServerState::Registered,
+                    visibility: Visibility::Private,
+                },
+                state.snapshot().unwrap().revision,
+            )
+            .unwrap();
+        state.database().close().unwrap();
+        fs::write(
+            server_dir.join("host.toml"),
+            b"invalid fixture configuration",
+        )
+        .unwrap();
+    }
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/vesta-transport/tests/fixtures")
         .canonicalize()
@@ -211,6 +257,25 @@ fn candidate_recovers_state_and_confirms_serving_only_after_authorization() {
 
     updater.last_outcome.as_mut().unwrap().state = "activating".into();
     vesta_update::save_updater_state(base, &updater).unwrap();
+    if worker_unavailable {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(!status.success());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "candidate stayed up with an unavailable worker"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let current: vesta_update::TrialReceipt =
+            serde_json::from_slice(&fs::read(receipt_path).unwrap()).unwrap();
+        assert!(!current.serving);
+        assert!(journal.is_file());
+        return;
+    }
     local
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
