@@ -601,7 +601,7 @@ mod tests {
             vesta_control::machine::HostState::open(dir.path(), Arc::new(vesta_state::SystemClock))
                 .unwrap();
         let identity = Arc::new(HostIdentity::new(state.clone()).unwrap());
-        let server = Server::start(dir.path(), identity).await.unwrap();
+        let server = Server::start(dir.path(), identity, false).await.unwrap();
         let first = request(dir.path(), LocalRequest::SetupCode).await.unwrap();
         let second = request(dir.path(), LocalRequest::SetupCode).await.unwrap();
         assert_ne!(first["code"], second["code"]);
