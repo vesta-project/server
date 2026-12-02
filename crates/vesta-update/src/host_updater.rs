@@ -761,8 +761,10 @@ fn restart_previous_agent(
         .and_then(|db| db.parent())
         .map(Path::to_owned)
         .unwrap_or_else(|| request.data_root.join("host"));
-    runtime.start_restored_agent(agent)?;
-    if let Err(error) = runtime.verify_restored_agent(agent, &host_state, timeout) {
+    let restored = runtime
+        .start_restored_agent(agent)
+        .and_then(|()| runtime.verify_restored_agent(agent, &host_state, timeout));
+    if let Err(error) = restored {
         let stop_error = runtime.stop_agent().err();
         return Err(match stop_error {
             Some(stop) => format!("update_restored_agent_unavailable:{error}:stop_failed:{stop}"),
@@ -1044,6 +1046,7 @@ mod tests {
         ExitAfterServingReceipt,
         ObservationFailsAfterServingReceipt,
         RestoreUnavailable,
+        RestorePartiallyStarted,
         CrashEarly,
         CrashWithMissingSnapshot(PathBuf),
         CrashWithStopFailure,
@@ -1135,7 +1138,8 @@ mod tests {
                 FakeMode::CrashWithMissingSnapshot(snapshot) => fs::remove_file(snapshot).unwrap(),
                 FakeMode::CrashEarly
                 | FakeMode::CrashWithStopFailure
-                | FakeMode::RestoreUnavailable => {}
+                | FakeMode::RestoreUnavailable
+                | FakeMode::RestorePartiallyStarted => {}
                 FakeMode::PretrialJournalError(_) => {
                     panic!("trial must not start after a journal failure")
                 }
@@ -1145,6 +1149,9 @@ mod tests {
 
         fn start_restored_agent(&mut self, agent_exe: &Path) -> Result<(), String> {
             self.restored_exe = Some(agent_exe.to_owned());
+            if matches!(self.mode, FakeMode::RestorePartiallyStarted) {
+                return Err("systemd_trial_dropin_remove_failed".into());
+            }
             Ok(())
         }
 
@@ -1189,6 +1196,7 @@ mod tests {
                     | FakeMode::CrashWithMissingSnapshot(_)
                     | FakeMode::CrashWithStopFailure
                     | FakeMode::RestoreUnavailable
+                    | FakeMode::RestorePartiallyStarted
             )
             .then_some(42))
         }
@@ -1393,6 +1401,9 @@ mod tests {
     #[test]
     fn rollback_preserves_recovery_when_the_restored_agent_cannot_serve() {
         check_candidate_rollback(Some("update_restored_agent_unavailable"));
+        check_candidate_rollback(Some(
+            "update_restored_agent_unavailable:systemd_trial_dropin_remove_failed",
+        ));
     }
 
     #[test]
@@ -1481,6 +1492,9 @@ mod tests {
                     FakeMode::ObservationFailsAfterServingReceipt
                 }
                 Some("update_restored_agent_unavailable") => FakeMode::RestoreUnavailable,
+                Some("update_restored_agent_unavailable:systemd_trial_dropin_remove_failed") => {
+                    FakeMode::RestorePartiallyStarted
+                }
                 Some("update_rollback_stop_failed") => FakeMode::CrashWithStopFailure,
                 Some("release_write_failed") => FakeMode::PretrialJournalError(
                     state_dir.join(format!("transaction.tmp.{}", std::process::id())),
@@ -1530,7 +1544,7 @@ mod tests {
         if let Some(expected) = expected_failure {
             let reason = result.unwrap_err();
             assert!(reason.starts_with(&format!("update_recovery_required:{expected}")));
-            if expected == "update_restored_agent_unavailable" {
+            if expected.starts_with("update_restored_agent_unavailable") {
                 assert_eq!(layout.current().unwrap().unwrap().version, "0.5.0");
                 assert!(rt.restored_exe.is_some());
                 assert_eq!(rt.stopped_count, 3);
