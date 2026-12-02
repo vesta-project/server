@@ -850,19 +850,20 @@ fn wait_for_trial_receipt(
 ) -> Result<TrialReceipt, String> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(bytes) = read_trial_receipt(trial_file)
-            && let Ok(receipt) = serde_json::from_slice::<TrialReceipt>(&bytes)
-            && receipt.serving == serving
-        {
+        let receipt = read_trial_receipt(trial_file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<TrialReceipt>(&bytes).ok())
+            .filter(|receipt| receipt.serving == serving);
+        if let Some(code) = runtime.candidate_exited() {
+            return Err(format!("candidate_exited_early:{code}"));
+        }
+        if let Some(receipt) = receipt {
             return validate_receipt(
                 receipt,
                 expected_token,
                 expected_version,
                 expected_supervisors,
             );
-        }
-        if let Some(code) = runtime.candidate_exited() {
-            return Err(format!("candidate_exited_early:{code}"));
         }
         if Instant::now() >= deadline {
             return Err(if serving {
@@ -1012,6 +1013,7 @@ mod tests {
     enum FakeMode {
         Healthy,
         ActivationFailure,
+        ExitAfterServingReceipt,
         CrashEarly,
         CrashWithMissingSnapshot(PathBuf),
         CrashWithStopFailure,
@@ -1058,7 +1060,9 @@ mod tests {
                     .unwrap();
             }
             match &self.mode {
-                FakeMode::Healthy | FakeMode::ActivationFailure => {
+                FakeMode::Healthy
+                | FakeMode::ActivationFailure
+                | FakeMode::ExitAfterServingReceipt => {
                     let version = agent_exe
                         .parent()
                         .unwrap()
@@ -1116,9 +1120,13 @@ mod tests {
                 let mut receipt: TrialReceipt =
                     serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
                 if trial_authorized(state_dir, &receipt.version) {
-                    if matches!(self.mode, FakeMode::Healthy) {
-                        receipt.serving = true;
-                        fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+                    match self.mode {
+                        FakeMode::ExitAfterServingReceipt if receipt.serving => return Some(73),
+                        FakeMode::Healthy | FakeMode::ExitAfterServingReceipt => {
+                            receipt.serving = true;
+                            fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+                        }
+                        _ => (),
                     }
                 }
             }
@@ -1321,6 +1329,13 @@ mod tests {
     }
 
     #[test]
+    fn serving_receipt_does_not_hide_a_candidate_exit() {
+        check_candidate_rollback(Some(
+            "update_activation_unconfirmed:candidate_exited_early:73",
+        ));
+    }
+
+    #[test]
     fn pretrial_journal_write_failure_restarts_previous_agent_before_returning_error() {
         check_candidate_rollback(Some("release_write_failed"));
     }
@@ -1399,6 +1414,9 @@ mod tests {
         let mut rt = FakeRuntime {
             mode: match expected_failure {
                 Some("update_activation_unconfirmed") => FakeMode::ActivationFailure,
+                Some("update_activation_unconfirmed:candidate_exited_early:73") => {
+                    FakeMode::ExitAfterServingReceipt
+                }
                 Some("update_rollback_stop_failed") => FakeMode::CrashWithStopFailure,
                 Some("release_write_failed") => FakeMode::PretrialJournalError(
                     state_dir.join(format!("transaction.tmp.{}", std::process::id())),
@@ -1458,7 +1476,7 @@ mod tests {
                 serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             assert_eq!(journal.stage, "recovery_required");
             assert!(journal.snapshot_dir.is_dir());
-            if expected == "update_activation_unconfirmed" {
+            if expected.starts_with("update_activation_unconfirmed") {
                 assert!(journal.activation_authorized);
                 assert_eq!(rt.stopped_count, 2);
                 assert!(
