@@ -428,10 +428,7 @@ fn confirm_recovered_version(
         Ok(()) => (),
         Err(error)
             if error.kind() == std::io::ErrorKind::AlreadyExists
-                && fs::read(&archive).ok().as_deref() == Some(&bytes) =>
-        {
-            ()
-        }
+                && fs::read(&archive).ok().as_deref() == Some(&bytes) => {}
         Err(_) => return Err("updater_journal_archive_failed".into()),
     }
     if keep_activated {

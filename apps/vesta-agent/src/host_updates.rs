@@ -273,22 +273,6 @@ fn parse_file_handoff_result(bytes: &[u8]) -> Option<Result<UpdateOutcome, Strin
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_file_handoff_result;
-
-    #[test]
-    fn file_handoff_reports_updater_refusal_without_waiting_for_a_success_receipt() {
-        assert_eq!(
-            parse_file_handoff_result(
-                br#"{"state":"failed","reason":"update_rollback_refused","updatedAtMs":1}"#
-            ),
-            Some(Err("update_rollback_refused".into()))
-        );
-        assert_eq!(parse_file_handoff_result(br#"{"state":"fail"#), None);
-    }
-}
-
 /// Background policy scheduler: checks for updates every 30 minutes, pre-stages silently
 /// when `auto_stage` is enabled, and triggers idle-only auto-apply for zero-downtime
 /// releases when `mode == Automatic`.
@@ -341,4 +325,20 @@ pub fn spawn_policy_scheduler(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_file_handoff_result;
+
+    #[test]
+    fn file_handoff_reports_updater_refusal_without_waiting_for_a_success_receipt() {
+        assert_eq!(
+            parse_file_handoff_result(
+                br#"{"state":"failed","reason":"update_rollback_refused","updatedAtMs":1}"#
+            ),
+            Some(Err("update_rollback_refused".into()))
+        );
+        assert_eq!(parse_file_handoff_result(br#"{"state":"fail"#), None);
+    }
 }

@@ -345,94 +345,6 @@ fn stop_child(child: &mut impl StoppableChild) -> Result<(), String> {
     child.wait_child().map_err(|_| "agent_wait_failed".into())
 }
 
-#[cfg(test)]
-mod child_stop_tests {
-    use super::*;
-    use std::collections::VecDeque;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn restored_child_must_answer_the_configured_host_status_probe() {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path();
-        let agent = state.join("fixture-agent");
-        fs::write(&agent, b"#!/bin/sh\nif [ \"$1\" = host ]; then exec /bin/sleep 10; fi\n[ \"$1\" = host-status ] && [ \"$2\" = --json ] && [ \"$3\" = --state ] && [ -f \"$4/serving\" ]\n").unwrap();
-        fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut runtime = ChildProcessRuntime {
-            host_config: state.join("host.toml"),
-            child: None,
-        };
-        runtime.start_restored_agent(&agent).unwrap();
-        let unavailable = runtime.verify_restored_agent(&agent, state, Duration::from_millis(200));
-        fs::write(state.join("serving"), b"").unwrap();
-        let available = runtime.verify_restored_agent(&agent, state, Duration::from_secs(2));
-        runtime.stop_agent().unwrap();
-        assert_eq!(unavailable.unwrap_err(), "restored_agent_probe_timeout");
-        assert_eq!(available, Ok(()));
-    }
-
-    struct FakeChild {
-        observations: VecDeque<std::io::Result<bool>>,
-        kill_fails: bool,
-        wait_fails: bool,
-        kills: usize,
-        waits: usize,
-    }
-    impl StoppableChild for FakeChild {
-        fn has_exited(&mut self) -> std::io::Result<bool> {
-            self.observations.pop_front().unwrap()
-        }
-        fn kill_child(&mut self) -> std::io::Result<()> {
-            self.kills += 1;
-            if self.kill_fails {
-                Err(std::io::Error::other("kill"))
-            } else {
-                Ok(())
-            }
-        }
-        fn wait_child(&mut self) -> std::io::Result<()> {
-            self.waits += 1;
-            if self.wait_fails {
-                Err(std::io::Error::other("wait"))
-            } else {
-                Ok(())
-            }
-        }
-    }
-    fn child(
-        observations: Vec<std::io::Result<bool>>,
-        kill_fails: bool,
-        wait_fails: bool,
-    ) -> FakeChild {
-        FakeChild {
-            observations: observations.into(),
-            kill_fails,
-            wait_fails,
-            kills: 0,
-            waits: 0,
-        }
-    }
-    #[test]
-    fn stop_requires_observed_exit_and_propagates_errors() {
-        let mut exited = child(vec![Ok(true)], false, false);
-        assert_eq!(stop_child(&mut exited), Ok(()));
-        assert_eq!((exited.kills, exited.waits), (0, 0));
-        let mut running = child(vec![Ok(false)], false, false);
-        assert_eq!(stop_child(&mut running), Ok(()));
-        assert_eq!((running.kills, running.waits), (1, 1));
-        let mut race = child(vec![Ok(false), Ok(true)], true, false);
-        assert_eq!(stop_child(&mut race), Ok(()));
-        let mut kill = child(vec![Ok(false), Ok(false)], true, false);
-        assert_eq!(stop_child(&mut kill).unwrap_err(), "agent_kill_failed");
-        let mut wait = child(vec![Ok(false)], false, true);
-        assert_eq!(stop_child(&mut wait).unwrap_err(), "agent_wait_failed");
-        let mut observe = child(vec![Err(std::io::Error::other("observe"))], false, false);
-        assert_eq!(stop_child(&mut observe).unwrap_err(), "agent_wait_failed");
-        assert_eq!(observe.kills, 0);
-    }
-}
-
 impl UpdaterRuntime for ChildProcessRuntime {
     fn stop_agent(&mut self) -> Result<(), String> {
         if let Some(child) = self.child.as_mut() {
@@ -845,4 +757,92 @@ fn serve_linux_socket(
             .map_err(|_| "updater_socket_reply_failed")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod child_stop_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restored_child_must_answer_the_configured_host_status_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path();
+        let agent = state.join("fixture-agent");
+        fs::write(&agent, b"#!/bin/sh\nif [ \"$1\" = host ]; then exec /bin/sleep 10; fi\n[ \"$1\" = host-status ] && [ \"$2\" = --json ] && [ \"$3\" = --state ] && [ -f \"$4/serving\" ]\n").unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut runtime = ChildProcessRuntime {
+            host_config: state.join("host.toml"),
+            child: None,
+        };
+        runtime.start_restored_agent(&agent).unwrap();
+        let unavailable = runtime.verify_restored_agent(&agent, state, Duration::from_millis(200));
+        fs::write(state.join("serving"), b"").unwrap();
+        let available = runtime.verify_restored_agent(&agent, state, Duration::from_secs(2));
+        runtime.stop_agent().unwrap();
+        assert_eq!(unavailable.unwrap_err(), "restored_agent_probe_timeout");
+        assert_eq!(available, Ok(()));
+    }
+
+    struct FakeChild {
+        observations: VecDeque<std::io::Result<bool>>,
+        kill_fails: bool,
+        wait_fails: bool,
+        kills: usize,
+        waits: usize,
+    }
+    impl StoppableChild for FakeChild {
+        fn has_exited(&mut self) -> std::io::Result<bool> {
+            self.observations.pop_front().unwrap()
+        }
+        fn kill_child(&mut self) -> std::io::Result<()> {
+            self.kills += 1;
+            if self.kill_fails {
+                Err(std::io::Error::other("kill"))
+            } else {
+                Ok(())
+            }
+        }
+        fn wait_child(&mut self) -> std::io::Result<()> {
+            self.waits += 1;
+            if self.wait_fails {
+                Err(std::io::Error::other("wait"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    fn child(
+        observations: Vec<std::io::Result<bool>>,
+        kill_fails: bool,
+        wait_fails: bool,
+    ) -> FakeChild {
+        FakeChild {
+            observations: observations.into(),
+            kill_fails,
+            wait_fails,
+            kills: 0,
+            waits: 0,
+        }
+    }
+    #[test]
+    fn stop_requires_observed_exit_and_propagates_errors() {
+        let mut exited = child(vec![Ok(true)], false, false);
+        assert_eq!(stop_child(&mut exited), Ok(()));
+        assert_eq!((exited.kills, exited.waits), (0, 0));
+        let mut running = child(vec![Ok(false)], false, false);
+        assert_eq!(stop_child(&mut running), Ok(()));
+        assert_eq!((running.kills, running.waits), (1, 1));
+        let mut race = child(vec![Ok(false), Ok(true)], true, false);
+        assert_eq!(stop_child(&mut race), Ok(()));
+        let mut kill = child(vec![Ok(false), Ok(false)], true, false);
+        assert_eq!(stop_child(&mut kill).unwrap_err(), "agent_kill_failed");
+        let mut wait = child(vec![Ok(false)], false, true);
+        assert_eq!(stop_child(&mut wait).unwrap_err(), "agent_wait_failed");
+        let mut observe = child(vec![Err(std::io::Error::other("observe"))], false, false);
+        assert_eq!(stop_child(&mut observe).unwrap_err(), "agent_wait_failed");
+        assert_eq!(observe.kills, 0);
+    }
 }
