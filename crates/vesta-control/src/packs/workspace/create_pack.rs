@@ -283,7 +283,7 @@ pub fn check_create_upload_archive(path: &Path) -> std::result::Result<u64, &'st
     let mut total = 0u64;
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).map_err(|_| "unsafe_archive")?;
-        let name = entry.name();
+        let name = entry.name().map_err(|_| "unsafe_archive")?;
         if name.contains('\\')
             || vesta_protocol::pack::catalogue::RelativePath::parse(name.trim_end_matches('/'))
                 .is_err()

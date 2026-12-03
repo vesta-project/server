@@ -14,7 +14,8 @@ pub(super) fn verify(path: &Path, software: Software, minecraft: &str, cap: u64)
         let entry = jar
             .by_index(index)
             .map_err(|_| InstallError::ArtifactChanged)?;
-        if !names.insert(entry.name().to_owned()) {
+        let name = entry.name().map_err(|_| InstallError::ArtifactChanged)?;
+        if !names.insert(name.into_owned()) {
             return Err(InstallError::ArtifactChanged);
         }
     }
