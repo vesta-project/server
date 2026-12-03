@@ -260,14 +260,15 @@ fn rebase(format: ArtifactFormat, bytes: &[u8], revision: u64, minimum: u64) -> 
         let mut entry = zip.by_index(n).map_err(|_| unavailable())?;
         let mut body = Vec::new();
         entry.read_to_end(&mut body).map_err(|_| unavailable())?;
-        if entry.name() == vesta_protocol::pack::INDEX_NAME {
+        let name = entry.name().map_err(|_| unavailable())?;
+        if name == vesta_protocol::pack::INDEX_NAME {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&body).map_err(|_| unavailable())?;
             value["revision"] = revision.into();
             value["minimumRevision"] = minimum.into();
             body = serde_json::to_vec(&value).map_err(|_| unavailable())?;
         }
-        out.start_file(entry.name(), zip::write::SimpleFileOptions::default())
+        out.start_file(name, zip::write::SimpleFileOptions::default())
             .map_err(|_| unavailable())?;
         out.write_all(&body).map_err(|_| unavailable())?;
     }

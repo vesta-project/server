@@ -106,7 +106,10 @@ impl PackWorkspace {
                 .verify(&payload)
                 .map_err(super::super::PackError::from)?,
         )?;
-        let names: Vec<_> = zip.file_names().map(str::to_owned).collect();
+        let names = zip
+            .file_names()
+            .collect::<zip::result::ZipResult<Vec<_>>>()
+            .map_err(|_| super::super::PackError::InvalidArchive)?;
         let format = if names.iter().any(|n| n == "modrinth.index.json") {
             "mrpack"
         } else if names.iter().any(|n| n == "manifest.json") {
@@ -622,7 +625,7 @@ fn parse_zip(
             progress(i, zip.len(), total)?;
         }
         let f = zip.by_index(i).map_err(|_| invalid())?;
-        let name = f.name().to_string();
+        let name = f.name().map_err(|_| invalid())?.into_owned();
         if matches!(
             name.as_str(),
             "manifest.json" | "modrinth.index.json" | vesta_protocol::pack::INDEX_NAME

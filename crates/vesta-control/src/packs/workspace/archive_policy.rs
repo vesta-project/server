@@ -91,7 +91,10 @@ pub(crate) fn inspect(
         total = total
             .checked_add(file.size())
             .ok_or(super::super::super::PackError::TooLarge)?;
-        let member = format!("{item} / {}", file.name());
+        let name = file
+            .name()
+            .map_err(|_| super::super::super::PackError::InvalidArchive)?;
+        let member = format!("{item} / {name}");
         exceeded(
             &mut warnings,
             "legacy_member_bytes",
@@ -107,7 +110,7 @@ pub(crate) fn inspect(
             vesta_protocol::pack::catalogue::MAX_FILE_SIZE,
         );
         if matches!(
-            file.name(),
+            name.as_ref(),
             "modrinth.index.json" | "manifest.json" | vesta_protocol::pack::INDEX_NAME
         ) {
             metadata = metadata
