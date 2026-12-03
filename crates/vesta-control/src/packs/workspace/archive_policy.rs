@@ -19,18 +19,20 @@ pub(in crate::packs::workspace) fn open_package<R: Read + Seek>(
     }
     reader.rewind().map_err(|_| PackError::InvalidArchive)?;
     let mut zip = crate::zip_archive::open(reader).map_err(|_| PackError::InvalidArchive)?;
-    if zip.len() > MAX_IMPORT_ENTRIES
-        || zip
-            .decompressed_size()
-            .is_none_or(|size| size > MAX_IMPORT_BYTES as u128)
-    {
+    if zip.len() > MAX_IMPORT_ENTRIES {
         return Err(PackError::TooLarge);
     }
+    // Sizes come from the central directory. ZipArchive::decompressed_size gives up on
+    // entries with data descriptors, which streamed ZIPs (most pack tools) use throughout.
+    let mut expanded = 0u64;
     for index in 0..zip.len() {
         let member = zip
             .by_index_raw(index)
             .map_err(|_| PackError::InvalidArchive)?;
-        if member.size() > vesta_protocol::pack::catalogue::MAX_FILE_SIZE {
+        expanded = expanded.saturating_add(member.size());
+        if member.size() > vesta_protocol::pack::catalogue::MAX_FILE_SIZE
+            || expanded > MAX_IMPORT_BYTES
+        {
             return Err(PackError::TooLarge);
         }
     }
@@ -251,6 +253,20 @@ mod tests {
         assert!(
             warnings.is_empty(),
             "a 16 MiB file is ordinary streamed content"
+        );
+    }
+    #[test]
+    fn streamed_zip_with_data_descriptors_opens() {
+        let mut zip = zip::ZipWriter::new_stream(Cursor::new(Vec::new()));
+        zip.start_file("config/a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"streamed").unwrap();
+        let bytes = zip.finish().unwrap().into_inner().into_inner();
+        let archive = open_package(Cursor::new(&bytes)).expect("streamed archive opens");
+        assert_eq!(
+            archive.decompressed_size(),
+            None,
+            "fixture uses data descriptors"
         );
     }
 }
