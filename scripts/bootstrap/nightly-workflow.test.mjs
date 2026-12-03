@@ -33,11 +33,13 @@ test('nightly publishes only new main pushes, never schedules, manual dispatch o
   assert.match(nightly,/test "\$REF" = 'refs\/heads\/main'/);
 });
 
-test('Rust jobs check out the shared dependency beside the server at an immutable revision', () => {
-  const pin = ci.match(/\n  CI_LAUNCHER_REVISION: ([0-9a-f]{40})\n/)?.[1];
-  assert.ok(pin);
+test('Rust jobs check out the shared dependency beside the server at an immutable revision', async () => {
+  // One pin, in launcher-revision, read by both workflows before the checkout.
+  const pin = (await readFile(path.join(root, 'launcher-revision'), 'utf8')).trim();
+  assert.match(pin, /^[0-9a-f]{40}$/);
   assert.match(ci,/repository: vesta-project\/launcher\n\s+ref: \$\{\{ env.CI_LAUNCHER_REVISION \}\}\n\s+path: launcher/);
-  assert.match(nightly,new RegExp(`repository: vesta-project/launcher\\n\\s+ref: ${pin}\\n\\s+path: launcher`));
+  assert.match(nightly,/LAUNCHER_REVISION=\$\(tr -d '\[:space:\]' < launcher-revision\)/);
+  assert.match(nightly,/repository: vesta-project\/launcher\n\s+ref: \$\{\{ env.LAUNCHER_REVISION \}\}\n\s+path: launcher/);
   for(const workflow of [ci,nightly]){
     assert.match(workflow,/working-directory: server/);
     assert.match(workflow,/path: server\n\s+persist-credentials: false/);

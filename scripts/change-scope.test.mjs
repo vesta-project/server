@@ -172,7 +172,7 @@ test('GUI-only changes release installer independently and test setup on both pl
   assert.equal(classifyChanges(['apps/vesta-setup/src/host.rs']).server_release, true);
 });
 test('shared, configuration, workflow and unknown changes retain full checks', () => {
-  for (const p of ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/vesta-control/src/lib.rs', 'protocol/schema.json', 'unknown.file', '.github/workflows/ci.yml']) assert.equal(classifyChanges([p]).rust_scope, 'full', p);
+  for (const p of ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'launcher-revision', 'crates/vesta-control/src/lib.rs', 'protocol/schema.json', 'unknown.file', '.github/workflows/ci.yml']) assert.equal(classifyChanges([p]).rust_scope, 'full', p);
   assert.equal(classifyChanges(['.github/workflows/ci.yml']).server_release, false);
 });
 test('release metadata changes exercise both setup and shared verifier', () => {
