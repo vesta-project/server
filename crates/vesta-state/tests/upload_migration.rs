@@ -119,8 +119,9 @@ fn original_v8_without_uploads_migrates_to_current_and_preserves_existing_rows()
             assert!(c.execute(&format!("UPDATE file_uploads SET {column}={value} WHERE id=?"), [&id]).is_err(), "constraint {column}={value}");
         }
         let update = "UPDATE file_uploads SET total_size=? WHERE id=?";
-        c.execute(update, params![MAX_UPLOAD_FILE_BYTES, id])?;
-        assert!(c.execute(update, params![MAX_UPLOAD_FILE_BYTES + 1, id]).is_err());
+        let max_size = i64::try_from(MAX_UPLOAD_FILE_BYTES).unwrap();
+        c.execute(update, params![max_size, id])?;
+        assert!(c.execute(update, params![max_size + 1, id]).is_err());
         Ok(())
     }).unwrap();
     migrated.close().unwrap();
@@ -150,17 +151,18 @@ fn v38_migration_preserves_an_in_progress_upload() {
     let id = "a".repeat(32);
     let hash = "b".repeat(64);
     let old_size = 16 * 1024 * 1024;
+    let expires = DEFAULT_TEST_TIME_MS + 60_000;
     offline.execute(
-        "INSERT INTO file_uploads VALUES (?,?,'principal','device','config/upload.toml',?,?,?,1234)",
-        params![id, server, hash, old_size, hash],
+        "INSERT INTO file_uploads VALUES (?,?,'principal','device','config/upload.toml',?,?,?,?)",
+        params![id, server, hash, old_size, hash, expires],
     ).unwrap();
     drop(offline);
 
     let migrated = StateDatabase::open(directory, fixture.clock.clone()).unwrap();
     migrated.write(|c| {
         let retained: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM file_uploads WHERE id=? AND server_id=? AND principal_id='principal' AND device_id='device' AND path='config/upload.toml' AND expected_sha256=? AND total_size=? AND final_sha256=? AND expires_at=1234)",
-            params![id, server, hash, old_size, hash],
+            "SELECT EXISTS(SELECT 1 FROM file_uploads WHERE id=? AND server_id=? AND principal_id='principal' AND device_id='device' AND path='config/upload.toml' AND expected_sha256=? AND total_size=? AND final_sha256=? AND expires_at=?)",
+            params![id, server, hash, old_size, hash, expires],
             |r| r.get(0),
         )?;
         assert!(retained);
