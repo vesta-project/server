@@ -364,6 +364,7 @@ done
 stage_file "$lib_stage" /usr/local/lib/vesta/data-root
 printf '%s\n' "$root" > "$lib_stage/data-root"
 # Generate config/identity only once; reruns preserve edits and all host state.
+new_host=false
 if [[ $(bash -c '[[ -f $1/host.toml ]] && echo preserve || echo create' -- "$root") == create ]]; then
  "$lib_stage/vesta-setup" linux-identity "$root"
  interfaces=$(ip -o -4 addr show scope global | awk '$2 != "lo" {print $2}' | sort -u)
@@ -381,6 +382,7 @@ c+='discovery-interfaces = '+q(os.environ['INTERFACES'].split())+'\n'
 (r/'host.toml').write_text(c)
 PY
  chmod 644 "$root/certificate.pem"; chmod 640 "$root/host.toml" "$root/key.pem"; chown root:vesta "$root/host.toml" "$root/key.pem"
+ new_host=true
 fi
 # Existing configuration wins on rerun; read the two keys this installer writes.
 requested_port=$port requested_local_only=$local_only
@@ -465,10 +467,10 @@ if [[ $start == true ]]; then
  [[ $ready == true ]] || fail 'Local control channel unavailable; inspect journalctl -u vesta.'
  claimed=$(python3 -c 'import json,sys; print(str(json.loads(sys.argv[1])["claimed"]).lower())' "$status")
 fi
-if [[ $service == true ]]; then systemctl enable vesta.service; fi
+if [[ $service == true ]]; then systemctl enable --quiet vesta.service; fi
 if [[ $service == true && -n $updater_trust && -x "$binaries/vesta-updater" ]]; then
  /usr/local/lib/vesta/vesta-updater provision-trust --descriptor "$updater_trust" --state-dir /var/lib/vesta-updater
- systemctl enable vesta-updater.socket
+ systemctl enable --quiet vesta-updater.socket
  systemctl restart vesta-updater.socket
 fi
 # The installation is committed. An optional import or setup-code failure can be retried separately.
@@ -480,7 +482,11 @@ if [[ $start == true ]]; then
  if [[ $claimed == true ]]; then
   echo 'Vesta Server is already claimed. To add another device, run: sudo vesta link'
  else
-  echo "Vesta Server is running on $(hostname -s)."
+  if [[ $new_host == true && -n $host_name ]]; then
+   printf '%s is ready to connect in Launcher.\n' "$host_name"
+  else
+   echo "Vesta Server is running on $(hostname -s)."
+  fi
   /usr/local/bin/vesta setup-code || fail 'Service could not issue a setup code.'
  fi
 else echo "Vesta Server installed. Start with: systemctl start vesta (or runuser -u vesta -- /usr/local/lib/vesta/vesta-agent host $root/host.toml)."; fi

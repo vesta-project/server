@@ -165,11 +165,13 @@ impl Setup<'_> {
                             page = Page::Checks;
                             continue;
                         }
-                        return terminal.show(&view(
+                        let mut installing = view(
                             6,
                             "Installing Vesta Server",
                             "Applying the settings you reviewed.",
-                        ));
+                        );
+                        installing.hint.clear();
+                        return terminal.show(&installing);
                     }
                     Answer::Next(1) | Answer::Back => Page::Startup,
                     _ => return Err("setup_cancelled".into()),
