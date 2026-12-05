@@ -230,11 +230,12 @@ fn oversize_total_chunk_and_past_total_refuse_without_writing() {
             &f.owner,
             &path(),
             &WritePrecondition::Absent,
-            MAX_WRITE_BYTES as u64 + 1,
+            MAX_UPLOAD_FILE_BYTES + 1,
             &sha(b""),
         ),
         "file_too_large",
     );
+    assert_eq!((f.rows(), f.stages()), (0, 0));
     let id = f.begin(b"abc");
     code(
         f.files
@@ -258,6 +259,59 @@ fn oversize_total_chunk_and_past_total_refuse_without_writing() {
             .len(),
         0
     );
+}
+
+#[test]
+fn large_upload_finishes_through_chunked_staging() {
+    let f = Fixture::open();
+    let chunk = vec![0x5a; MAX_UPLOAD_CHUNK_BYTES];
+    let chunks = 18;
+    let size = (chunk.len() * chunks) as u64;
+    let mut hash = Sha256::new();
+    for _ in 0..chunks {
+        hash.update(&chunk);
+    }
+    let sha256 = hex::encode(hash.finalize());
+    let id = f
+        .files
+        .begin(&f.owner, &path(), &WritePrecondition::Absent, size, &sha256)
+        .unwrap();
+    let mut offset = 0;
+    for _ in 0..chunks {
+        let next = f.files.append(&f.owner, &id, offset, &chunk).unwrap();
+        assert_eq!(next, offset + chunk.len() as u64);
+        offset = next;
+    }
+    let change = f.files.finish(&f.owner, &id).unwrap();
+    assert_eq!(change.size, size);
+    assert_eq!(change.sha256, sha256);
+    let mut actual = Sha256::new();
+    let mut installed = fs::File::open(f.game.join("config/upload.toml")).unwrap();
+    assert_eq!(std::io::copy(&mut installed, &mut actual).unwrap(), size);
+    assert_eq!(hex::encode(actual.finalize()), sha256);
+    assert_eq!((f.rows(), f.stages()), (0, 0));
+}
+
+#[test]
+fn maximum_upload_reserves_the_default_staged_budget() {
+    let f = Fixture::open();
+    let id = f
+        .files
+        .begin(
+            &f.owner,
+            &path(),
+            &WritePrecondition::Absent,
+            MAX_UPLOAD_FILE_BYTES,
+            &sha(b""),
+        )
+        .unwrap();
+    code(
+        f.files
+            .begin(&f.owner, &path(), &WritePrecondition::Absent, 1, &sha(b"a")),
+        "file_upload_full",
+    );
+    f.files.abort(&f.owner, &id).unwrap();
+    assert_eq!((f.rows(), f.stages()), (0, 0));
 }
 
 #[test]

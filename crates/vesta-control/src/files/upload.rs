@@ -4,9 +4,7 @@
 //! Filesystem work shares mutation admission across browsers; database transactions
 //! serialize reservations. As elsewhere, this is not hostile same-account confinement.
 use super::mutation::{check_hex, mutation_admission, random_id, require_space, state_io};
-use super::{
-    FileBrowser, FileChange, FileError, MAX_WRITE_BYTES, RelativePath, Result, WritePrecondition,
-};
+use super::{FileBrowser, FileChange, FileError, RelativePath, Result, WritePrecondition};
 use crate::identity::{self, Capability, Subject};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -18,6 +16,7 @@ use std::{
 use vesta_state::artifacts::{ArtifactDirectory, ArtifactName};
 
 pub const MAX_UPLOAD_CHUNK_BYTES: usize = 1_024 * 1_024;
+pub use vesta_state::MAX_UPLOAD_FILE_BYTES;
 const MAX_SCAN: usize = 100_001;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,7 +57,7 @@ impl Default for UploadPolicy {
         Self {
             per_subject: 4,
             global: 64,
-            staged_bytes: 256 * 1024 * 1024,
+            staged_bytes: MAX_UPLOAD_FILE_BYTES,
             expiry: Duration::from_secs(3600),
         }
     }
@@ -123,7 +122,7 @@ impl FileBrowser {
         total_size: u64,
         final_sha256: &str,
     ) -> Result<UploadId> {
-        if total_size > MAX_WRITE_BYTES as u64 {
+        if total_size > MAX_UPLOAD_FILE_BYTES {
             return Err(FileError::TooLarge);
         }
         check_hex(final_sha256)?;
@@ -267,22 +266,20 @@ impl FileBrowser {
             .read_with(|s| self.owned_upload(s.connection(), subject, id))
             .map_err(FileError::from)?;
         let directory = self.upload_dir()?;
-        let file = directory
+        let mut file = directory
             .open(&id.name()?)
             .map_err(state_io)?
             .ok_or(FileError::NotFound)?;
         if file.metadata().map_err(super::io_error)?.len() != upload.total {
             return Err(FileError::Conflict(None));
         }
-        let mut bytes = Vec::new();
-        file.take(upload.total + 1)
-            .read_to_end(&mut bytes)
+        let mut hash = Sha256::new();
+        let size = std::io::copy(&mut (&mut file).take(upload.total + 1), &mut hash)
             .map_err(super::io_error)?;
-        if bytes.len() as u64 != upload.total
-            || hex::encode(Sha256::digest(&bytes)) != upload.sha256
-        {
+        if size != upload.total || hex::encode(hash.finalize()) != upload.sha256 {
             return Err(FileError::Conflict(None));
         }
+        file.rewind().map_err(super::io_error)?;
         if matches!(upload.precondition, WritePrecondition::Matches(_)) {
             match self.root.resolve(Some(&upload.path)) {
                 Err(FileError::NotFound) => return Err(FileError::Conflict(None)),
@@ -290,13 +287,17 @@ impl FileBrowser {
                 Ok(_) => {}
             }
         }
-        let change = self.write_locked(
+        let change = self.write_reader_locked(
             subject,
             &upload.path,
             &upload.precondition,
-            &bytes,
+            &mut file,
+            upload.total,
+            upload.sha256,
             Some(id.as_str()),
+            false,
         )?;
+        drop(file);
         // The row is retired atomically with success. A crash here leaves an orphan,
         // cleaned on reconciliation; never misreport a committed write as a retryable failure.
         let _ = directory.remove(&id.name()?);
@@ -410,7 +411,7 @@ impl FileBrowser {
             total: u64::try_from(total).map_err(|_| FileError::Unavailable)?,
             sha256,
         };
-        if upload.total > MAX_WRITE_BYTES as u64 {
+        if upload.total > MAX_UPLOAD_FILE_BYTES {
             return Err(FileError::TooLarge);
         }
         Ok(upload)

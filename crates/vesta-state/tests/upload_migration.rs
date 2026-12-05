@@ -2,7 +2,7 @@ mod support;
 
 use rusqlite::{Connection, params};
 use support::{DEFAULT_TEST_TIME_MS, Fixture};
-use vesta_state::{CURRENT_SCHEMA_VERSION, StateDatabase};
+use vesta_state::{CURRENT_SCHEMA_VERSION, MAX_UPLOAD_FILE_BYTES, StateDatabase};
 
 // Frozen from b950e75's original apply_v8, which has no file_uploads table.
 const ORIGINAL_V8_TRASH: &str = r#"
@@ -115,10 +115,56 @@ fn original_v8_without_uploads_migrates_to_current_and_preserves_existing_rows()
         let insert = "INSERT INTO file_uploads (id,server_id,principal_id,device_id,path,expected_sha256,total_size,final_sha256,expires_at) VALUES (?,?,'legacy-principal','legacy-device','config/new.toml',NULL,3,?,?)";
         let id = "c".repeat(32);
         c.execute(insert, params![id, server, hash, DEFAULT_TEST_TIME_MS + 60000])?;
-        for (column, value) in [("id", "'invalid'"), ("server_id", "'missing-server'"), ("path", "''"), ("total_size", "-1"), ("total_size", "16777217"), ("final_sha256", "'invalid'"), ("expected_sha256", "'invalid'")] {
+        for (column, value) in [("id", "'invalid'"), ("server_id", "'missing-server'"), ("path", "''"), ("total_size", "-1"), ("final_sha256", "'invalid'"), ("expected_sha256", "'invalid'")] {
             assert!(c.execute(&format!("UPDATE file_uploads SET {column}={value} WHERE id=?"), [&id]).is_err(), "constraint {column}={value}");
         }
+        let update = "UPDATE file_uploads SET total_size=? WHERE id=?";
+        c.execute(update, params![MAX_UPLOAD_FILE_BYTES, id])?;
+        assert!(c.execute(update, params![MAX_UPLOAD_FILE_BYTES + 1, id]).is_err());
         Ok(())
     }).unwrap();
     migrated.close().unwrap();
+}
+
+#[test]
+fn v38_migration_preserves_an_in_progress_upload() {
+    let fixture = Fixture::open();
+    let directory = fixture.db.directory().clone();
+    let server = fixture.db.server_id().to_owned();
+    fixture.db.close().unwrap();
+    let offline = Connection::open(directory.database_file()).unwrap();
+    let schema: String = offline
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='file_uploads'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let old_schema = schema.replace("268435456", "16777216");
+    assert_ne!(old_schema, schema);
+    offline
+        .execute_batch(&format!(
+            "DROP TABLE file_uploads; {old_schema}; PRAGMA user_version=38;"
+        ))
+        .unwrap();
+    let id = "a".repeat(32);
+    let hash = "b".repeat(64);
+    let old_size = 16 * 1024 * 1024;
+    offline.execute(
+        "INSERT INTO file_uploads VALUES (?,?,'principal','device','config/upload.toml',?,?,?,1234)",
+        params![id, server, hash, old_size, hash],
+    ).unwrap();
+    drop(offline);
+
+    let migrated = StateDatabase::open(directory, fixture.clock.clone()).unwrap();
+    migrated.write(|c| {
+        let retained: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_uploads WHERE id=? AND server_id=? AND principal_id='principal' AND device_id='device' AND path='config/upload.toml' AND expected_sha256=? AND total_size=? AND final_sha256=? AND expires_at=1234)",
+            params![id, server, hash, old_size, hash],
+            |r| r.get(0),
+        )?;
+        assert!(retained);
+        c.execute("UPDATE file_uploads SET total_size=? WHERE id=?", params![old_size + 1, id])?;
+        Ok(())
+    }).unwrap();
 }

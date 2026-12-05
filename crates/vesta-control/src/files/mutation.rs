@@ -281,17 +281,15 @@ impl FileBrowser {
     ) -> Result<FileChange> {
         let admission = mutation_admission(self.db.directory().path())?;
         let _guard = self.mutation_guard(&admission)?;
-        self.write_locked(subject, path, precondition, bytes, None)
+        self.write_locked(subject, path, precondition, bytes)
     }
 
-    /// Upload retirement and the success audit commit together. Caller holds admission.
     pub(super) fn write_locked(
         &self,
         subject: &Subject,
         path: &RelativePath,
         precondition: &WritePrecondition,
         bytes: &[u8],
-        upload: Option<&str>,
     ) -> Result<FileChange> {
         if bytes.len() > MAX_WRITE_BYTES {
             return Err(FileError::TooLarge);
@@ -303,7 +301,7 @@ impl FileBrowser {
             &mut std::io::Cursor::new(bytes),
             bytes.len() as u64,
             hex::encode(Sha256::digest(bytes)),
-            upload,
+            None,
             false,
         )
     }
@@ -357,7 +355,7 @@ impl FileBrowser {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_reader_locked(
+    pub(super) fn write_reader_locked(
         &self,
         subject: &Subject,
         path: &RelativePath,

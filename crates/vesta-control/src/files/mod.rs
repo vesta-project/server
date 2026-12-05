@@ -55,7 +55,7 @@ pub(crate) use native::short_alias_fixture;
 pub(crate) use pack_root::{PackNode, PackRoot};
 pub use path::{MAX_COMPONENT_BYTES, MAX_PATH_BYTES, RelativePath};
 pub(crate) use root::{plain as plain_entry, same_directory};
-pub use upload::{MAX_UPLOAD_CHUNK_BYTES, UploadId, UploadPolicy};
+pub use upload::{MAX_UPLOAD_CHUNK_BYTES, MAX_UPLOAD_FILE_BYTES, UploadId, UploadPolicy};
 
 use crate::{
     ControlError,

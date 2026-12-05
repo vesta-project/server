@@ -126,19 +126,13 @@ impl FileBrowser {
                         &path,
                         &WritePrecondition::Matches(hash),
                         &[],
-                        None,
                     )?;
                     (Capability::FilesOverwrite, change.sha256, true)
                 }
                 Ok((_, hash)) => (Capability::FilesOverwrite, hash, false),
                 Err(FileError::NotFound | FileError::Control(_)) if create => {
-                    let change = files.write_locked(
-                        subject,
-                        &path,
-                        &WritePrecondition::Absent,
-                        &[],
-                        None,
-                    )?;
+                    let change =
+                        files.write_locked(subject, &path, &WritePrecondition::Absent, &[])?;
                     (Capability::FilesCreate, change.sha256, true)
                 }
                 Err(e) => return Err(e),
@@ -192,7 +186,6 @@ impl FileBrowser {
                 &handle.path,
                 &WritePrecondition::Matches(hash),
                 &bytes,
-                None,
             )?;
             let checked = files.root.resolve(Some(&handle.path))?;
             let file = native::open_regular(&checked.path)?;
