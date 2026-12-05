@@ -948,7 +948,15 @@ impl FileBrowser {
             })
             .map_err(FileError::from)?;
         let content = policy.check(Capability::ContentInstall, None).allowed();
-        let has = |cap| policy.check(cap, None).allowed();
+        // File capabilities are path-scoped: a check without a resource is always denied.
+        // These flags only steer the UI; each write still checks its exact path.
+        let has = |cap: Capability| {
+            if cap.scoped() {
+                policy.has_effective_capability(cap)
+            } else {
+                policy.check(cap, None).allowed()
+            }
+        };
         Ok(ContentInventory {
             deferred_writes,
             needs_restart: deferred_writes > 0,
