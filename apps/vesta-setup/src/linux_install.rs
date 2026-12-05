@@ -1,4 +1,6 @@
 //! Linux system installation reuses the signed release loader; development input is explicit.
+pub const ERROR_DISPLAYED: &str = "setup_error_displayed";
+
 #[cfg(target_os = "linux")]
 pub fn run(args: &[String]) -> Result<(), String> {
     use crate::wizard::{self, linux};
@@ -66,6 +68,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let stage = std::env::temp_dir().join(format!("vesta-linux-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let mut confirmed = false;
     let result = (|| {
         let binaries = if let Some(dir) = values.get("--from-dir") {
             eprintln!("WARNING: UNVERIFIED DEVELOPMENT installation from local binaries.");
@@ -74,6 +77,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             if interactive {
                 setup.confirm(&mut terminal, "Local development build")?;
+                confirmed = true;
             }
             dir
         } else {
@@ -120,6 +124,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             };
             if interactive {
                 setup.confirm(&mut terminal, &release.manifest.version)?;
+                confirmed = true;
             }
             release.install(&stage, &mut |_, _, _| {})?;
             if release.update_metadata_present()? {
@@ -178,15 +183,27 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if flags.contains("--yes") {
             forwarded.push("--yes".into());
         }
-        let status = Command::new("bash")
+        let mut installer = Command::new("bash");
+        installer
             .arg("-c")
             .arg(SCRIPT)
             .arg("vesta-linux-install")
             .arg("install")
             .arg(binaries)
-            .args(forwarded)
-            .status()
-            .map_err(|e| e.to_string())?;
+            .args(forwarded);
+        if interactive {
+            let output = installer
+                .arg("--json")
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                let diagnostics = String::from_utf8_lossy(&output.stderr);
+                return Err(diagnostics.lines().rev().find_map(|line| line.strip_prefix("Vesta Server: "))
+                    .unwrap_or("The system installer reported an error. Check sudo journalctl -u vesta.service for details.").to_owned());
+            }
+            return linux::finish(&mut terminal, &output.stdout);
+        }
+        let status = installer.status().map_err(|e| e.to_string())?;
         if status.success() {
             Ok(())
         } else {
@@ -194,6 +211,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     })();
     let _ = std::fs::remove_dir_all(stage);
+    if confirmed && let Err(ref error) = result {
+        linux::show_failure(&mut terminal, error)?;
+        return Err(ERROR_DISPLAYED.into());
+    }
     result
 }
 #[cfg(target_os = "linux")]
@@ -291,7 +312,8 @@ mod tests {
             process::Command,
         };
 
-        for failure in ["stage", "swap", "start", "none"] {
+        for failure in ["stage", "swap", "start", "none", "guided"] {
+            let succeeds = matches!(failure, "none" | "guided");
             let temp = tempfile::Builder::new()
                 .prefix("vesta-upgrade-")
                 .tempdir()
@@ -384,6 +406,7 @@ if [[ $FAILURE == start && $1 == start && $(cat "$TEST_ROOT/lib/vesta-agent") ==
                 .arg(path.join("descriptor.json"))
                 .arg("--updater-layout")
                 .arg(path.join("layout"))
+                .args((failure == "guided").then_some("--json"))
                 .env(
                     "PATH",
                     format!("{}:/usr/bin:/bin", path.join("mock").display()),
@@ -394,7 +417,7 @@ if [[ $FAILURE == start && $1 == start && $(cat "$TEST_ROOT/lib/vesta-agent") ==
                 .unwrap();
             assert_eq!(
                 output.status.success(),
-                failure == "none",
+                succeeds,
                 "{failure}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
@@ -414,7 +437,7 @@ if [[ $FAILURE == start && $1 == start && $(cat "$TEST_ROOT/lib/vesta-agent") ==
                 },
                 "{calls}"
             );
-            let expected = if failure == "none" { "new" } else { "old" };
+            let expected = if succeeds { "new" } else { "old" };
             assert_eq!(
                 fs::read_to_string(path.join("lib/vesta-agent")).unwrap(),
                 expected
@@ -427,7 +450,7 @@ if [[ $FAILURE == start && $1 == start && $(cat "$TEST_ROOT/lib/vesta-agent") ==
                 fs::read_to_string(path.join("lib/current/vesta-agent")).unwrap(),
                 format!("versioned {expected}")
             );
-            if failure == "none" {
+            if succeeds {
                 assert!(
                     fs::read_to_string(path.join("units/vesta.service"))
                         .unwrap()
@@ -439,7 +462,14 @@ if [[ $FAILURE == start && $1 == start && $(cat "$TEST_ROOT/lib/vesta-agent") ==
                 );
                 assert!(calls.contains("restart vesta-updater.socket"));
             }
-            if failure != "none" {
+            if failure == "guided" {
+                let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(result["state"], "claimed");
+                assert_eq!(result["port"], 25500);
+                assert_eq!(result["local_only"], true);
+                assert!(result.get("code").is_none());
+            }
+            if !succeeds {
                 assert_eq!(fs::read_to_string(path.join("lib/vesta")).unwrap(), "old");
                 assert_eq!(
                     fs::read_to_string(path.join("units/vesta.service")).unwrap(),

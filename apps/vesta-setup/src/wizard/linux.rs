@@ -4,6 +4,7 @@ use crate::{
     engine::Result,
     ui::{Row, TaskStatus, Tone},
 };
+use serde::Deserialize;
 use std::{
     net::{Ipv4Addr, TcpListener},
     path::{Component, Path, PathBuf},
@@ -424,6 +425,137 @@ fn lan_addresses() -> Vec<Ipv4Addr> {
     addresses.sort_unstable();
     addresses.dedup();
     addresses
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InstalledState {
+    Ready,
+    Claimed,
+    AtBoot,
+    Manual,
+}
+
+#[derive(Deserialize)]
+struct InstalledHost {
+    state: InstalledState,
+    root: String,
+    name: Option<String>,
+    port: u16,
+    local_only: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingCode {
+    code: String,
+    expires_at: String,
+}
+
+fn pairing_code() -> Option<PairingCode> {
+    let output = Command::new("/usr/local/bin/vesta")
+        .args(["setup-code", "--json"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+pub(crate) fn finish(terminal: &mut Terminal, result: &[u8]) -> Result<()> {
+    let Ok(host) = serde_json::from_slice::<InstalledHost>(result) else {
+        let mut screen = view(
+            6,
+            "Vesta Server installed",
+            "Setup could not read the service details. Run sudo vesta host-status to check the host.",
+        );
+        screen.hint.clear();
+        return terminal.show(&screen);
+    };
+    let (heading, description) = match host.state {
+        InstalledState::Ready => (
+            "Ready to connect",
+            "In Launcher, open Servers and choose Set up a Vesta Server.",
+        ),
+        InstalledState::Claimed => (
+            "Vesta Server is ready",
+            "This host already has an owner. You can link another device from the host.",
+        ),
+        InstalledState::AtBoot => (
+            "Vesta Server installed",
+            "The host will start at the next boot. You can start it now to connect in Launcher.",
+        ),
+        InstalledState::Manual => (
+            "Vesta Server installed",
+            "Start the host before connecting in Launcher.",
+        ),
+    };
+    let mut screen = view(6, heading, description);
+    screen.hint.clear();
+    if let Some(name) = host.name {
+        screen.rows.push(Row::Detail {
+            label: "Host name".into(),
+            value: name,
+        });
+    }
+    match host.state {
+        InstalledState::Ready => {
+            if let Some(pairing) = pairing_code() {
+                let expires = pairing.expires_at.strip_suffix('Z')
+                    .and_then(|value| value.split_once('T'))
+                    .and_then(|(_, time)| time.get(..5))
+                    .map(|time| format!("{time} UTC"))
+                    .unwrap_or(pairing.expires_at);
+                screen.rows.extend([
+                    Row::Detail { label: "Setup code".into(), value: pairing.code },
+                    Row::Detail { label: "Valid until".into(), value: expires },
+                ]);
+                screen.hint = "Need a new code? Run sudo vesta setup-code on this host.".into();
+            } else {
+                screen.rows.push(Row::Notice {
+                    tone: Tone::Warning,
+                    text: "Run sudo vesta setup-code on this host to create a pairing code.".into(),
+                });
+            }
+            let addresses = if host.local_only { vec![Ipv4Addr::LOCALHOST] } else { lan_addresses() };
+            if !addresses.is_empty() {
+                let value = addresses.iter().take(4)
+                    .map(|address| format!("{address}:{}", host.port))
+                    .collect::<Vec<_>>().join(", ");
+                screen.rows.push(Row::Detail { label: "Enter address".into(), value });
+            } else {
+                screen.rows.push(Row::Detail {
+                    label: "TCP port".into(), value: host.port.to_string(),
+                });
+            }
+        }
+        InstalledState::Claimed => screen.rows.push(Row::Detail {
+            label: "Link a device".into(), value: "sudo vesta link".into(),
+        }),
+        InstalledState::AtBoot => screen.rows.push(Row::Detail {
+            label: "Start now".into(), value: "sudo systemctl start vesta.service".into(),
+        }),
+        InstalledState::Manual => screen.rows.push(Row::Detail {
+            label: "Start now".into(),
+            value: format!("sudo runuser -u vesta -- /usr/local/lib/vesta/current/vesta-agent host {}/host.toml", host.root),
+        }),
+    }
+    terminal.show(&screen)
+}
+
+pub(crate) fn show_failure(terminal: &mut Terminal, error: &str) -> Result<()> {
+    let mut screen = view(
+        6,
+        "Setup needs your attention",
+        "Correct the issue and run setup again.",
+    );
+    screen.hint.clear();
+    screen.rows.push(Row::Notice {
+        tone: Tone::Error,
+        text: error.into(),
+    });
+    terminal.show(&screen)
 }
 
 #[cfg(test)]

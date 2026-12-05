@@ -110,6 +110,11 @@ while (($#)); do
  --answers) answers=${2:?}; shift 2;; --yes) yes=true; shift;; --json) json=true; shift;; *) fail "Unknown option $1";;
  esac
 done
+if [[ $mode == install && $json == true ]]; then
+ # Keep the result separate from command diagnostics. The wizard requests the
+ # pairing code after a successful apply, through the privileged local CLI.
+ exec 3>&1 1>&2
+fi
 if [[ $mode == import-root || $mode == uninstall ]] && [[ ${explicit[root]:-} != true && -f /usr/local/lib/vesta/data-root ]]; then
  root=$(cat /usr/local/lib/vesta/data-root)
 fi
@@ -478,6 +483,22 @@ trap - EXIT HUP INT TERM
 remove_install_stages
 exec {install_lock}<&-
 if [[ -n $source_dir ]]; then /usr/local/bin/vesta import-root add "$source_dir" --root "$root" --yes; fi
+if [[ $json == true ]]; then
+ installed_name=
+ if [[ $new_host == true ]]; then installed_name=$host_name; fi
+ state=manual
+ if [[ $service == true ]]; then state=at_boot; fi
+ if [[ $start == true ]]; then
+  state=ready
+  if [[ $claimed == true ]]; then state=claimed; fi
+ fi
+ python3 - "$state" "$root" "$installed_name" "$port" "$local_only" <<'PY' >&3
+import json,sys
+state,root,name,port,local_only=sys.argv[1:]
+print(json.dumps(dict(state=state, root=root, name=name or None, port=int(port), local_only=local_only == 'true')))
+PY
+ exit
+fi
 if [[ $start == true ]]; then
  if [[ $claimed == true ]]; then
   echo 'Vesta Server is already claimed. To add another device, run: sudo vesta link'

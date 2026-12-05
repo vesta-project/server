@@ -359,6 +359,7 @@ fn main() -> ExitCode {
     }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error == vesta_setup::linux_install::ERROR_DISPLAYED => ExitCode::FAILURE,
         Err(error) if error == "setup_uninstall_handed_off" => ExitCode::from(75),
         Err(error) if error == "setup_cancelled" => {
             println!(
