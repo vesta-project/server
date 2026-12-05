@@ -20,15 +20,18 @@ On Linux, start the signed installer and choose the Vesta channel/version inside
   installer=$(mktemp)
   trap 'rm -f -- "$installer"' EXIT
   curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 -o "$installer" https://raw.githubusercontent.com/vesta-project/server/main/scripts/bootstrap/install.sh
-  bash "$installer"
+  sudo bash "$installer"
 )
 ```
 
 Add `--channel stable`, `--latest-nightly`, or `--tag RELEASE` to preselect the
 server package. The newest independent installer is used for any of these choices.
-The script detects x86_64/ARM64 and checks signed setup identity and binary integrity
-before execution. It needs Bash, curl, standard Linux tools and OpenSSL; no Python,
-jq or Node runtime. See [bootstrap prerequisites and trust](docs/operations/bootstrap-release.md#install-on-linux).
+The guided installer asks for the Host name and Launcher access, then shows what
+will be installed before asking for confirmation. The bootstrap verifies the
+installer signature and binary integrity on x86_64 and ARM64. Linux system setup
+requires Python 3 and systemd for the default service.
+See [Linux setup](docs/operations/LINUX_INSTALL.md) and
+[bootstrap verification](docs/operations/bootstrap-release.md#install-on-linux).
 
 - [Install and onboard a host](docs/operations/host-setup.md)
 - [Build and run locally](RUNNING.md)

@@ -84,13 +84,14 @@ test('the unprivileged shell exits before requesting a release', options, async 
 
 test('exact release verifies signature and setup bytes, forwards options, cleans private workspace', options, async t => {
   const f = await fixture(t);
-  const result = f.run(['--tag', first, '--answers', '/fixture/answers with spaces.json', '--yes']);
+  const name = 'Vesta "Home" 🎮';
+  const result = f.run(['--tag', first, '--name', name, '--answers', '/fixture/answers with spaces.json', '--yes']);
   assert.equal(result.status, 0, result.stderr);
   const args = (await readFile(f.capture, 'utf8')).trim().split('\n');
   assert.equal(args[0], '--bundle-url');
   assert.equal(args[1], base(first));
   assert.match(args[3], /^[a-f0-9]{64}$/);
-  assert.deepEqual(args.slice(6), ['--asset-prefix', 'linux-x86_64-', '--answers', '/fixture/answers with spaces.json', '--yes']);
+  assert.deepEqual(args.slice(6), ['--asset-prefix', 'linux-x86_64-', '--name', name, '--answers', '/fixture/answers with spaces.json', '--yes']);
   const requests = await f.requests();
   assert.equal(requests.length, 4);
   assert.deepEqual(requests.map(r => r.at(-1)), [feedUrl,`${base(first)}/linux-x86_64-bootstrap.txt`, `${base(first)}/linux-x86_64-bootstrap.sig`, `${base(first)}/linux-x86_64-vesta-setup`]);

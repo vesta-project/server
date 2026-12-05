@@ -52,8 +52,10 @@ if(index>=0)fs.writeFileSync(args[index+1],bytes);else process.stdout.write(byte
 process.exit(Number(process.env.VESTA_TEST_FETCH_STATUS));
 `);
   await writeFile(path.join(bin, 'curl'), `#!/usr/bin/env bash\nexec ${quote(process.execPath.replaceAll('\\', '/'))} ${quote(path.join(temp, 'fetch.mjs').replaceAll('\\', '/'))} "$@"\n`, { mode: 0o700 });
+  await writeFile(path.join(bin, 'sudo'), '#!/usr/bin/env bash\n[[ $1 == bash ]] || exit 2\nexec "$@"\n', { mode: 0o700 });
   const readme = (await readFile(path.join(root, 'README.md'), 'utf8')).replaceAll('\r\n', '\n');
   const command = readme.split('```bash\n')[1].split('\n```')[0];
+  assert.match(command, /^\s*sudo bash "\$installer"$/m);
   const shellBin = bin.replaceAll('\\', '/').replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`);
   const env = { ...process.env, VESTA_TEST_BIN: shellBin, VESTA_TEST_CAPTURE: capture.replaceAll('\\', '/'), TMPDIR: temp.replaceAll('\\', '/') };
   for (const empty of ['0', '1']) {
@@ -64,8 +66,13 @@ process.exit(Number(process.env.VESTA_TEST_FETCH_STATUS));
   const accepted = spawnSync(bash, ['-c', `export PATH="$VESTA_TEST_BIN:$PATH"; ${command}`], { encoding: 'utf8', env: { ...env, VESTA_TEST_FETCH_STATUS: '0' }, timeout: 10000 });
   assert.equal(accepted.status, 0, accepted.stderr);
   assert.equal((await readFile(capture, 'utf8')).trim(), '', 'the default command leaves package choice inside native setup');
-  for (const file of ['docs/operations/bootstrap-release.md', 'docs/operations/host-setup.md']) {
-    assert.ok((await readFile(path.join(root, file), 'utf8')).replaceAll('\r\n', '\n').includes(command), `${file} uses the same safe command`);
+  const releaseGuide = await readFile(path.join(root, 'docs/operations/bootstrap-release.md'), 'utf8');
+  assert.ok(releaseGuide.replaceAll('\r\n', '\n').includes(command), 'the release guide shows the same safe command');
+  for (const [file, target] of [
+    ['docs/operations/host-setup.md', 'LINUX_INSTALL.md'],
+    ['docs/operations/LINUX_INSTALL.md', '../../README.md#get-started'],
+  ]) {
+    assert.ok((await readFile(path.join(root, file), 'utf8')).includes(`](${target})`), `${file} links to the current install instructions`);
   }
   const notes = nightly.split('cat > "$RUNNER_TEMP/release-notes.md" <<EOF\n')[1].split('\n          EOF')[0].split('\n').map(line => line.replace(/^          /, '')).join('\n');
   const rendered = spawnSync(bash, ['-c', `cat <<EOF\n${notes}\nEOF`], { encoding: 'utf8', env: { ...env, RELEASE_VERSION: 'nightly-test' }, timeout: 10000 });

@@ -2,23 +2,24 @@
 
 Run on Debian/Ubuntu with systemd. Install `curl`, `python3`, `iproute2`, and `acl` using your distribution's package manager. Root privileges are required for the installation and privileged local commands.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/vesta-project/server/feat/host-model/scripts/bootstrap/install.sh -o /tmp/vesta-install.sh && sudo bash /tmp/vesta-install.sh --channel nightly
-```
+Use the [signed bootstrap command](../../README.md#get-started) in an interactive terminal. Choose the release, enter the Host name shown in Launcher, and confirm the data directory. The connection step checks that the selected TCP port is free on the requested interface and lists LAN addresses when LAN access is selected. You can choose another port and recheck. Choose a startup policy, then review the settings before installing. Verify LAN access by pairing from Launcher on another device.
 
-The branch URL is a development entry point until this work ships. A published signed package must include the new host runtime; older nightlies contain the old onboarding runtime. The bootstrap retains pinned signature/hash verification for downloaded releases. It installs root-owned executables under `/usr/local/lib/vesta`, puts `vesta` on PATH in `/usr/local/bin`, creates the non-login `vesta` account and stores data in `/var/lib/vesta`. It enables the **system** `vesta.service` for boot, starts `vesta-agent host <host.toml>`, binds IPv4 LAN port 25500 and advertises `_vesta._tcp` on the non-loopback interfaces that had a global IPv4 address at install time. Reconfigure `discovery-interfaces` in `host.toml` if network interface selection changes.
+A Host can manage multiple Minecraft servers, which you name when creating them in Launcher. You can rename an existing Host in Launcher after pairing as an owner.
+
+Setup installs root-owned executables under `/usr/local/lib/vesta`, puts `vesta` on PATH in `/usr/local/bin`, creates the non-login `vesta` account and stores data in `/var/lib/vesta`. By default it enables the **system** `vesta.service` at boot and starts it now on TCP port 25500. With local-network access it advertises `_vesta._tcp` on non-loopback interfaces with a global IPv4 address. Reconfigure `discovery-interfaces` in `host.toml` if network interface selection changes.
 
 The installer prints a human-readable setup code (how long it is valid, this machine's LAN address, and what to tap in the launcher). On your PC open the launcher, Servers -> Set up a Vesta Server. To issue a fresh code on an unclaimed machine: `sudo vesta setup-code`. Add `--json` for the compact script form (`{"code":"...","expiresAt":"..."}`). Setup codes are not logged to journald. They live in service memory until expiry: a restart clears them, so run `setup-code` again after restarting. After claiming, use the linked launcher or `sudo vesta link` to add another device.
 
 ## Options
 
 - `--port 25500`: management TCP port.
+- `--name 'Vesta at Home'`: prefill the Launcher display name for a new Host. Names can use up to 63 UTF-8 bytes.
 - `--root /var/lib/vesta`: absolute data directory (letters, digits, slash, dash and underscore). One system installation per machine.
 - `--server-dir '/home/amp/.../Minecraft'`: add this exact permitted import root, grant read ACLs, and record it in `suggested-import.json` for preselection. The launcher preselection consumer is still pending. Does not import, modify or start the source.
 - `--local-only`: loopback binding, no LAN advertisement or firewall changes.
 - `--no-start`: enable boot service without starting now.
 - `--no-service`: install files and account without enabling/starting a service. Run the printed command manually as `vesta`.
-- `--answers answers.json [--yes]`: JSON keys `root`, `port`, `server_dir`, `local_only`, `no_start`, `no_service`; CLI overrides values. No interactive wizard is required on Linux.
+- `--answers answers.json [--yes]`: unattended setup with JSON keys `root`, `port`, `server_dir`, `local_only`, `no_start`, `no_service`; CLI overrides values. `--yes` also skips the wizard when supplying settings directly as flags.
 - `--tag RELEASE` or `--channel stable|nightly`: use a signed release. Explicit bundle URL/directory and verification pins are also supported.
 
 Rerunning replaces binaries atomically and preserves host.toml, TLS identity, host database, linked devices, imports and game data. Existing configuration wins: a rerun with a different `--port`/`--local-only` prints a note and keeps the current value; edit the root-owned `host.toml` and restart instead. Keep the same root on upgrades. Interrupted installs can rerun; incomplete TLS pairs fail rather than rotating identity. Back up your data before upgrading. The installer and service require no interactive user login.
