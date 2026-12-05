@@ -15,11 +15,11 @@ Start the latest independent installer (x86_64 or ARM64 is detected automaticall
   installer=$(mktemp)
   trap 'rm -f -- "$installer"' EXIT
   curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 -o "$installer" https://raw.githubusercontent.com/vesta-project/server/main/scripts/bootstrap/install.sh
-  bash "$installer"
+  sudo bash "$installer"
 )
 ```
 
-Select an exact release instead:
+To select an exact release, substitute a published server tag for `RELEASE_TAG`.
 
 ```bash
 (
@@ -28,11 +28,11 @@ Select an exact release instead:
   installer=$(mktemp)
   trap 'rm -f -- "$installer"' EXIT
   curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 -o "$installer" https://raw.githubusercontent.com/vesta-project/server/main/scripts/bootstrap/install.sh
-  bash "$installer" --tag nightly-20261112-a248a66a6ad3
+  sudo bash "$installer" --tag RELEASE_TAG
 )
 ```
 
-Discovery requires Bash 4+, curl, standard Linux file/hash tools (`sha256sum`, `head`, `tr`, `wc`, `awk`), and OpenSSL supporting Ed25519 `pkeyutl -rawin` verification (OpenSSL 3 is recommended). Python, jq, Node, Rust and Java are not installer prerequisites; the script installs no packages. The public feed selects the newest `installer-*` build independently of the desired server package. Its signed descriptor authenticates the exact installer identity before execution. `--latest-nightly`, `--channel stable|nightly` or `--tag RELEASE` preselect the package in that installer; without them its native UI offers channel and version selection. Native setup uses bounded official catalog requests and the shared signed manifest verifier, never catalog-supplied keys/hashes/asset URLs. Exact tags require an authentic platform-matching server manifest. No GitHub credentials are needed or forwarded.
+Discovery requires Bash 4+, curl, standard Linux file/hash tools (`sha256sum`, `head`, `tr`, `wc`, `awk`), and OpenSSL supporting Ed25519 `pkeyutl -rawin` verification (OpenSSL 3 is recommended). The system installation also requires Python 3 and uses systemd by default. The public feed selects the newest `installer-*` build independently of the desired server package. Its signed descriptor authenticates the exact installer identity before execution. `--latest-nightly`, `--channel stable|nightly` or `--tag RELEASE` preselect the package in that installer. The interactive wizard offers channel and version selection when no release is specified. Native setup uses bounded official catalog requests and the shared signed manifest verifier, never catalog-supplied keys/hashes/asset URLs. Exact tags require an authentic platform-matching server manifest. No GitHub credentials are needed or forwarded.
 
 The script bounds the release feed to 1 MiB, the bootstrap descriptor to 64 KiB, its signature to 256 bytes, setup to 64 MiB, and HTTPS redirects to five per download. It does not fetch release-list asset inventories or parse JSON in shell. Discovery and explicit pins cannot be mixed. The documented command downloads the complete source into a private temporary file before execution; a failed or partial fetch never runs the received script. Existing answers and uninstall options work with either selector. This invokes normal setup; it does not adopt or modify an existing AMP server automatically.
 
@@ -85,7 +85,7 @@ PowerShell example:
 Bash example:
 
 ```bash
-bash scripts/bootstrap/install.sh --setup-url 'https://github.com/vesta-project/server/releases/download/vesta-1.2.3/linux-x86_64-vesta-setup' --setup-sha256 '<trusted setup sha256>' --bundle-url 'https://github.com/vesta-project/server/releases/download/vesta-1.2.3' --manifest-sha256 '<trusted manifest sha256>' --release-key '<trusted 32-byte public key hex>' --asset-prefix linux-x86_64-
+sudo bash scripts/bootstrap/install.sh --setup-url 'https://github.com/vesta-project/server/releases/download/vesta-1.2.3/linux-x86_64-vesta-setup' --setup-sha256 '<trusted setup sha256>' --bundle-url 'https://github.com/vesta-project/server/releases/download/vesta-1.2.3' --manifest-sha256 '<trusted manifest sha256>' --release-key '<trusted 32-byte public key hex>' --asset-prefix linux-x86_64-
 ```
 
 For unattended deployment, add `--answers PATH --yes` (PowerShell: `-Answers PATH -Yes`). The installer must still apply its normal policy and license decisions from the provided answers and may reject missing or invalid consent; `--yes` does not grant consent. On Linux the helper connects installer stdin to `/dev/tty` when an interactive terminal is available, so it also works when the helper itself was piped to Bash. Both helpers use private temporary directories and remove only their own temporary download after execution. The downloaded setup binary is limited to 64 MiB and checked before execution.

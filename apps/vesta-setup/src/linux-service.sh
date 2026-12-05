@@ -87,7 +87,7 @@ removal=
 updater_trust=
 updater_layout=
 declare -A explicit=()
-root=/var/lib/vesta; port=25500; source_dir=; local_only=false; start=true; service=true; answers=; yes=false; json=false
+root=/var/lib/vesta; port=25500; host_name=; source_dir=; local_only=false; start=true; service=true; answers=; yes=false; json=false
 if [[ $mode == install ]]; then binaries=${1:?}; shift; fi
 import_action=
 if [[ $mode == import-root ]]; then
@@ -103,6 +103,7 @@ while (($#)); do
  case $1 in
  --keep-data|--remove-data) [[ -z $removal ]] || fail "Choose one data-removal option"; removal=$1; shift;;
  --root) explicit[root]=true; root=${2:?}; shift 2;; --port) explicit[port]=true; port=${2:?}; shift 2;; --server-dir) explicit[server_dir]=true; source_dir=${2:?}; shift 2;;
+ --name) [[ $mode == install ]] || fail 'A host name requires an installation'; host_name=${2:?}; shift 2;;
  --local-only) explicit[local_only]=true; local_only=true; shift;; --no-start) start=false; shift;; --no-service) service=false; start=false; shift;;
  --updater-trust-file) [[ $mode == install ]] || fail 'Updater trust requires an installation'; updater_trust=${2:?}; shift 2;;
  --updater-layout) [[ $mode == install ]] || fail 'Updater layout requires an installation'; updater_layout=${2:?}; shift 2;;
@@ -366,12 +367,14 @@ printf '%s\n' "$root" > "$lib_stage/data-root"
 if [[ $(bash -c '[[ -f $1/host.toml ]] && echo preserve || echo create' -- "$root") == create ]]; then
  "$lib_stage/vesta-setup" linux-identity "$root"
  interfaces=$(ip -o -4 addr show scope global | awk '$2 != "lo" {print $2}' | sort -u)
- ROOT=$root PORT=$port LOCAL_ONLY=$local_only INTERFACES=$interfaces python3 - <<'PY'
+ ROOT=$root PORT=$port HOST_NAME=$host_name LOCAL_ONLY=$local_only INTERFACES=$interfaces python3 - <<'PY'
 import json,os
 from pathlib import Path
 q=json.dumps
 r=Path(os.environ['ROOT']); local=os.environ['LOCAL_ONLY']=='true'
 c='state = "host"\ncertificate = "certificate.pem"\nprivate-key = "key.pem"\n'
+if os.environ['HOST_NAME']:
+    c+='name = '+q(os.environ['HOST_NAME'], ensure_ascii=False)+'\n'
 c+=f'port = {os.environ["PORT"]}\nlocal-only = {str(local).lower()}\nbind = {q("127.0.0.1" if local else "0.0.0.0")}\n'
 c+='discovery-hostname = '+q(__import__('socket').gethostname().split('.')[0]+'.local.')+'\n'
 c+='discovery-interfaces = '+q(os.environ['INTERFACES'].split())+'\n'

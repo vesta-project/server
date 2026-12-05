@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage() { echo 'Usage: install.sh [--latest-nightly | --channel stable|nightly | --tag RELEASE_TAG] [--root /var/lib/vesta] [--port 25500] [--server-dir PATH] [--local-only] [--no-start|--no-service] [--answers PATH] [--from-dir LOCAL_BINARIES]. Requires root/sudo. Local binaries are UNVERIFIED DEVELOPMENT input. Explicit --setup-url/--setup-sha256/--bundle-url/--manifest-sha256/--release-key pins and existing uninstall options remain supported.' >&2; exit "${1:-2}"; }
+usage() { echo 'Usage: install.sh [--latest-nightly | --channel stable|nightly | --tag RELEASE_TAG] [--name HOST_NAME] [--root /var/lib/vesta] [--port 25500] [--server-dir PATH] [--local-only] [--no-start|--no-service] [--answers PATH] [--from-dir LOCAL_BINARIES]. Requires root/sudo. Local binaries are UNVERIFIED DEVELOPMENT input. Explicit --setup-url/--setup-sha256/--bundle-url/--manifest-sha256/--release-key pins and existing uninstall options remain supported.' >&2; exit "${1:-2}"; }
 setup_url= setup_sha= bundle_url= manifest_sha= release_key= asset_prefix= answers= root= servers_root= server= yes=false uninstall=false plan=false
 selection= tag= channel= independent=false
 linux_args=()
@@ -9,7 +9,7 @@ from_dir=
 while (($#)); do
   case "$1" in
     --from-dir) (($# >= 2)) || usage; from_dir=$2; shift 2;;
-    --port|--server-dir) (($# >= 2)) || usage; linux_args+=("$1" "$2"); shift 2;;
+    --port|--name|--server-dir) (($# >= 2)) || usage; linux_args+=("$1" "$2"); shift 2;;
     --local-only|--no-start|--no-service) linux_args+=("$1"); shift;;
     --help|-h) usage 0;;
     --latest-nightly) [[ -z $selection ]] || usage; selection=nightly; shift;;
@@ -155,7 +155,7 @@ if [[ -n $selection ]]; then
     (( setup_size <= 67108864 )) || { echo 'Setup exceeds size limit.' >&2; exit 1; }
   fi
   setup_url="$bundle_url/${asset_prefix}vesta-setup"
-  if [[ $independent == true ]]; then echo "Starting Vesta installer $tag ($target). Choose the server release inside setup." >&2
+  if [[ $independent == true ]]; then echo "Starting Vesta installer $tag ($target)." >&2
   else echo "Using release-matched setup for Vesta $tag ($target)." >&2; fi
 fi
 setup=$work/vesta-setup

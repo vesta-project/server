@@ -8,20 +8,7 @@ Focused verification covers a real pending TLS host, resume/recovery, manual sto
 
 ## Install interactively
 
-On Linux, use the source bootstrap to select and verify a signed release:
-
-```bash
-(
-  set -e
-  umask 077
-  installer=$(mktemp)
-  trap 'rm -f -- "$installer"' EXIT
-  curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 -o "$installer" https://raw.githubusercontent.com/vesta-project/server/main/scripts/bootstrap/install.sh
-  bash "$installer"
-)
-```
-
-Choose Stable, Nightly or an exact tag inside the installer. To preselect it, append `--channel stable`, `--latest-nightly` or `--tag RELEASE`. Installer releases are independent of the selected server package. See [bootstrap prerequisites and verification](bootstrap-release.md#install-on-linux). The bootstrap verifies the installer before execution; copying `commands.txt` is optional. The selected server package still supplies its version-matched host/runtime tools.
+For Linux system installations, follow the [Linux setup guide](LINUX_INSTALL.md). The rest of this guide describes the portable setup flow.
 
 For direct native invocation:
 

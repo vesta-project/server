@@ -18,6 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+
 pub struct Terminal {
     pub theme: ui::Theme,
     interactive: bool,

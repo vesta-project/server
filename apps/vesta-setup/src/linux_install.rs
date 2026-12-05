@@ -1,18 +1,24 @@
 //! Linux system installation reuses the signed release loader; development input is explicit.
 #[cfg(target_os = "linux")]
 pub fn run(args: &[String]) -> Result<(), String> {
-    use std::{collections::BTreeMap, path::PathBuf, process::Command};
+    use crate::wizard::{self, linux};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::PathBuf,
+        process::Command,
+    };
     let mut values = BTreeMap::new();
+    let mut flags = BTreeSet::new();
     let mut forwarded = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
         match key {
-            "--local-only" | "--no-start" | "--no-service" | "--yes" => {
-                forwarded.push(args[i].clone())
+            "--no-start" | "--no-service" | "--yes" | "--local-only" | "--no-color" | "--ascii" => {
+                flags.insert(key);
             }
-            "--root" | "--port" | "--server-dir" | "--answers" | "--from-dir" | "--tag"
-            | "--channel" | "--bundle-url" | "--bundle-dir" | "--manifest-sha256"
+            "--root" | "--port" | "--name" | "--server-dir" | "--answers" | "--from-dir"
+            | "--tag" | "--channel" | "--bundle-url" | "--bundle-dir" | "--manifest-sha256"
             | "--release-key" | "--asset-prefix" => {
                 i += 1;
                 let value = args
@@ -22,24 +28,54 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 if values.insert(key, value.clone()).is_some() {
                     return Err("Duplicate option".into());
                 }
-                if matches!(key, "--root" | "--port" | "--server-dir" | "--answers") {
+                if matches!(key, "--server-dir" | "--answers") {
                     forwarded.extend([key.to_owned(), value.clone()]);
                 }
             }
-            "--no-color" | "--ascii" => (),
             _ => return Err(format!("Unknown Linux installation option: {key}")),
         }
         i += 1;
     }
     require_root()?;
+    let mut terminal =
+        wizard::Terminal::new(!flags.contains("--no-color"), !flags.contains("--ascii"));
+    let interactive =
+        terminal.is_interactive() && !flags.contains("--yes") && !values.contains_key("--answers");
+    let mut setup = linux::Setup {
+        root: values
+            .get("--root")
+            .cloned()
+            .unwrap_or_else(|| "/var/lib/vesta".into()),
+        port: values
+            .get("--port")
+            .cloned()
+            .unwrap_or_else(|| "25500".into()),
+        import: values.get("--server-dir").map(String::as_str),
+        startup: if flags.contains("--no-service") {
+            linux::Startup::Manual
+        } else if flags.contains("--no-start") {
+            linux::Startup::AtBoot
+        } else {
+            linux::Startup::Automatic
+        },
+        name: values
+            .get("--name")
+            .map(|name| linux::name(name))
+            .transpose()?,
+        local_only: flags.contains("--local-only"),
+    };
     let stage = std::env::temp_dir().join(format!("vesta-linux-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&stage).map_err(|e| e.to_string())?;
     let result = (|| {
         let binaries = if let Some(dir) = values.get("--from-dir") {
             eprintln!("WARNING: UNVERIFIED DEVELOPMENT installation from local binaries.");
-            PathBuf::from(dir)
+            let dir = PathBuf::from(dir)
                 .canonicalize()
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            if interactive {
+                setup.confirm(&mut terminal, "Local development build")?;
+            }
+            dir
         } else {
             let release = if values.contains_key("--bundle-url")
                 || values.contains_key("--bundle-dir")
@@ -64,15 +100,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let tag = match values.get("--tag") {
                     Some(t) => t.clone(),
                     None => {
-                        let channel = values
-                            .get("--channel")
-                            .map(String::as_str)
-                            .unwrap_or("nightly");
-                        if !matches!(channel, "stable" | "nightly") {
+                        let channel = values.get("--channel").map(String::as_str);
+                        if channel.is_some_and(|channel| !matches!(channel, "stable" | "nightly")) {
                             return Err("Invalid channel".into());
                         }
                         let entries = crate::release::official::catalog()?;
-                        crate::release::official::latest(&entries, channel == "nightly")?.to_owned()
+                        if interactive && channel.is_none() {
+                            wizard::select_package(&mut terminal, &entries)?
+                        } else {
+                            crate::release::official::latest(&entries, channel != Some("stable"))?
+                                .to_owned()
+                        }
                     }
                 };
                 crate::release::official::load(
@@ -80,6 +118,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     include_str!("../../../scripts/bootstrap/release-public-key.txt").trim(),
                 )?
             };
+            if interactive {
+                setup.confirm(&mut terminal, &release.manifest.version)?;
+            }
             release.install(&stage, &mut |_, _, _| {})?;
             if release.update_metadata_present()? {
                 use std::time::{SystemTime, UNIX_EPOCH};
@@ -119,6 +160,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             stage.join("bin")
         };
+        if values.contains_key("--port") || (interactive && !setup.existing()) {
+            forwarded.extend(["--port".into(), setup.port]);
+        }
+        if interactive || values.contains_key("--root") {
+            forwarded.extend(["--root".into(), setup.root]);
+        }
+        if let Some(name) = setup.name {
+            forwarded.extend(["--name".into(), name]);
+        }
+        if setup.local_only {
+            forwarded.push("--local-only".into());
+        }
+        if let Some(startup) = setup.startup.option() {
+            forwarded.push(startup.into());
+        }
+        if flags.contains("--yes") {
+            forwarded.push("--yes".into());
+        }
         let status = Command::new("bash")
             .arg("-c")
             .arg(SCRIPT)
