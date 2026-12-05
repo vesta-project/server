@@ -642,6 +642,7 @@ mod tests {
                 download_url: format!(
                     "https://cdn.modrinth.com/data/{project}/versions/{version}/{project}.jar"
                 ),
+                expected_size: None,
                 expected_hash: content::ExpectedHash::Sha512(hex::encode(sha2::Sha512::digest(
                     b"provider bytes",
                 ))),

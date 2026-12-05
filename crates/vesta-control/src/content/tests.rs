@@ -130,6 +130,7 @@ fn source(provider: Provider, bytes: &[u8]) -> ResolvedSource {
             Provider::Modrinth => ExpectedHash::Sha512(hex::encode(Sha512::digest(bytes))),
             Provider::Curseforge => ExpectedHash::Sha1(hex::encode(Sha1::digest(bytes))),
         },
+        expected_size: None,
     }
 }
 fn response(bytes: &[u8]) -> HttpResponse {
@@ -217,7 +218,7 @@ fn success_for_both_providers_has_exact_bytes_digest_and_one_audit() {
     }
 }
 #[test]
-fn hash_mismatch_never_stages_or_writes() {
+fn hash_mismatch_discards_staging_without_publishing() {
     let f = Fixture::new();
     assert_eq!(
         install(
@@ -229,25 +230,50 @@ fn hash_mismatch_never_stages_or_writes() {
         Err(ContentError::HashMismatch)
     );
     f.no_effect();
+    assert_eq!(
+        f.db.directory()
+            .pack_payloads()
+            .unwrap()
+            .list(10)
+            .unwrap()
+            .len(),
+        0
+    );
 }
 #[test]
-fn oversize_stream_and_declared_size_refuse() {
-    for declared in [false, true] {
+fn oversize_provider_and_http_lengths_refuse() {
+    for provider_declared in [false, true] {
         let f = Fixture::new();
+        let mut source = source(Provider::Modrinth, b"");
         let mut r = response(b"");
-        if declared {
-            r.content_length = Some(MAX_WRITE_BYTES as u64 + 1);
+        if provider_declared {
+            source.expected_size = Some(MAX_CONTENT_FILE_BYTES + 1);
         } else {
-            r.body = Box::new(io::repeat(0));
+            r.content_length = Some(MAX_CONTENT_FILE_BYTES + 1);
         }
+        let http = FakeHttp::new(vec![r]);
         assert_eq!(
-            install(
-                &f,
-                source(Provider::Modrinth, b""),
-                &FakeHttp::new(vec![r]),
-                &WritePrecondition::Absent
-            ),
+            install(&f, source, &http, &WritePrecondition::Absent),
             Err(ContentError::TooLarge)
+        );
+        assert_eq!(http.urls.borrow().is_empty(), provider_declared);
+        f.no_effect();
+    }
+}
+
+#[test]
+fn matching_hash_with_wrong_provider_size_refuses() {
+    let f = Fixture::new();
+    let mut source = source(Provider::Modrinth, b"verified");
+    source.expected_size = Some(10);
+    for content_length in [None, Some(8)] {
+        let http = FakeHttp::new(vec![HttpResponse {
+            content_length,
+            ..response(b"verified")
+        }]);
+        assert_eq!(
+            install(&f, source.clone(), &http, &WritePrecondition::Absent),
+            Err(ContentError::DownloadFailed)
         );
         f.no_effect();
     }
@@ -661,22 +687,19 @@ fn interrupted_reads_retry_without_changing_hash_or_size_cap() {
         assert_eq!(fs::read(f.game.join("mods/demo.jar")).unwrap(), bytes);
         assert_eq!(f.audits(), 1);
     }
-    let f = Fixture::new();
-    let mut r = response(b"");
-    r.body = Box::new(Interrupting {
+    let source = source(Provider::Modrinth, b"");
+    let hash = &source.expected_hash;
+    let limit = 64 * 1024;
+    let reader = Interrupting {
         reader: Box::new(io::repeat(0)),
         interrupted: false,
-    });
+    };
+    let mut output = Vec::new();
     assert_eq!(
-        install(
-            &f,
-            source(Provider::Modrinth, b""),
-            &FakeHttp::new(vec![r]),
-            &WritePrecondition::Absent
-        ),
+        verified_copy(reader, hash, &mut output, Some(limit)),
         Err(ContentError::TooLarge)
     );
-    f.no_effect();
+    assert_eq!(output.len() as u64, limit);
 }
 
 #[test]
@@ -953,6 +976,79 @@ fn until_content(mut predicate: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn large_provider_install_queues_on_disk_and_publishes_on_restart() {
+    use crate::operations::LocalAction;
+
+    let f = Fixture::new();
+    fs::write(f.game.join("content-inert"), b"owned-content-fixture").unwrap();
+    let mut runtime = content_runtime(&f);
+    let handle = runtime.network_handle();
+    runtime.local_handle().request(LocalAction::Start).unwrap();
+    until_content(|| f.game.join("content-ready").exists());
+
+    let size = 18 * 1024 * 1024;
+    let mut sha512 = Sha512::new();
+    let mut sha256 = Sha256::new();
+    let block = [0x5a; 64 * 1024];
+    for _ in 0..size / block.len() as u64 {
+        sha512.update(block);
+        sha256.update(block);
+    }
+    let sha256 = hex::encode(sha256.finalize());
+    let client = FakeProvider {
+        source: ResolvedSource {
+            expected_hash: ExpectedHash::Sha512(hex::encode(sha512.finalize())),
+            expected_size: Some(size),
+            ..source(Provider::Modrinth, b"")
+        },
+        calls: Cell::new(0),
+    };
+    let http = FakeHttp::new(vec![HttpResponse {
+        content_length: Some(size),
+        body: Box::new(io::repeat(0x5a).take(size)),
+        ..response(b"")
+    }]);
+    let change = ContentInstaller::new(&f.files, &client, &http, &TrustedSourceRegistry::default())
+        .install_content(
+            &handle,
+            &f.owner,
+            "large-install",
+            &request(Provider::Modrinth),
+            ContentKind::Mod,
+            "mods",
+            None,
+        )
+        .unwrap();
+    assert_eq!(change.state, "pending");
+    let target = f.game.join("mods/demo.jar");
+    assert!(!target.exists());
+    let saved: (i64, String, i64) = f.db.read(|c| {
+        c.query_row(
+            "SELECT length(bytes),json_extract(change_json,'$.payload.sha256'),json_extract(change_json,'$.payload.size') FROM server_content_changes WHERE id=?",
+            [&change.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).map_err(Into::into)
+    }).unwrap();
+    assert_eq!(saved, (0, sha256.clone(), size as i64));
+
+    runtime
+        .local_handle()
+        .request(LocalAction::Restart)
+        .unwrap();
+    until_content(|| f.audits() == 1 && !f.db.directory().path().join("content-pending").exists());
+    let mut actual = Sha256::new();
+    assert_eq!(
+        io::copy(&mut fs::File::open(target).unwrap(), &mut actual).unwrap(),
+        size
+    );
+    assert_eq!(hex::encode(actual.finalize()), sha256);
+    runtime.local_handle().request(LocalAction::Stop).unwrap();
+    until_content(|| handle.game_snapshot().unwrap().generation.is_none());
+    runtime.shutdown(Duration::from_secs(5)).unwrap();
+}
+
 #[test]
 fn content_stages_while_running_applies_before_restart_and_cancels() {
     use crate::operations::LocalAction;
@@ -1051,6 +1147,8 @@ fn content_stopped_install_provenance_update_trash_and_rename() {
     let f = Fixture::new();
     let mut runtime = content_runtime(&f);
     let handle = runtime.network_handle();
+    let store = f.files.content_payload_store().unwrap();
+    let _lease = store.lease().unwrap();
     let provider = ContentProvider {
         provider: "modrinth".into(),
         project_id: "p".into(),
@@ -1058,7 +1156,7 @@ fn content_stopped_install_provenance_update_trash_and_rename() {
     };
     let install = f
         .files
-        .content_install_bytes(
+        .content_install_payload(
             &handle,
             &f.owner,
             "install",
@@ -1066,13 +1164,47 @@ fn content_stopped_install_provenance_update_trash_and_rename() {
             "mods/demo.jar".into(),
             None,
             provider.clone(),
-            b"one",
+            store.put(&mut b"one".as_slice()).unwrap(),
         )
         .unwrap();
     assert_eq!(install.state, "applied");
+    // Simulate the old receipt for the same install, after its BLOB was cleared.
+    f.db.write(|c| {
+        let raw: String = c.query_row(
+            "SELECT json_remove(change_json,'$.payload') FROM server_content_changes WHERE id=?",
+            [&install.id],
+            |r| r.get(0),
+        )?;
+        let mut hash = Sha256::new();
+        hash.update(raw.as_bytes());
+        hash.update(b"one");
+        c.execute(
+            "UPDATE server_content_changes SET change_json=?,request_hash=? WHERE id=?",
+            params![raw, hex::encode(hash.finalize()), install.id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let retry = |mut bytes: &[u8]| {
+        f.files.content_install_payload(
+            &handle,
+            &f.owner,
+            "install",
+            ContentKind::Mod,
+            "mods/demo.jar".into(),
+            None,
+            provider.clone(),
+            store.put(&mut bytes).unwrap(),
+        )
+    };
+    assert_eq!(retry(b"one").unwrap().id, install.id);
+    assert!(matches!(
+        retry(b"other"),
+        Err(FileError::IdempotencyConflict)
+    ));
     let hash = hex::encode(Sha256::digest(b"one"));
     f.files
-        .content_install_bytes(
+        .content_install_payload(
             &handle,
             &f.owner,
             "update",
@@ -1083,7 +1215,7 @@ fn content_stopped_install_provenance_update_trash_and_rename() {
                 version_id: "v2".into(),
                 ..provider
             },
-            b"two",
+            store.put(&mut b"two".as_slice()).unwrap(),
         )
         .unwrap();
     assert_eq!(fs::read(f.game.join("mods/demo.jar")).unwrap(), b"two");

@@ -3,7 +3,7 @@
 //! Requesters supply identifiers, never download locations, digests or paths. Provider
 //! clients and the catalogue registry are trusted server-side adapters, not request DTOs.
 //! Installs reuse `files.create` / `files.overwrite` (including canonical scopes), and
-//! `FileBrowser::write` owns the completion transaction, replacement trash and audit.
+//! The file journal owns same-volume publication, replacement trash and audit.
 //! The mods directory must already exist. No archive extraction or dependency install.
 mod http;
 mod model;
@@ -19,6 +19,7 @@ pub(crate) use provider::curseforge_document_source;
 use crate::{
     files::{FileBrowser, FileChange, FileError, MAX_WRITE_BYTES, RelativePath, WritePrecondition},
     identity::Subject,
+    packs::payload::{Payload, Store},
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha512};
@@ -35,6 +36,7 @@ use url::Url;
 pub type Result<T> = std::result::Result<T, ContentError>;
 const MAX_REDIRECTS: usize = 5;
 const MAX_URL_BYTES: usize = 8_192;
+pub const MAX_CONTENT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const REMOTE_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 static INSTALLS: InstallGate = InstallGate::new(2);
 // Pack jobs have their own configurable bounded pool. Keep interactive installs
@@ -165,6 +167,7 @@ pub struct ResolvedSource {
     pub filename: String,
     pub download_url: String,
     pub expected_hash: ExpectedHash,
+    pub expected_size: Option<u64>,
 }
 impl fmt::Debug for ResolvedSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -305,9 +308,15 @@ impl<'a> ContentInstaller<'a> {
                     .map_or(WritePrecondition::Absent, WritePrecondition::Matches),
             )
             .map_err(ContentError::File)?;
-        let bytes = self.download_source(&source, &mut url, Some(deadline))?;
+        let store = self
+            .files
+            .content_payload_store()
+            .map_err(ContentError::File)?;
+        let _cleanup = store.cleanup();
+        let _lease = store.lease().map_err(ContentError::File)?;
+        let payload = self.stage_source(&store, &source, &mut url, Some(deadline))?;
         self.files
-            .content_install_bytes(
+            .content_install_payload(
                 runtime,
                 subject,
                 key,
@@ -323,7 +332,7 @@ impl<'a> ContentInstaller<'a> {
                     project_id: project_id.clone(),
                     version_id: version_id.clone(),
                 },
-                &bytes,
+                payload,
             )
             .map_err(ContentError::File)
     }
@@ -346,6 +355,7 @@ impl<'a> ContentInstaller<'a> {
         request: &InstallRequest,
         precondition: &WritePrecondition,
     ) -> Result<FileChange> {
+        let _permit = InstallPermit::acquire()?;
         self.install_with_files(self.files, subject, request, precondition, None)
     }
     /// Remote requests are create-only, provider identifiers only. The provider
@@ -436,25 +446,42 @@ impl<'a> ContentInstaller<'a> {
         files
             .remote_content_authority(subject, &path)
             .map_err(ContentError::File)?;
-        let bytes = self.download_source(&source, &mut url, deadline)?;
+        let store = files.content_payload_store().map_err(ContentError::File)?;
+        let _cleanup = store.cleanup();
+        let _lease = store.lease().map_err(ContentError::File)?;
+        let payload = self.stage_source(&store, &source, &mut url, deadline)?;
         let _admission = files
             .remote_effect_admission()
             .map_err(ContentError::File)?;
         files
-            .write(subject, &path, precondition, &bytes)
+            .write_payload(subject, &path, precondition, &payload)
             .map_err(ContentError::File)
     }
-    fn download_source(
+    fn stage_source(
         &self,
+        store: &Store,
         source: &ResolvedSource,
         url: &mut Url,
         deadline: Option<Instant>,
-    ) -> Result<Vec<u8>> {
-        download_verified(source, self.http, url, deadline)
+    ) -> Result<Payload> {
+        let mut stage = store.stage().map_err(ContentError::File)?;
+        download_verified_into(
+            source,
+            self.http,
+            url,
+            deadline,
+            &mut stage,
+            Some(MAX_CONTENT_FILE_BYTES),
+        )?;
+        let payload = stage.finish().map_err(ContentError::File)?;
+        if let Some(deadline) = deadline {
+            deadline_check(deadline)?;
+        }
+        Ok(payload)
     }
 }
 
-/// Shared bounded provider download for protected pack staging and live content.
+/// Bounded in-memory provider download for callers that need the whole body.
 pub fn fetch_verified_source(
     source: &ResolvedSource,
     http: &dyn DownloadHttp,
@@ -488,7 +515,7 @@ fn download_verified(
     )?;
     Ok(bytes)
 }
-/// Pack workers wait within the same process-wide two-transfer budget.
+/// Pack workers use a separate process-wide pool from interactive installs.
 pub(crate) fn fetch_verified_source_into(
     source: &ResolvedSource,
     http: &dyn DownloadHttp,
@@ -508,6 +535,9 @@ fn download_verified_into(
     output: &mut dyn std::io::Write,
     maximum: Option<u64>,
 ) -> Result<()> {
+    if exceeds_limit(source.expected_size, maximum) {
+        return Err(ContentError::TooLarge);
+    }
     for redirects in 0..=MAX_REDIRECTS {
         // Never let the HTTP adapter follow redirects implicitly.
         validate_download_url(source.provider, url)?;
@@ -542,11 +572,13 @@ fn download_verified_into(
         {
             return Err(ContentError::DownloadFailed);
         }
-        if response
-            .content_length
-            .is_some_and(|length| maximum.is_some_and(|maximum| length > maximum))
-        {
+        if exceeds_limit(response.content_length, maximum) {
             return Err(ContentError::TooLarge);
+        }
+        if let (Some(expected), Some(declared)) = (source.expected_size, response.content_length)
+            && expected != declared
+        {
+            return Err(ContentError::DownloadFailed);
         }
         let body: Box<dyn Read> = match deadline {
             Some(d) => Box::new(DeadlineRead {
@@ -559,6 +591,7 @@ fn download_verified_into(
         if response
             .content_length
             .is_some_and(|length| length != count)
+            || source.expected_size.is_some_and(|length| length != count)
         {
             return Err(ContentError::DownloadFailed);
         }
@@ -568,6 +601,10 @@ fn download_verified_into(
         return Ok(());
     }
     Err(ContentError::TooManyRedirects)
+}
+
+fn exceeds_limit(size: Option<u64>, maximum: Option<u64>) -> bool {
+    matches!((size, maximum), (Some(size), Some(maximum)) if size > maximum)
 }
 
 fn validate_id(text: &str) -> Result<()> {

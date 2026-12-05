@@ -2637,6 +2637,7 @@ mod artifact_pin_tests {
             filename: "original.zip".into(),
             download_url: "https://cdn.modrinth.com/data/project/versions/version/original.zip"
                 .into(),
+            expected_size: None,
             expected_hash: content::ExpectedHash::Sha512("a".repeat(128)),
         };
         assert_eq!(
@@ -2665,6 +2666,7 @@ mod artifact_pin_tests {
             provider: Provider::Modrinth,
             filename: "real.jar".into(),
             download_url: "https://cdn.modrinth.com/data/project/versions/version/real.jar".into(),
+            expected_size: None,
             expected_hash: content::ExpectedHash::Sha512("a".repeat(128)),
         };
         let pin = ArtifactPin {

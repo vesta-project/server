@@ -54,20 +54,22 @@ Incompatible kinds return `content_mods_unsupported` or
 software has no inferred family; the client pack loader is never used as evidence.
 The managed launch version supplies the target Minecraft version when available.
 Destination directories must exist; create them through the regular file API if
-necessary. Provider downloads retain the existing 16 MiB write cap, allowlisted
-CDNs, redirect restrictions, deadline and authoritative digest verification.
+necessary. Provider installs stream downloads up to 512 MiB per file and verify
+the provider digest and any declared size. CDN and redirect restrictions and the
+download deadline still apply. Publication uses a journaled stage beside the
+destination.
 
 Stopped games apply immediately under the shared stopped-process hold. Running,
-draining or uncertain games retain the desired operation and verified bytes in
-protected SQLite state. Inventory shows `pending: install|remove|update|enable|disable`.
+draining or uncertain games retain the desired operation in SQLite and verified
+payloads in protected disk storage. Inventory shows `pending: install|remove|update|enable|disable`.
 Nothing is restarted automatically. Before the next agent-driven start/restart,
 the sole process owner applies pending changes in order. A protected durable marker
 prevents the separate supervisor from launching autonomously while changes remain.
 Its scheduled crash restart stays pending until explicit start/restart reconciles
 the queue; agent disconnection does not bypass the barrier.
 
-The queue is limited to 128 pending entries / 128 MiB of staged bytes, and 10,000
-retained idempotency records. Application rechecks the original principal/device's
+The queue allows up to 512 MiB of staged interactive content per server and retains
+up to 10,000 interactive change records for idempotency. Application rechecks the original principal/device's
 current authority and original file validator. Failed/conflicting/revoked changes
 stay visible with a fixed `pending_error` and block start until resolved or cancelled.
 An interrupted successful file mutation reuses its existing file-journal receipt.

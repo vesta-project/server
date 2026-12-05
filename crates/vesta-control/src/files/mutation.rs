@@ -306,7 +306,7 @@ impl FileBrowser {
         )
     }
 
-    pub(crate) fn write_pack_payload(
+    pub(crate) fn write_payload(
         &self,
         subject: &Subject,
         path: &RelativePath,
@@ -326,7 +326,7 @@ impl FileBrowser {
             payload.size,
             payload.sha256.clone(),
             None,
-            true,
+            self.pack_effect,
         )
     }
 
