@@ -24,6 +24,8 @@ pub const MAX_WAIT_MS: u32 = 300_000;
 pub enum Op {
     /// Identity, launch binding and current snapshot; no effect.
     Hello,
+    /// Version-aware hello. Legacy v1 peers still use the original Hello.
+    Status,
     /// Temporary responder controlled by the concrete game owner. A generation
     /// mismatch refuses configuration; returned source addresses are wake hints.
     Offline {
@@ -209,6 +211,8 @@ pub struct Health {
 pub struct Hello {
     /// Supervisor process ID, for diagnostics only; never authority.
     pub supervisor_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_version: Option<String>,
     pub launch_identity: String,
     /// Canonical state directory this supervisor serves.
     pub state: String,

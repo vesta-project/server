@@ -166,7 +166,7 @@ fn zip_entries(bytes: &[u8], cap: u64, legacy: bool) -> Result<BTreeMap<String, 
     let mut total = 0u64;
     for i in 0..zip.len() {
         let entry = zip.by_index(i).map_err(|_| InstallError::InvalidMetadata)?;
-        let name = entry.name().to_owned();
+        let name = entry.name().map_err(|_| InstallError::InvalidMetadata)?;
         if !names.insert(name.to_ascii_lowercase()) || entry.is_symlink() {
             return Err(InstallError::InvalidMetadata);
         }
@@ -187,6 +187,7 @@ fn zip_entries(bytes: &[u8], cap: u64, legacy: bool) -> Result<BTreeMap<String, 
             if entry.is_dir() {
                 continue;
             }
+            let name = name.into_owned();
             relative(&name)?;
             total = total
                 .checked_add(entry.size())

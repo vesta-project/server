@@ -682,3 +682,152 @@ fn backup_before_migration(
     // Leave even a failed reserved artifact in place rather than risk unlinking a raced replacement.
     Ok(())
 }
+
+/// Create a standalone, integrity-checked SQLite snapshot of `source` at `destination`.
+/// Safe to call while `source` is in WAL mode; finishes `destination` in DELETE mode so no
+/// companion WAL/SHM files are required for rollback.
+pub fn snapshot_sqlite_file(
+    source_path: &std::path::Path,
+    destination_path: &std::path::Path,
+) -> Result<()> {
+    let failure = || StateError::new("state_backup_failed");
+    if let Some(parent) = destination_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| failure())?;
+    }
+    let tmp = destination_path.with_extension("snapshot.tmp");
+    let _ = std::fs::remove_file(&tmp);
+
+    let source_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let source = Connection::open_with_flags(source_path, source_flags).map_err(|_| failure())?;
+    source
+        .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+        .map_err(|_| failure())?;
+
+    let dest_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut destination = Connection::open_with_flags(&tmp, dest_flags).map_err(|_| failure())?;
+    configure(&destination, false).map_err(|_| failure())?;
+    {
+        let backup = Backup::new(&source, &mut destination).map_err(|_| failure())?;
+        let started = Instant::now();
+        loop {
+            match backup.step(-1).map_err(|_| failure())? {
+                StepResult::Done => break,
+                StepResult::Busy | StepResult::Locked
+                    if started.elapsed() < Duration::from_millis(BUSY_TIMEOUT_MS) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    drop(backup);
+                    drop(destination);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(failure());
+                }
+            }
+        }
+    }
+    let mode: String = destination
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .map_err(|_| failure())?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failure());
+    }
+    check_integrity(&destination).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        failure()
+    })?;
+    if let Err((remaining, _)) = destination.close() {
+        drop(remaining);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failure());
+    }
+    let _ = source.close();
+    for companion in directory::database_paths(&tmp).into_iter().skip(1) {
+        let _ = std::fs::remove_file(&companion);
+    }
+    let published = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| crate::persist_rename(&tmp, destination_path));
+    published.map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        failure()
+    })?;
+    Ok(())
+}
+
+/// Restore a previously created standalone SQLite `snapshot_path` over `target_path`.
+/// Call only while no active writer holds `target_path` open; removes stale `-wal`/`-shm`
+/// companion files so failed candidate writes cannot replay over the restored snapshot.
+pub fn restore_sqlite_snapshot(
+    snapshot_path: &std::path::Path,
+    target_path: &std::path::Path,
+) -> Result<()> {
+    let failure = || StateError::new("state_restore_failed");
+    let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let check = Connection::open_with_flags(snapshot_path, ro_flags).map_err(|_| failure())?;
+    check_integrity(&check).map_err(|_| failure())?;
+    let _ = check.close();
+
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| failure())?;
+    }
+    let tmp = target_path.with_extension(format!("restore-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut temporary = options.open(&tmp).map_err(|_| failure())?;
+    let prepared = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, fchown};
+            let original = std::fs::symlink_metadata(target_path)?;
+            if !original.is_file() {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let created = temporary.metadata()?;
+            if original.uid() != created.uid() || original.gid() != created.gid() {
+                fchown(&temporary, Some(original.uid()), Some(original.gid()))?;
+            }
+            temporary.set_permissions(original.permissions())?;
+        }
+        std::io::copy(&mut std::fs::File::open(snapshot_path)?, &mut temporary)?;
+        temporary.sync_all()
+    })();
+    drop(temporary);
+    if prepared.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failure());
+    }
+    for companion in directory::database_paths(target_path).into_iter().skip(1) {
+        match std::fs::remove_file(&companion) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(failure());
+            }
+        }
+    }
+    crate::persist_rename(&tmp, target_path).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        failure()
+    })?;
+    let verify = Connection::open_with_flags(target_path, ro_flags).map_err(|_| failure())?;
+    check_integrity(&verify).map_err(|_| failure())?;
+    let _ = verify.close();
+    Ok(())
+}

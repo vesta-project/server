@@ -177,6 +177,7 @@ impl CreateInstaller for FakeInstaller {
             let servers = request.server_dir.parent().unwrap().to_path_buf();
             let java = servers.join(".unused-java-cache");
             let result = vesta_control::machine::creates::LiveCreateInstaller::new(java, servers)
+                .with_supervisor(vesta_control::worker::open_test_supervisor)
                 .install_pack(request, progress);
             if result.is_ok() {
                 self.pack_installs

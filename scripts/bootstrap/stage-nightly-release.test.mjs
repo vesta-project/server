@@ -28,7 +28,7 @@ function executable(target, index) {
   return bytes;
 }
 
-async function fixture(t, target, installerOnly = false) {
+async function fixture(t, target, installerOnly = false, withUpdater = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'vesta-stage-nightly-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const packageDir = path.join(root, 'package');
@@ -36,7 +36,9 @@ async function fixture(t, target, installerOnly = false) {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const publicRaw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
   const files = [];
-  for (const [index, name] of (installerOnly ? targetFiles[target].slice(0,1) : targetFiles[target]).entries()) {
+  const names = installerOnly ? targetFiles[target].slice(0, 1) : [...targetFiles[target]];
+  if (withUpdater) names.push(target.startsWith('windows-') ? 'vesta-updater.exe' : 'vesta-updater');
+  for (const [index, name] of names.entries()) {
     const bytes = executable(target, index);
     await writeFile(path.join(packageDir, name), bytes);
     files.push({ name, sha256: hash(bytes), size: bytes.length });
@@ -72,7 +74,7 @@ test('independent installer publication verifies all target identities and rejec
     const options = {packageDir:f.packageDir,target,version:f.version,publicKeyHex:f.publicKeyHex,siteRoot:f.siteRoot,product:'installer'};
     const destination = await stageNightlyRelease(options);
     assert.equal((await readdir(destination)).length,6);
-    await assert.rejects(stageNightlyRelease({...options,product:'server'}),/file set|Manifest/);
+    await assert.rejects(stageNightlyRelease({...options,product:'server'}),/Missing required binary/);
     const changed = await readFile(path.join(f.packageDir,'bootstrap.txt'));
     changed[0] ^= 1;
     await writeFile(path.join(f.packageDir,'bootstrap.txt'),changed);
@@ -82,7 +84,7 @@ test('independent installer publication verifies all target identities and rejec
 });
 
 test('publisher verifies and retains signed update descriptors and rejects tampering',async t=>{
-  const f=await fixture(t,'linux-x86_64');
+  const f=await fixture(t,'linux-x86_64',false,true);
   const now=Date.now();const m={schema:1,purpose:'vesta-update-release-v1',channel:'nightly',sequence:2,version:tag,target:f.target,manifest_sha256:f.manifestHash,issued_at_ms:now,expires_at_ms:now+86400000};
   const bytes=Buffer.from(JSON.stringify(m));
   await writeFile(path.join(f.packageDir,'update.json'),bytes);
@@ -90,6 +92,16 @@ test('publisher verifies and retains signed update descriptors and rejects tampe
   const options={packageDir:f.packageDir,target:f.target,version:tag,publicKeyHex:f.publicKeyHex,siteRoot:f.siteRoot};
   const destination=await stageNightlyRelease(options);
   assert.deepEqual(await readFile(path.join(destination,'update.json')),bytes);
+  const coordinator = path.join(f.packageDir, 'vesta-updater');
+  const copied = path.join(destination, 'vesta-updater');
+  const original = await readFile(coordinator);
+  assert.deepEqual(await readFile(copied), original);
+  if (process.platform !== 'win32') assert.equal((await stat(copied)).mode & 0o777, 0o755);
+  const changed = Buffer.from(original);
+  changed[100] ^= 1;
+  await writeFile(coordinator, changed);
+  await assert.rejects(stageNightlyRelease({...options,siteRoot:path.join(f.root,'bad-coordinator')}), /Manifest hash or size mismatch: vesta-updater/);
+  await writeFile(coordinator, original);
   await writeFile(path.join(f.packageDir,'update.json'),Buffer.concat([bytes,Buffer.from(' ')]));
   await assert.rejects(stageNightlyRelease({...options,siteRoot:path.join(f.root,'other-site')}),/Update metadata signature/);
 });

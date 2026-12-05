@@ -33,12 +33,11 @@ fn dispatch_inner(
         Ok(host) => host,
         Err(e) => return crate::manage::management_error(e),
     };
-    dispatch_authorized(&host, request, None)
+    dispatch_authorized(&host, request)
 }
 fn dispatch_authorized(
     host: &vesta_control::host::NetworkHost,
     request: WorkerRequest<'_>,
-    server_name: Option<&str>,
 ) -> crate::Reply {
     use http::StatusCode;
     let suffix = request.path.trim_start_matches('/');
@@ -101,11 +100,7 @@ fn dispatch_authorized(
         range: request.range,
         if_range: request.if_range,
     };
-    if suffix == "motd/preview" {
-        crate::manage::presentation::dispatch_with_name(host, request, server_name)
-    } else {
-        crate::manage::dispatch(host, request)
-    }
+    crate::manage::dispatch(host, request)
 }
 
 /// Host-only projection; the registry/session checks precede this call.
@@ -113,7 +108,6 @@ pub(crate) fn dispatch_host(
     worker: &dyn ServerWorker,
     subject: ServerSubject,
     mut request: WorkerRequest<'_>,
-    server_name: &str,
     tls: std::sync::Arc<crate::tls::Material>,
     peer: std::net::IpAddr,
     downloads: std::sync::Arc<crate::Downloads<vesta_control::pack_access::RealtimeSession>>,
@@ -146,7 +140,7 @@ pub(crate) fn dispatch_host(
             )
         } else {
             request.path = suffix;
-            dispatch_authorized(&host, request, Some(server_name))
+            dispatch_authorized(&host, request)
         }
     } else if (path.starts_with("pack/") || path == "status") && *request.method == Method::GET {
         let mapped = if path == "status" {

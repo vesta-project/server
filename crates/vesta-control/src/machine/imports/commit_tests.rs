@@ -173,7 +173,12 @@ fn worker_is_created_and_start_conflicts_keep_the_copy() {
     let (_, accepted) = registered(&f, "fabric");
     let worker = f
         .jobs
-        .create_worker(accepted.server_id, Arc::new(SystemClock))
+        .open_worker(
+            accepted.server_id,
+            Arc::new(SystemClock),
+            true,
+            crate::worker::open_test_supervisor,
+        )
         .unwrap();
     let handle = worker.handle();
     // Bind conflict at start: resolvable error, copy and registration retained.

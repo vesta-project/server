@@ -163,6 +163,15 @@ pub enum WorkerShutdown {
     Complete,
     TimedOut(Box<Worker>),
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSupervisionInfo {
+    pub server_id: Uuid,
+    pub generation_id: Option<String>,
+    pub supervisor_version: Option<String>,
+    pub supervisor_update_pending: bool,
+    pub state_db_path: Option<std::path::PathBuf>,
+}
+
 /// Stable seam for future authenticated IPC. Subjects and policy are data only;
 /// the returned facade is the temporary in-process dispatch adapter.
 pub trait ServerWorker: Send + Sync {
@@ -178,12 +187,18 @@ pub trait ServerWorker: Send + Sync {
     fn observed_state(&self) -> Option<crate::machine::registry::ServerState> {
         None
     }
+    fn live_supervision(&self) -> Option<LiveSupervisionInfo> {
+        None
+    }
     /// Host-side observation: the quoted SHA-256 ETag of the server's branding
     /// icon, `None` when there is none or the worker cannot report it.
     fn icon_etag(&self) -> Option<String> {
         None
     }
     fn game_icon_etag(&self) -> Option<String> {
+        None
+    }
+    fn branding_name(&self) -> Option<String> {
         None
     }
     fn icon_source(&self) -> crate::identity::management::permissions::branding::IconSource {
@@ -196,6 +211,10 @@ pub trait ServerWorker: Send + Sync {
         Default::default()
     }
 }
+/// Open a separate process owner from a trusted, managed configuration.
+pub type SupervisorOpener =
+    fn(&HostConfiguration) -> vesta_supervisor::Result<vesta_supervisor::RemoteProcess>;
+
 impl Worker {
     pub fn open(
         config: HostConfiguration,
@@ -292,13 +311,21 @@ impl Worker {
             {
                 Ok(None)
             }
-            Some(entry) => {
-                Self::open(config, clock, supervisor, host_id, entry.server_id).map(Some)
-            }
+            Some(entry) => Self::open(
+                config.with_registry_name(entry.name.clone()),
+                clock,
+                supervisor,
+                host_id,
+                entry.server_id,
+            )
+            .map(Some),
         }
     }
     pub fn handle(&self) -> WorkerHandle {
         self.handle.clone()
+    }
+    pub fn set_update_barrier(&self, barrier: Arc<crate::machine::UpdateBarrier>) {
+        self.host.set_update_barrier(barrier);
     }
     pub(crate) fn recover_removal_fence(&self, generation: u64) -> vesta_state::Result<()> {
         crate::identity::worker_policy::recover_removal_fence(
@@ -336,6 +363,22 @@ impl Worker {
     pub fn request_system_shutdown(&self) -> Result<(), HostError> {
         self.host.request_system_shutdown()
     }
+    pub fn request_detach(&self) {
+        self.host.request_detach();
+    }
+    pub fn advance_detach(&self) {
+        self.host.advance_detach();
+    }
+    pub fn shutdown_detached(self, timeout: Duration) -> Result<WorkerShutdown, HostError> {
+        let Self { host, handle } = self;
+        match host.shutdown_detached(timeout)? {
+            HostShutdown::Complete => Ok(WorkerShutdown::Complete),
+            HostShutdown::TimedOut(host) => Ok(WorkerShutdown::TimedOut(Box::new(Self {
+                host: *host,
+                handle,
+            }))),
+        }
+    }
     pub fn advance_system_shutdown(&self) -> bool {
         self.host.advance_system_shutdown()
     }
@@ -361,6 +404,9 @@ impl Worker {
     }
 }
 impl ServerWorker for WorkerHandle {
+    fn branding_name(&self) -> Option<String> {
+        crate::identity::management::permissions::branding::stored_name(self.network.database())
+    }
     fn startup_report(&self) -> Option<crate::machine::startup::StartupReport> {
         self.network.sleep().startup_report().ok().flatten()
     }
@@ -409,6 +455,30 @@ impl ServerWorker for WorkerHandle {
             Readiness::Starting => ServerState::Starting,
             Readiness::Ready => ServerState::Online,
             Readiness::Degraded(_) => ServerState::Failed,
+        })
+    }
+    fn live_supervision(&self) -> Option<LiveSupervisionInfo> {
+        let rt = self.network.runtime();
+        let generation_id = rt
+            .game_snapshot()
+            .ok()
+            .and_then(|s| s.generation)
+            .map(|g| g.to_hex());
+        let supervisor_version = rt.supervisor_version().ok().flatten();
+        let supervisor_update_pending = rt.supervisor_update_pending().unwrap_or(false);
+        let state_db_path = Some(
+            self.network
+                .database()
+                .directory()
+                .database_file()
+                .to_path_buf(),
+        );
+        Some(LiveSupervisionInfo {
+            server_id: self.server_id,
+            generation_id,
+            supervisor_version,
+            supervisor_update_pending,
+            state_db_path,
         })
     }
     fn sync_policy(&self, policy: WorkerPolicy) -> Result<(), ManagementError> {
@@ -515,5 +585,69 @@ impl TrustedAuthorization {
             return Err(ManagementError::Forbidden);
         }
         Ok(subject)
+    }
+}
+
+/// Tests in dependent crates have no Agent binary. Run the same supervisor IPC
+/// against their disposable state, with an independently driven listener.
+#[cfg(any(test, feature = "test-support"))]
+pub fn open_test_supervisor(
+    config: &HostConfiguration,
+) -> vesta_supervisor::Result<vesta_supervisor::RemoteProcess> {
+    let launch = crate::host::supervised_launch(config).map_err(|error| error.code())?;
+    launch
+        .state
+        .prepare()
+        .map_err(|_| "supervisor_state_unavailable")?;
+    let client = Arc::new(vesta_supervisor::SupervisorClient::new(&launch.state)?);
+    let hello = match vesta_supervisor::probe(&client)? {
+        Some(hello) => hello,
+        None => spawn_test_supervisor(config, &client)?,
+    };
+    let mut remote =
+        vesta_supervisor::RemoteProcess::attach_status(client, launch.identity, hello)?;
+    let config = config.clone();
+    remote.manage_lifetime(move |client| spawn_test_supervisor(&config, client));
+    Ok(remote)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn spawn_test_supervisor(
+    config: &HostConfiguration,
+    client: &vesta_supervisor::SupervisorClient,
+) -> vesta_supervisor::Result<vesta_supervisor::wire::Hello> {
+    let launch = crate::host::supervised_launch(config).map_err(|error| error.code())?;
+    let config = vesta_supervisor::SupervisorConfig {
+        state: launch.state,
+        launch: launch.spec,
+        launch_identity: launch.identity,
+        restart: launch.restart,
+    };
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(vesta_supervisor::run_with_shutdown(
+                config,
+                std::future::pending(),
+            ))
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(hello) = vesta_supervisor::probe(client)? {
+            return Ok(hello);
+        }
+        if thread.is_finished() {
+            return Err(thread
+                .join()
+                .unwrap()
+                .err()
+                .unwrap_or("supervisor_exited_during_start"));
+        }
+        if std::time::Instant::now() >= until {
+            return Err("supervisor_start_timed_out");
+        }
     }
 }

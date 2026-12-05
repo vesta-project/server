@@ -286,7 +286,7 @@ mode='disabled'
             "Fixture".into(),
             Arc::new(FolderBrowser::new(vec![], vec![base.join("host")]).unwrap()),
         )
-        .with_configured_worker(server, move |id, boot| {
+        .with_configured_worker(server, None, move |id, boot| {
             assert!(boot);
             starts.fetch_add(1, Ordering::SeqCst);
             let config = HostConfiguration::parse_toml(

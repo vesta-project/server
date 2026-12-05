@@ -234,6 +234,9 @@ pub enum BackupEvent {
     },
 }
 
+pub type SupervisorAvailability =
+    Box<dyn Fn() -> std::result::Result<(), &'static str> + Send + Sync>;
+
 /// Facts the service needs from the rest of the host, supplied by composition.
 pub struct Environment {
     /// Affirmative lifecycle facts: `Ok(None)` only when the game is known stopped
@@ -242,6 +245,8 @@ pub struct Environment {
         Box<dyn Fn() -> std::result::Result<Option<GenerationId>, &'static str> + Send + Sync>,
     /// Present only in separate-supervision mode; online backups require it.
     pub supervisor: Option<vesta_supervisor::SupervisorClient>,
+    /// Reopen a supervisor released by Stop before taking a maintenance hold.
+    pub ensure_supervisor: Option<SupervisorAvailability>,
     /// The runtime's start gate, blocked while a stopped backup reads.
     pub start_gate: StartGate,
     pub events: Box<dyn Fn(BackupEvent) + Send + Sync>,
@@ -270,6 +275,7 @@ struct Inner {
     recovery: Mutex<Option<crate::operations::StartBlock>>,
     /// `env.protected` relative to the game directory.
     protected: Vec<String>,
+    update_barrier: std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>,
 }
 
 pub struct Backups {
@@ -474,6 +480,7 @@ impl Backups {
             wake: (Mutex::new(false), Condvar::new()),
             recovery: Mutex::new(None),
             protected,
+            update_barrier: std::sync::OnceLock::new(),
         });
         // Before the worker or any caller can start the game.
         inner.refresh_recovery();
@@ -488,6 +495,10 @@ impl Backups {
             inner,
             worker: Some(worker),
         })
+    }
+
+    pub fn set_update_barrier(&self, barrier: Arc<crate::machine::UpdateBarrier>) {
+        let _ = self.inner.update_barrier.set(barrier);
     }
 
     /// host.toml's backup settings (repository, restore root and initial policy).
@@ -828,8 +839,32 @@ impl Inner {
         let mut checked_at = std::time::Instant::now();
         let mut cursor = 0usize;
         while !self.stopping.load(Ordering::Acquire) {
+            if self
+                .update_barrier
+                .get()
+                .is_some_and(|barrier| barrier.is_fenced())
+            {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let work_guard = if let Some(barrier) = self.update_barrier.get() {
+                match barrier.try_enter_work(
+                    crate::machine::WorkKind::Backup,
+                    uuid::Uuid::parse_str(self.db.server_id()).ok(),
+                    "Server backup job",
+                ) {
+                    Ok(guard) => Some(guard),
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             match self.claim() {
                 Ok(Some(job)) => {
+                    let _guard = work_guard;
                     let outcome = self.execute(&job);
                     // Never advance past an uncommitted outcome: the backup is not rerun.
                     let mut delay = Duration::from_millis(200);
@@ -845,6 +880,7 @@ impl Inner {
                     }
                 }
                 Ok(None) | Err(_) => {
+                    drop(work_guard);
                     if checked_at.elapsed() >= Duration::from_secs(3600) {
                         checked_at = std::time::Instant::now();
                         let profiles = self.policy().profiles.clone();
@@ -1058,6 +1094,9 @@ impl Inner {
         let block = self.env.start_gate.block();
         let hold = match &self.env.supervisor {
             Some(client) => {
+                if let Some(ensure) = &self.env.ensure_supervisor {
+                    ensure().map_err(|_| "backup_requires_stopped_server")?;
+                }
                 let token = vesta_supervisor::save::hold(client, LEASE)
                     .map_err(|_| "backup_requires_stopped_server")?;
                 let renew_token = token.clone();

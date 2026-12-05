@@ -896,11 +896,21 @@ fn two_servers_reserve_distinct_ports_and_shared_memory() {
     f.reopen();
     let first_worker = f
         .jobs
-        .create_worker(a.server_id, Arc::new(SystemClock))
+        .open_worker(
+            a.server_id,
+            Arc::new(SystemClock),
+            true,
+            crate::worker::open_test_supervisor,
+        )
         .unwrap();
     let second_worker = f
         .jobs
-        .create_worker(b.server_id, Arc::new(SystemClock))
+        .open_worker(
+            b.server_id,
+            Arc::new(SystemClock),
+            true,
+            crate::worker::open_test_supervisor,
+        )
         .unwrap();
     assert_ne!(
         first_worker.handle().server_id(),

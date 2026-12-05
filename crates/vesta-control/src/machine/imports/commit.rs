@@ -248,6 +248,7 @@ impl ImportJobs {
                      "minecraft-version": review.detected.minecraft_version.clone().unwrap_or_default()},
             "pack-access": {"mode": "minecraft"},
             "listener": {"mode": "disabled"},
+            "process": {"supervision": "separate"},
         });
         let host_toml = crate::onboarding::provisioning::host_document_toml(value, &dir)
             .map_err(|_| JobError("configure_failed"))?;
@@ -338,17 +339,13 @@ impl ImportJobs {
         Ok(())
     }
 
-    /// Build the registered server's worker through the H05 composition entry
-    /// point. The caller (host lifecycle) owns the returned worker.
-    pub fn create_worker(&self, server_id: Uuid, clock: Arc<dyn Clock>) -> JobResult<Worker> {
-        self.open_worker(server_id, clock, true)
-    }
-
+    /// Open the registered server against its separate supervisor.
     pub fn open_worker(
         &self,
         server_id: Uuid,
         clock: Arc<dyn Clock>,
         boot: bool,
+        open_supervisor: crate::worker::SupervisorOpener,
     ) -> JobResult<Worker> {
         let entry = self
             .0
@@ -360,9 +357,9 @@ impl ImportJobs {
             return Err(JobError("server_disabled"));
         }
         let dir = self.server_dir(server_id);
-        let text = fs::read(dir.join("host.toml")).map_err(|_| JobError::NOT_FOUND)?;
-        let config = HostConfiguration::parse_toml(&text, &dir, Path::new("host.toml"))
-            .map_err(|_| JobError("configure_failed"))?;
+        let config = HostConfiguration::load_managed_file(&dir.join("host.toml"), &dir)
+            .map_err(|_| JobError("configure_failed"))?
+            .with_registry_name(entry.name);
         let snapshot = self.0.host.snapshot()?;
         use crate::machine::startup::StartupMode;
         let pending_removal = crate::machine::removed::has_pending(&self.0.host, server_id)?;
@@ -374,11 +371,12 @@ impl ImportJobs {
         } else {
             StartupMode::Deferred
         };
+        let remote = open_supervisor(&config).map_err(JobError)?;
         if pending_removal {
             let worker = Worker::open_with_startup(
                 config,
                 clock,
-                None,
+                Some(remote),
                 snapshot.host_id,
                 server_id,
                 startup,
@@ -390,7 +388,7 @@ impl ImportJobs {
             return Ok(worker);
         }
         let policy = self.0.host.worker_policy(server_id)?;
-        Worker::open_with_policy(config, clock, None, policy, startup)
+        Worker::open_with_policy(config, clock, Some(remote), policy, startup)
             .map_err(|_| JobError("worker_unavailable"))
     }
 

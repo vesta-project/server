@@ -13,32 +13,86 @@ pub struct Attached {
 }
 
 pub fn attach(config: &HostConfiguration, source: &Path, base: &Path) -> Result<Attached> {
+    attach_inner(config, source, base, false)
+}
+
+pub fn open_managed(config: &HostConfiguration) -> Result<RemoteProcess> {
+    let mut attached = attach_inner(config, config.source(), config.base(), true)?;
+    let (source, base) = (config.source().to_owned(), config.base().to_owned());
+    attached
+        .remote
+        .manage_lifetime(move |client| spawn(client, &source, &base, true));
+    Ok(attached.remote)
+}
+
+/// Prove the running generation without spawning, reconfiguring or releasing a supervisor.
+pub fn observe_managed(config: &HostConfiguration) -> Result<Option<wire::Hello>> {
+    let launch = supervised_launch(config).map_err(|error| error.code())?;
+    let client = SupervisorClient::new(&launch.state)?;
+    let Some(hello) = vesta_supervisor::probe(&client)? else {
+        return Ok(None);
+    };
+    if hello.state != launch.state.path().to_string_lossy()
+        || hello.launch_identity != launch.identity
+    {
+        return Err("host_supervisor_binding_mismatch");
+    }
+    wire::snapshot_from_wire(&hello.snapshot)?;
+    Ok(Some(hello))
+}
+
+fn spawn(
+    client: &SupervisorClient,
+    source: &Path,
+    base: &Path,
+    managed: bool,
+) -> Result<wire::Hello> {
+    let executable = std::env::current_exe()
+        .map_err(|_| "supervisor_executable_unavailable")?
+        .with_file_name(format!("vesta-supervisor{}", std::env::consts::EXE_SUFFIX));
+    let mut args = vec![
+        OsStr::new("--host"),
+        source.as_os_str(),
+        OsStr::new("--base"),
+        base.as_os_str(),
+    ];
+    if managed {
+        args.insert(0, OsStr::new("--managed"));
+    }
+    let (mut child, hello) = vesta_supervisor::spawn_detached(
+        client,
+        &executable,
+        &args,
+        vesta_supervisor::Containment::RequireIndependent,
+    )?;
+    // Reap an exited supervisor while this Agent stays up. Agent exit ends
+    // the waiter without affecting the supervisor or its game.
+    let _ = std::thread::Builder::new()
+        .name("vesta-supervisor-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(hello)
+}
+
+fn attach_inner(
+    config: &HostConfiguration,
+    source: &Path,
+    base: &Path,
+    managed: bool,
+) -> Result<Attached> {
     let launch = supervised_launch(config).map_err(|e| e.code())?;
     launch
         .state
         .prepare()
         .map_err(|_| "supervisor_state_unavailable")?;
     let client = Arc::new(SupervisorClient::new(&launch.state)?);
-    if vesta_supervisor::probe(&client)?.is_none() {
-        let executable = std::env::current_exe()
-            .map_err(|_| "supervisor_executable_unavailable")?
-            .with_file_name(format!("vesta-supervisor{}", std::env::consts::EXE_SUFFIX));
-        // Dropping the child handle neither stops nor detaches more than it already is.
-        let (_child, _) = vesta_supervisor::spawn_detached(
-            &client,
-            &executable,
-            &[
-                OsStr::new("--host"),
-                source.as_os_str(),
-                OsStr::new("--base"),
-                base.as_os_str(),
-            ],
-            vesta_supervisor::Containment::RequireIndependent,
-        )?;
-    }
+    let hello = match vesta_supervisor::probe(&client)? {
+        Some(hello) => hello,
+        None => spawn(&client, source, base, managed)?,
+    };
     let mut identity = launch.identity;
-    if let Some(hello) = vesta_supervisor::probe(&client)?
-        && hello.launch_identity != identity
+    if hello.launch_identity != identity
         && hello.snapshot.generation.is_none()
         && hello.snapshot.phase == wire::WirePhase::Stopped
         && !hello.health.orphan_running
@@ -48,9 +102,9 @@ pub fn attach(config: &HostConfiguration, source: &Path, base: &Path) -> Result<
         && vesta_control::host::software_recovery_binding(config, &hello.launch_identity)
             .map_err(|e| e.code())?
     {
-        identity = hello.launch_identity;
+        identity = hello.launch_identity.clone();
     }
-    let remote = RemoteProcess::attach(client, identity)?;
+    let remote = RemoteProcess::attach_status(client, identity, hello)?;
     if remote.orphan_running() {
         // A game outlived an earlier supervisor: observable through its own logs only.
         eprintln!("supervisor_orphaned_game_running; degraded_no_stdin; start_refused");

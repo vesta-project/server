@@ -81,6 +81,42 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 )?
             };
             release.install(&stage, &mut |_, _, _| {})?;
+            if release.update_metadata_present()? {
+                use std::time::{SystemTime, UNIX_EPOCH};
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+                    .ok_or("Updater trust clock unavailable")?;
+                let metadata = release.verified_update_metadata(now)?;
+                let layout_root = stage.join("updater-layout");
+                let layout = vesta_update::ReleaseLayout::new(&layout_root);
+                let (manifest, signature) = release.signed_manifest()?;
+                layout.install_verified_files(&release.manifest, manifest, signature, &stage)?;
+                layout.set_current(&vesta_update::ReleasePointer {
+                    version: metadata.version,
+                    manifest_sha256: metadata.manifest_sha256,
+                    sequence: metadata.sequence,
+                    activated_at_ms: now,
+                })?;
+                let descriptor = stage.join("updater-trust.json");
+                let trust = vesta_update::UpdaterState {
+                    schema: 1,
+                    release_key: release.release_key().to_owned(),
+                    channel: metadata.channel,
+                    sequence_floor: metadata.sequence,
+                    last_seen_ms: now,
+                    last_outcome: None,
+                };
+                let bytes =
+                    serde_json::to_vec(&trust).map_err(|_| "Updater trust could not be encoded")?;
+                std::fs::write(&descriptor, bytes)
+                    .map_err(|_| "Updater trust could not be staged")?;
+                forwarded.push("--updater-trust-file".into());
+                forwarded.push(descriptor.to_string_lossy().into_owned());
+                forwarded.push("--updater-layout".into());
+                forwarded.push(layout_root.to_string_lossy().into_owned());
+            }
             stage.join("bin")
         };
         let status = Command::new("bash")
@@ -151,8 +187,8 @@ mod tests {
         for needle in [
             "User=vesta",
             "KillSignal=SIGTERM",
-            "KillMode=mixed",
-            "SendSIGKILL=yes",
+            "KillMode=process",
+            "SendSIGKILL=no",
             "TimeoutStopSec=90",
             "host /var/lib/vesta/host.toml",
             "WantedBy=multi-user.target",
@@ -190,7 +226,11 @@ mod tests {
     }
     #[test]
     fn linux_upgrade_stages_before_stopping_and_rolls_back_failed_swap() {
-        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+            process::Command,
+        };
 
         for failure in ["stage", "swap", "start", "none"] {
             let temp = tempfile::Builder::new()
@@ -206,6 +246,7 @@ mod tests {
                 ("/usr/local/bin", "bin"),
                 ("/etc/systemd/system", "units"),
                 ("/run/systemd/system", "systemd"),
+                ("/var/lib/vesta-updater", "updater-state"),
             ]
             .into_iter()
             .fold(SCRIPT.to_owned(), |script, (from, to)| {
@@ -220,6 +261,19 @@ mod tests {
                 executable(&format!("payload/{name}"), "new");
                 executable(&format!("lib/{name}"), "old");
             }
+            fs::create_dir_all(path.join("layout/releases/new")).unwrap();
+            executable("layout/releases/new/vesta-agent", "versioned new");
+            fs::write(path.join("layout/current.json"), "new pointer").unwrap();
+            symlink("releases/new", path.join("layout/current")).unwrap();
+            fs::create_dir_all(path.join("lib/releases/old")).unwrap();
+            executable("lib/releases/old/vesta-agent", "versioned old");
+            fs::write(path.join("lib/current.json"), "old pointer").unwrap();
+            symlink("releases/old", path.join("lib/current")).unwrap();
+            fs::write(path.join("descriptor.json"), "installer trust fixture").unwrap();
+            executable(
+                "payload/vesta-updater",
+                "#!/bin/bash\n[[ $1 == provision-trust && -f $3 ]]\n",
+            );
             fs::write(path.join("bin/vesta"), "old wrapper").unwrap();
             fs::write(path.join("units/vesta.service"), "old unit").unwrap();
             fs::write(
@@ -267,6 +321,10 @@ if [[ $FAILURE == start && $1 == start && $(cat "$TEST_ROOT/lib/vesta-agent") ==
                 .arg(path.join("payload"))
                 .arg("--root")
                 .arg(path.join("host"))
+                .arg("--updater-trust-file")
+                .arg(path.join("descriptor.json"))
+                .arg("--updater-layout")
+                .arg(path.join("layout"))
                 .env(
                     "PATH",
                     format!("{}:/usr/bin:/bin", path.join("mock").display()),
@@ -302,6 +360,26 @@ if [[ $FAILURE == start && $1 == start && $(cat "$TEST_ROOT/lib/vesta-agent") ==
                 fs::read_to_string(path.join("lib/vesta-agent")).unwrap(),
                 expected
             );
+            assert_eq!(
+                fs::read_to_string(path.join("lib/current.json")).unwrap(),
+                format!("{expected} pointer")
+            );
+            assert_eq!(
+                fs::read_to_string(path.join("lib/current/vesta-agent")).unwrap(),
+                format!("versioned {expected}")
+            );
+            if failure == "none" {
+                assert!(
+                    fs::read_to_string(path.join("units/vesta.service"))
+                        .unwrap()
+                        .contains(&format!(
+                            "ExecCondition=!{} check-agent-start --state-dir {}",
+                            path.join("lib/vesta-updater").display(),
+                            path.join("updater-state").display()
+                        ))
+                );
+                assert!(calls.contains("restart vesta-updater.socket"));
+            }
             if failure != "none" {
                 assert_eq!(fs::read_to_string(path.join("lib/vesta")).unwrap(), "old");
                 assert_eq!(

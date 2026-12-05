@@ -14,8 +14,7 @@ on:
 permissions:
   contents: read
 
-env:
-  CI_LAUNCHER_REVISION: 930f21dd465453e90af16548eee4db3d53828986
+# The launcher commit that provides vesta-sandbox is pinned in launcher-revision (read per job).
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -111,6 +110,11 @@ jobs:
         with:
           path: server
           persist-credentials: false
+
+      - &launcher-revision
+        name: Read pinned launcher revision
+        if: needs.scope.outputs.rust_scope != 'none'
+        run: echo "CI_LAUNCHER_REVISION=$(tr -d '[:space:]' < launcher-revision)" >> "$GITHUB_ENV"
 
       - &rust-launcher
         name: Checkout pinned shared sandbox source
@@ -270,6 +274,7 @@ jobs:
     defaults: *rust-defaults
     steps:
       - *rust-checkout
+      - *launcher-revision
       - *rust-launcher
       - *rust-toolchain
       - *rust-cache-profile
@@ -314,6 +319,8 @@ jobs:
 
       - name: Run serial Rust test shard
         env:
+          # Direct execution can and must exercise the real Windows breakaway path.
+          VESTA_REQUIRE_RESTART_E2E: "1"
           SHARD: ${{ matrix.shard }}
         run: |
           tar -xf target/ci-test-executables.tar

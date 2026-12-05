@@ -38,7 +38,7 @@ export async function stageNightlyRelease({ packageDir, target, version, publicK
   const presentNames = (await readdir(input)).sort();
   const hasUpdates=presentNames.includes('update.json')||presentNames.includes('update.sig');
   const hasBootstrap=presentNames.includes('bootstrap.txt')||presentNames.includes('bootstrap.sig');
-  const executableNames = installerOnly ? targetFiles[target].slice(0,1) : targetFiles[target];
+  const executableNames = await verifyBinaries(input, target, installerOnly);
   const manifestStem = installerOnly ? 'installer' : 'manifest';
   const expectedNames = installerOnly
     ? [...executableNames,'installer.json','installer.sig','installer.pub','bootstrap.txt','bootstrap.sig'].sort()
@@ -48,7 +48,6 @@ export async function stageNightlyRelease({ packageDir, target, version, publicK
     const info = await lstat(path.join(input, name));
     if (!info.isFile() || info.isSymbolicLink() || info.size === 0) throw new Error(`Package entry is not a non-empty regular file: ${name}`);
   }
-  await verifyBinaries(input, target, installerOnly);
 
   const manifestBytes = await readFile(path.join(input, `${manifestStem}.json`));
   const manifest = JSON.parse(manifestBytes);
@@ -125,7 +124,7 @@ export async function stageNightlyRelease({ packageDir, target, version, publicK
     for (const name of expectedNames) {
       const destination = path.join(destinationRoot, name);
       await copyFile(path.join(input, name), destination, fsConstants.COPYFILE_EXCL);
-      if (target.startsWith('linux-') && targetFiles[target].includes(name)) await chmod(destination, 0o755);
+      if (target.startsWith('linux-') && executableNames.includes(name)) await chmod(destination, 0o755);
     }
   } catch (error) {
     const { rm } = await import('node:fs/promises');

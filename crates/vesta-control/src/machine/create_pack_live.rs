@@ -29,15 +29,16 @@ use std::{
 pub(super) fn install(
     request: &PackInstallRequest<'_>,
     progress: &dyn CreateProgress,
+    open_supervisor: crate::worker::SupervisorOpener,
 ) -> Result<(), &'static str> {
     let dir = request.server_dir;
-    let text = std::fs::read(dir.join("host.toml")).map_err(|_| "install_failed")?;
-    let config = HostConfiguration::parse_toml(&text, dir, Path::new("host.toml"))
+    let config = HostConfiguration::load_managed_file(&dir.join("host.toml"), dir)
         .map_err(|_| "install_failed")?;
+    let remote = open_supervisor(&config)?;
     let worker = Worker::open_with_startup(
         config,
         Arc::new(vesta_state::SystemClock),
-        None,
+        Some(remote),
         request.host_id,
         request.server_id,
         crate::machine::startup::StartupMode::Deferred,

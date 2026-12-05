@@ -238,7 +238,7 @@ pub fn run(
                 && item
                     .id
                     .and_then(|id| removed.get(&id))
-                    .is_some_and(|record| record.name != *name)
+                    .is_some_and(|record| record.display_name(&root) != *name)
             {
                 return Ok(Err(JobError("confirm_name_mismatch")));
             }

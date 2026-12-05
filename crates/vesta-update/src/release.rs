@@ -58,7 +58,7 @@ pub struct Release {
     manifest_signature: Vec<u8>,
 }
 
-pub(crate) fn update_bytes(source: &crate::UpdateSource) -> Result<(Vec<u8>, Vec<u8>), String> {
+pub fn update_bytes(source: &crate::UpdateSource) -> Result<(Vec<u8>, Vec<u8>), String> {
     let prefix = source.asset_prefix.as_deref().unwrap_or("");
     if !matches!(
         prefix,
@@ -230,7 +230,7 @@ pub(crate) fn verify_manifest_bytes(
 }
 
 impl Release {
-    pub(crate) fn signed_manifest(&self) -> Result<(&[u8], &[u8]), String> {
+    pub fn signed_manifest(&self) -> Result<(&[u8], &[u8]), String> {
         self.ensure_intact()?;
         Ok((&self.signed_manifest, &self.manifest_signature))
     }
@@ -408,12 +408,19 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         "vesta-agent.exe",
         "vesta-supervisor.exe",
         "vesta.exe",
+        "vesta-updater.exe",
     ];
     #[cfg(not(target_os = "windows"))]
-    let expected = ["vesta-setup", "vesta-agent", "vesta-supervisor", "vesta"];
-    // Existing signed three-component bundles remain valid; new bundles may
-    // add only the exact short CLI executable, covered by the same signature.
-    if !matches!(manifest.files.len(), 3 | 4)
+    let expected = [
+        "vesta-setup",
+        "vesta-agent",
+        "vesta-supervisor",
+        "vesta",
+        "vesta-updater",
+    ];
+    // Existing signed three- and four-component bundles remain valid; new bundles may
+    // add the exact `vesta-updater` executable, covered by the same signature.
+    if !matches!(manifest.files.len(), 3..=5)
         || manifest
             .files
             .iter()

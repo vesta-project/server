@@ -90,6 +90,7 @@ struct Inner {
     queue: Mutex<Queue>,
     wake: Condvar,
     cancel: AtomicBool,
+    update_barrier: std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>,
     #[cfg(test)]
     completion_probe: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
@@ -157,6 +158,7 @@ impl SoftwareService {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
             cancel: AtomicBool::new(false),
+            update_barrier: std::sync::OnceLock::new(),
             #[cfg(test)]
             completion_probe: Mutex::new(None),
         });
@@ -173,6 +175,10 @@ impl SoftwareService {
             worker: Some(worker),
         })
     }
+    pub fn set_update_barrier(&self, barrier: Arc<crate::machine::UpdateBarrier>) {
+        let _ = self.inner.update_barrier.set(barrier);
+    }
+
     /// Close admission and request cancellation at installer safe boundaries.
     /// Activation already in progress retains its normal transaction/recovery path.
     pub fn request_shutdown(&self) {

@@ -9,7 +9,7 @@ impl FileBrowser {
         let _stream = self.open_stream(subject, path)?;
         let checked = self.root.resolve(Some(path))?;
         let file = native::open_regular(&checked.path)?;
-        let mut zip = zip::ZipArchive::new(file).map_err(|_| FileError::Corrupt)?;
+        let mut zip = crate::zip_archive::open(file).map_err(|_| FileError::Corrupt)?;
         if zip.len() > 4096 {
             return Err(FileError::TooLarge);
         }

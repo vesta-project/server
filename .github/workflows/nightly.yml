@@ -113,11 +113,13 @@ jobs:
         with:
           path: server
           persist-credentials: false
+      - name: Read pinned launcher revision
+        run: echo "LAUNCHER_REVISION=$(tr -d '[:space:]' < launcher-revision)" >> "$GITHUB_ENV"
       - name: Checkout pinned shared sandbox source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: vesta-project/launcher
-          ref: 930f21dd465453e90af16548eee4db3d53828986
+          ref: ${{ env.LAUNCHER_REVISION }}
           path: launcher
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -125,17 +127,18 @@ jobs:
           node-version: '22'
       - name: Install native Rust target
         run: rustup toolchain install 1.96.0 --profile minimal --target '${{ matrix.rust_target }}'
-      - name: Build all four release executables
+      - name: Build the release executables
         env:
           CARGO_INCREMENTAL: '0'
           CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
           VESTA_REQUIRE_PROVIDER_KEYS: '1'
+          VESTA_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           SERVER_RELEASE: ${{ needs.prepare.outputs.server_release }}
         run: |
           if [ "$SERVER_RELEASE" = true ]; then
             rustup run 1.96.0 cargo build --locked --release --target '${{ matrix.rust_target }}' \
-              -p vesta-setup -p vesta-agent -p vesta-supervisor \
-              --bin vesta-setup --bin vesta-agent --bin vesta-supervisor --bin vesta
+              -p vesta-setup -p vesta-agent -p vesta-supervisor -p vesta-updater \
+              --bin vesta-setup --bin vesta-agent --bin vesta-supervisor --bin vesta --bin vesta-updater
           else
             rustup run 1.96.0 cargo build --locked --release --target '${{ matrix.rust_target }}' -p vesta-setup --bin vesta-setup
           fi
@@ -143,8 +146,8 @@ jobs:
         env:
           SERVER_RELEASE: ${{ needs.prepare.outputs.server_release }}
         run: |
-          extra=()
-          if [ "$SERVER_RELEASE" != true ]; then extra+=(--installer-only); fi
+          extra=(--require-updater)
+          if [ "$SERVER_RELEASE" != true ]; then extra=(--installer-only); fi
           node scripts/bootstrap/verify-binaries.mjs --binaries 'target/${{ matrix.rust_target }}/release' --target '${{ matrix.target }}' "${extra[@]}"
       - name: Upload unsigned native build products
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -155,6 +158,7 @@ jobs:
             server/target/${{ matrix.rust_target }}/release/vesta-agent${{ matrix.suffix }}
             server/target/${{ matrix.rust_target }}/release/vesta-supervisor${{ matrix.suffix }}
             server/target/${{ matrix.rust_target }}/release/vesta${{ matrix.suffix }}
+            server/target/${{ matrix.rust_target }}/release/vesta-updater${{ matrix.suffix }}
           if-no-files-found: error
           retention-days: 2
 
@@ -209,8 +213,8 @@ jobs:
           INSTALLER_RELEASE: ${{ needs.prepare.outputs.installer_release }}
           INSTALLER_VERSION: ${{ needs.prepare.outputs.installer_version }}
         run: |
-          extra=()
-          if [ "$SERVER_RELEASE" != true ]; then extra+=(--installer-only); fi
+          extra=(--require-updater)
+          if [ "$SERVER_RELEASE" != true ]; then extra=(--installer-only); fi
           node scripts/bootstrap/verify-binaries.mjs --binaries "$RUNNER_TEMP/binaries" --target "$RELEASE_TARGET" "${extra[@]}"
           if [ "$SERVER_RELEASE" = true ]; then
           node scripts/bootstrap/package-release.mjs \
@@ -345,8 +349,9 @@ jobs:
           for target in windows-x86_64 linux-x86_64 linux-aarch64; do
             prefix="$target-"
             package="$RUNNER_TEMP/site/nightly/$RELEASE_VERSION/$target"
-            for name in manifest.json manifest.sig manifest.pub bootstrap.txt bootstrap.sig update.json update.sig commands.txt release.json vesta-setup vesta-setup.exe vesta-agent vesta-agent.exe vesta-supervisor vesta-supervisor.exe vesta vesta.exe; do
-              if [ -f "$package/$name" ]; then cp "$package/$name" "$RUNNER_TEMP/release-assets/$prefix$name"; fi
+            for file in "$package"/*; do
+              name=${file##*/}
+              cp "$file" "$RUNNER_TEMP/release-assets/$prefix$name"
             done
           done
           gh release create "$RELEASE_VERSION" \

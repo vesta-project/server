@@ -3,6 +3,12 @@
 Run from this repository with rustup and Node 22 or later. The checked-in
 rust-toolchain.toml selects Rust 1.96.0, matching CI.
 
+`vesta-sandbox` builds from a launcher checkout beside this repository
+(`../launcher`) at the commit in `launcher-revision`, the same one CI checks out.
+`bash scripts/dev/sync-launcher.sh` moves it there. To use newer sandbox code,
+update `launcher-revision` to a pushed launcher commit, sync, then
+`cargo update -p vesta-sandbox`.
+
 ~~~text
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked

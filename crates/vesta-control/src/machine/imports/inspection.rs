@@ -707,7 +707,7 @@ fn jar_minecraft_version(jar: &Path) -> Option<String> {
     if !plain_file(jar) || fs::metadata(jar).ok()?.len() > MAX_VERSION_JAR_BYTES {
         return None;
     }
-    let mut zip = zip::ZipArchive::new(fs::File::open(jar).ok()?).ok()?;
+    let mut zip = crate::zip_archive::open(fs::File::open(jar).ok()?).ok()?;
     let mut read = |name: &str| -> Option<String> {
         let entry = zip.by_name(name).ok()?;
         if entry.size() > MAX_VERSION_ENTRY_BYTES {

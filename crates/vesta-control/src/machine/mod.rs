@@ -24,8 +24,12 @@ pub mod sessions;
 pub mod settings;
 pub mod signin;
 pub mod startup;
+pub mod update_barrier;
 
 pub use state::{HostSnapshot, HostState};
+pub use update_barrier::{
+    ActiveWorkSummary, BarrierRejected, UpdateBarrier, UpdatePhase, WorkGuard, WorkKind,
+};
 
 #[cfg(test)]
 mod enrollment_tests;

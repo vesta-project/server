@@ -70,6 +70,9 @@ test('cache writes require successful protected main, never PR writes, cache err
   assert.match(ci, /prefix=trusted-ci-v2-\$PLATFORM-rust-1\.96\.0-debug-.*\$CI_LAUNCHER_REVISION-\$CARGO_INPUTS-/);
   assert.equal((ci.match(/key: \$\{\{ steps.cache-profile.outputs.prefix \}\}\$\{\{ github.sha \}\}/g) || []).length, 2);
   assert.match(ci, /ref: \$\{\{ env.CI_LAUNCHER_REVISION \}\}/);
+  // One pin for the shared sandbox source: launcher-revision, read before the checkout.
+  assert.match(workflowStep('Read pinned launcher revision'), /CI_LAUNCHER_REVISION=\$\(tr -d '\[:space:\]' < launcher-revision\)/);
+  assert.doesNotMatch(ci, /^  CI_LAUNCHER_REVISION:/m);
   const profile = workflowStep('Identify Rust cache profile');
   assert.match(profile, /CI_LAUNCHER_REVISION == [0-9a-f]{40}/);
   assert.match(profile, /ubuntu-24\.04-X64\) echo "legacy_key=\$LEGACY_LINUX"/);

@@ -143,10 +143,11 @@ fn allowed_peer(peer: u32, service: u32) -> bool {
 }
 pub struct Server {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
+    admission: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 impl Server {
-    pub async fn start(state: &Path, identity: Arc<HostIdentity>) -> Result<Self> {
+    pub async fn start(state: &Path, identity: Arc<HostIdentity>, paused: bool) -> Result<Self> {
         if std::fs::canonicalize(state).map_err(|_| "host_local_acl_refused")?
             != std::fs::canonicalize(identity.state.database().directory().path())
                 .map_err(|_| "host_local_acl_refused")?
@@ -173,8 +174,21 @@ impl Server {
             crate::control::bind_control(&endpoint)?
         };
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let (admission, admitted) = if paused {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
         #[cfg(any(windows, target_os = "linux"))]
         let task = tokio::spawn(async move {
+            if let Some(admitted) = admitted {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => return Ok(()),
+                    result = admitted => if result.is_err() { return Ok(()); },
+                }
+            }
             loop {
                 #[cfg(windows)]
                 let mut stream = {
@@ -218,13 +232,20 @@ impl Server {
         });
         #[cfg(not(any(windows, target_os = "linux")))]
         let task = {
-            let _ = (stop, stopped, identity);
+            let _ = (stop, stopped, admitted, identity);
             return Err("host_local_platform_unsupported");
         };
         Ok(Self {
             stop: Some(stop),
+            admission,
             task,
         })
+    }
+    pub fn resume_accepting(&mut self) -> Result<()> {
+        if let Some(admission) = self.admission.take() {
+            admission.send(()).map_err(|_| "host_local_unavailable")?;
+        }
+        Ok(())
     }
     pub async fn shutdown(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() {
@@ -580,7 +601,7 @@ mod tests {
             vesta_control::machine::HostState::open(dir.path(), Arc::new(vesta_state::SystemClock))
                 .unwrap();
         let identity = Arc::new(HostIdentity::new(state.clone()).unwrap());
-        let server = Server::start(dir.path(), identity).await.unwrap();
+        let server = Server::start(dir.path(), identity, false).await.unwrap();
         let first = request(dir.path(), LocalRequest::SetupCode).await.unwrap();
         let second = request(dir.path(), LocalRequest::SetupCode).await.unwrap();
         assert_ne!(first["code"], second["code"]);

@@ -1618,7 +1618,7 @@ fn jar_metadata(reader: impl Read + Seek) -> Result<Option<DeclaredMetadata>> {
     // ZIP central-directory parsing issues many small reads. Buffer the already
     // admitted handle; never reopen its pathname or cache authority/metadata.
     let mut zip =
-        zip::ZipArchive::new(MetadataReader::new(reader).map_err(|_| FileError::Corrupt)?)
+        crate::zip_archive::open(MetadataReader::new(reader).map_err(|_| FileError::Corrupt)?)
             .map_err(|_| FileError::Corrupt)?;
     if zip.len() > 4096 {
         return Err(FileError::TooLarge);

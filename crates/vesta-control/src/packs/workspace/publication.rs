@@ -805,7 +805,10 @@ mode = 'disabled'
             .load(release.artifact(), crate::packs::MAX_ARTIFACT_BYTES)
             .unwrap();
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(artifact.bytes())).unwrap();
-        assert!(!zip.file_names().any(|name| name.contains("server-secret")));
+        assert!(
+            !zip.file_names()
+                .any(|name| name.unwrap().contains("server-secret"))
+        );
         let mut body = String::new();
         zip.by_name("overrides/config/a.txt")
             .unwrap()

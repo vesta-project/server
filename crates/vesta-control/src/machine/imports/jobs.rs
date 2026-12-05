@@ -402,6 +402,7 @@ struct Inner {
     stopping: AtomicBool,
     /// Create uploads still streaming (their partial files are live).
     uploading: Mutex<HashSet<String>>,
+    update_barrier: std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>,
     #[cfg(all(test, target_os = "linux"))]
     prepared_root: Option<PathBuf>,
 }
@@ -412,6 +413,7 @@ pub struct ImportJobs(Arc<Inner>);
 struct Running<'a> {
     jobs: &'a ImportJobs,
     id: String,
+    _work_guard: Option<crate::machine::WorkGuard>,
 }
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -449,7 +451,37 @@ impl ImportJobs {
         env: Arc<dyn ImportEnvironment>,
     ) -> JobResult<Self> {
         files::create_local_directory(servers, true).map_err(|_| JobError::UNAVAILABLE)?;
+        let jobs = Self::prepare_for_trial(host, browser, servers, env)?;
+        jobs.recover_startup()?;
+        Ok(jobs)
+    }
+
+    /// Construct the import service without changing the job store or server directories.
+    pub fn prepare_for_trial(
+        host: HostState,
+        browser: Arc<FolderBrowser>,
+        servers: &Path,
+        env: Arc<dyn ImportEnvironment>,
+    ) -> JobResult<Self> {
+        files::validate_local_directory(servers).map_err(|_| JobError::UNAVAILABLE)?;
         let servers = fs::canonicalize(servers).map_err(|_| JobError::UNAVAILABLE)?;
+        Ok(Self(Arc::new(Inner {
+            host,
+            browser,
+            servers,
+            env,
+            cancels: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashSet::new()),
+            stopping: AtomicBool::new(false),
+            uploading: Mutex::new(HashSet::new()),
+            update_barrier: std::sync::OnceLock::new(),
+            #[cfg(all(test, target_os = "linux"))]
+            prepared_root: None,
+        })))
+    }
+
+    pub fn recover_startup(&self) -> JobResult<()> {
+        let host = &self.0.host;
         host.write(|c| {
             c.execute_batch(SCHEMA)?;
             // Creates share the store (H19); rows from before carry the import kind.
@@ -469,20 +501,8 @@ impl ImportJobs {
             )?;
             Ok(())
         })?;
-        let jobs = Self(Arc::new(Inner {
-            host,
-            browser,
-            servers,
-            env,
-            cancels: Mutex::new(HashMap::new()),
-            running: Mutex::new(HashSet::new()),
-            stopping: AtomicBool::new(false),
-            uploading: Mutex::new(HashSet::new()),
-            #[cfg(all(test, target_os = "linux"))]
-            prepared_root: None,
-        }));
-        jobs.sweep_abandoned();
-        Ok(jobs)
+        self.sweep_abandoned();
+        Ok(())
     }
 
     /// Startup: a job that settled without committing (failed, cancelled or
@@ -542,6 +562,10 @@ impl ImportJobs {
                 .try_lock()
                 .is_ok_and(|uploads| uploads.is_empty())
     }
+    pub fn set_update_barrier(&self, barrier: Arc<crate::machine::UpdateBarrier>) {
+        let _ = self.0.update_barrier.set(barrier);
+    }
+
     fn ensure_accepting(&self) -> JobResult<()> {
         if self.is_stopping() {
             Err(JobError("host_shutting_down"))
@@ -552,12 +576,26 @@ impl ImportJobs {
     fn enter_running(&self, job_id: &str) -> JobResult<Running<'_>> {
         let mut running = self.0.running.lock().map_err(|_| JobError::UNAVAILABLE)?;
         self.ensure_accepting()?;
+        let work_guard = if let Some(barrier) = self.0.update_barrier.get() {
+            Some(
+                barrier
+                    .try_enter_work(
+                        crate::machine::WorkKind::ServerImport,
+                        None,
+                        format!("Host job {job_id}"),
+                    )
+                    .map_err(|e| JobError(e.code()))?,
+            )
+        } else {
+            None
+        };
         if !running.insert(job_id.to_owned()) {
             return Err(JobError::CONFLICT);
         }
         Ok(Running {
             jobs: self,
             id: job_id.to_owned(),
+            _work_guard: work_guard,
         })
     }
 

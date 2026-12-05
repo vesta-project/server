@@ -60,12 +60,32 @@ impl Measurements {
         crate::manage::ok(snapshot.server_details(id))
     }
 
-    fn snapshot(&self) -> Reply {
+    fn snapshot(&self, router: &HostRouter) -> Reply {
         let (snapshot, measuring) = match self.inner.lock() {
             Ok(state) => (state.snapshot.clone(), state.running || state.requested),
             Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         };
         let mut value = serde_json::to_value(&*snapshot).expect("storage wire fields");
+        // Measurements are cached independently of presentation changes.
+        let workers = router
+            .workers
+            .lock()
+            .map(|workers| workers.clone())
+            .unwrap_or_default();
+        if let Some(servers) = value["servers"].as_array_mut() {
+            for server in servers {
+                let Some(id) = server["serverId"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                else {
+                    continue;
+                };
+                let worker = workers.iter().find(|worker| worker.server_id() == id);
+                if let Some(name) = router.branding_name(id, worker.map(Arc::as_ref)) {
+                    server["name"] = json!(name);
+                }
+            }
+        }
         value["measuring"] = json!(measuring);
         routes::json(value)
     }
@@ -229,7 +249,7 @@ pub(super) fn dispatch(router: &HostRouter, method: &Method, path: &str, body: &
         return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     }
     match (method, path) {
-        (&Method::GET, "/v1/host/storage") => router.storage.snapshot(),
+        (&Method::GET, "/v1/host/storage") => router.storage.snapshot(router),
         (&Method::POST, "/v1/host/storage/measure") => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]

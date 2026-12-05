@@ -127,6 +127,7 @@ pub struct Host {
     automation: Arc<Automation>,
     driver: Option<AutomationDriver>,
     sleep: crate::sleep::Sleep,
+    update_barrier: Arc<std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>>,
 }
 
 struct DriverTelemetry {
@@ -156,6 +157,7 @@ impl AutomationDriver {
         ),
         actions: Arc<HostActions>,
         telemetry: DriverTelemetry,
+        update_barrier: Arc<std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>>,
     ) -> Result<Self, HostError> {
         let DriverTelemetry {
             game_directory,
@@ -247,7 +249,12 @@ impl AutomationDriver {
                     }
                     metrics.tick(&runtime, now);
                     joins.tick(&runtime, &automation);
-                    let _ = automation.tick(now);
+                    if !update_barrier
+                        .get()
+                        .is_some_and(|barrier| barrier.is_fenced())
+                    {
+                        let _ = automation.tick(now);
+                    }
                     let _ = actions.expire_bans(&game_directory);
                     let _ = actions.sync_whitelist(&game_directory);
                     if let Ok(failed) = actions.tick_startup_whitelist(&runtime) {
@@ -397,7 +404,7 @@ impl Host {
                 }
                 None
             }
-            (Supervision::Separate, Some(remote)) => {
+            (Supervision::Separate, Some(mut remote)) => {
                 let (state, identity) = remote.binding();
                 let snapshot = remote.snapshot();
                 let health = remote.health();
@@ -607,11 +614,30 @@ impl Host {
     pub fn automation(&self) -> &Arc<Automation> {
         &self.automation
     }
+    pub fn set_update_barrier(&self, barrier: Arc<crate::machine::UpdateBarrier>) {
+        let _ = self.update_barrier.set(barrier.clone());
+        if let Some(backups) = &self.backups {
+            backups.set_update_barrier(barrier.clone());
+        }
+        if let Some(software) = &self.software {
+            software.set_update_barrier(barrier);
+        }
+    }
 
     /// Begin an explicit machine/service stop without joining background work.
     /// All admission closes immediately; native stop waits for job safe points.
     pub fn request_system_shutdown(&self) -> Result<(), HostError> {
         self.runtime.request_system_quiescence();
+        self.request_background_shutdown();
+        Ok(())
+    }
+
+    pub(crate) fn request_detach(&self) {
+        self.runtime.request_system_quiescence();
+        self.request_background_shutdown();
+    }
+
+    fn request_background_shutdown(&self) {
         if let Some(driver) = &self.sleep_driver {
             driver.request_shutdown();
         }
@@ -627,13 +653,20 @@ impl Host {
         if let Some(packs) = &self.resource_packs {
             packs.request_shutdown();
         }
-        Ok(())
     }
 
     /// Advance native stopping without closing state still used by in-flight HTTP
     /// requests. Coordinators poll this while transport drains so an unrelated
     /// slow request cannot postpone every idle server's Minecraft save.
     pub fn advance_system_shutdown(&self) -> bool {
+        self.advance_shutdown(true)
+    }
+
+    pub(crate) fn advance_detach(&self) {
+        self.advance_shutdown(false);
+    }
+
+    fn advance_shutdown(&self, stop_game: bool) -> bool {
         let ready = self
             .sleep_driver
             .as_ref()
@@ -655,7 +688,11 @@ impl Host {
                 .as_ref()
                 .is_none_or(|w| w.is_shutdown_complete());
         if ready {
-            self.runtime.request_system_shutdown();
+            if stop_game {
+                self.runtime.request_system_shutdown();
+            } else {
+                self.runtime.allow_detach();
+            }
         }
         ready
     }
@@ -663,18 +700,30 @@ impl Host {
     /// Observe explicit machine/service stop. A timeout retains the same native
     /// owner and workers; it is never proof of a clean stop or permission to
     /// detach them. Callers use one process-wide OS deadline, not one per host.
-    pub fn shutdown_system(mut self, timeout: Duration) -> Result<HostShutdown, HostError> {
+    pub fn shutdown_system(self, timeout: Duration) -> Result<HostShutdown, HostError> {
         self.request_system_shutdown()?;
+        self.finish_shutdown(timeout, true)
+    }
+
+    pub(crate) fn shutdown_detached(self, timeout: Duration) -> Result<HostShutdown, HostError> {
+        self.request_detach();
+        self.finish_shutdown(timeout, false)
+    }
+
+    fn finish_shutdown(
+        mut self,
+        timeout: Duration,
+        stop_game: bool,
+    ) -> Result<HostShutdown, HostError> {
         let until = std::time::Instant::now() + timeout.min(Duration::from_secs(300));
         loop {
-            let background_finished = self.advance_system_shutdown();
+            let background_finished = self.advance_shutdown(stop_game);
             if background_finished {
                 // Each join below is of a worker already observed finished.
                 drop(self.sleep_driver.take());
                 drop(self.driver.take());
                 drop(self.resource_packs.take());
                 drop(self.software.take());
-                self.runtime.request_system_shutdown();
                 if self.runtime.is_shutdown_complete() {
                     match self.runtime.shutdown(Duration::ZERO) {
                         Ok(ShutdownOutcome::Complete) => {
@@ -840,7 +889,8 @@ fn compose(
         config.pack().version(),
         config.pack().loader().map_or("vanilla", |l| l.version()),
     )
-    .with_icon_files(files.clone());
+    .with_icon_files(files.clone())
+    .with_registry_name(config.registry_name());
     let sleep_driver = sleep
         .start_driver(cell.clone())
         .map_err(HostError::Supervisor)?;
@@ -849,6 +899,7 @@ fn compose(
     let backups = {
         let settings = config.backups().unwrap_or(&default_backups);
         let observed = cell.clone();
+        let supervisor_runtime = cell.clone();
         let event_sink = Mutex::new(event_sink);
         let state = db.directory().clone();
         Some(Arc::new(
@@ -878,6 +929,14 @@ fn compose(
                     } else {
                         None
                     },
+                    ensure_supervisor: supervised.then(|| {
+                        Box::new(move || {
+                            supervisor_runtime
+                                .get()
+                                .ok_or("backup_runtime_unavailable")?
+                                .ensure_supervisor()
+                        }) as _
+                    }),
                     start_gate: gate.clone(),
                     events: Box::new(move |event| {
                         if let Ok(sink) = event_sink.lock() {
@@ -902,6 +961,8 @@ fn compose(
     automation
         .resume_after_disable()
         .map_err(HostError::Identity)?;
+    let update_barrier: Arc<std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>> =
+        Arc::new(std::sync::OnceLock::new());
     let driver = AutomationDriver::start(
         automation.clone(),
         cell.clone(),
@@ -926,6 +987,7 @@ fn compose(
             .with_tick_detection(tick_detection),
             notifications: config.notifications().clone(),
         },
+        update_barrier.clone(),
     )?;
     // Last: once the driver runs, failures must go through observation-only shutdown.
     let runtime = match supervisor {
@@ -985,6 +1047,7 @@ fn compose(
         driver: Some(driver),
         sleep,
         sleep_driver: Some(sleep_driver),
+        update_barrier,
     })
 }
 

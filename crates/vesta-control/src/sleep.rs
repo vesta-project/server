@@ -128,7 +128,8 @@ pub struct Sleep {
     gate: StartGate,
     address: Option<SocketAddr>,
     probe: Option<SocketAddr>,
-    server_name: String,
+    pack_name: String,
+    registry_name: Option<String>,
     icon_files: Option<crate::files::FileBrowser>,
     minecraft_version: String,
     pack_version: String,
@@ -147,14 +148,15 @@ impl Sleep {
         gate: StartGate,
         address: Option<SocketAddr>,
         probe: Option<SocketAddr>,
-        server_name: String,
+        pack_name: String,
     ) -> Self {
         Self {
             db,
             gate,
             address,
             probe,
-            server_name,
+            pack_name,
+            registry_name: None,
             icon_files: None,
             minecraft_version: "unknown".into(),
             pack_version: "unknown".into(),
@@ -171,6 +173,10 @@ impl Sleep {
     }
     pub(crate) fn with_icon_files(mut self, files: crate::files::FileBrowser) -> Self {
         self.icon_files = Some(files);
+        self
+    }
+    pub(crate) fn with_registry_name(mut self, registry_name: Option<&str>) -> Self {
+        self.registry_name = registry_name.map(str::to_owned);
         self
     }
     pub fn policy(&self, subject: &Subject) -> Result<PolicyView, &'static str> {
@@ -539,8 +545,9 @@ impl Sleep {
     ) -> Result<motd::Rendered, &'static str> {
         let state = self.public_state(runtime)?;
         let document = self.document()?;
+        let name = self.display_name();
         document
-            .render(state, &self.public_inputs(runtime, state)?)
+            .render(state, &self.public_inputs(runtime, state, &name)?)
             .map_err(|_| "motd_invalid")
     }
     fn document(&self) -> Result<motd::Document, &'static str> {
@@ -581,10 +588,19 @@ impl Sleep {
         }
         Ok(document)
     }
+    fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        use crate::identity::management::permissions::branding;
+        branding::stored_name(&self.db)
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or_else(|| {
+                std::borrow::Cow::Borrowed(self.registry_name.as_deref().unwrap_or(&self.pack_name))
+            })
+    }
     fn public_inputs<'a>(
         &'a self,
         runtime: &RuntimeHandle,
         state: State,
+        name: &'a str,
     ) -> Result<motd::PublicInputs<'a>, &'static str> {
         let ready = runtime.readiness().map_err(|_| "sleep_state_unavailable")?;
         let generation = runtime
@@ -593,9 +609,9 @@ impl Sleep {
             .generation;
         let elapsed_seconds = self.observed_elapsed_at(state, generation, Instant::now())?;
         Ok(motd::PublicInputs {
-            server_name: &self.server_name,
+            server_name: name,
             minecraft_version: &self.minecraft_version,
-            pack_name: &self.server_name,
+            pack_name: &self.pack_name,
             pack_version: &self.pack_version,
             loader_version: &self.loader_version,
             elapsed_seconds,
@@ -927,7 +943,8 @@ impl Coordinator {
             && matches!(state, State::Sleeping | State::Waking)
         {
             let document = service.document()?;
-            let inputs = service.public_inputs(runtime, state)?;
+            let name = service.display_name();
+            let inputs = service.public_inputs(runtime, state, &name)?;
             let rendered = document
                 .render(state, &inputs)
                 .map_err(|_| "motd_invalid")?;

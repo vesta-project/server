@@ -1,6 +1,43 @@
 //! Format constraints remain reviewable; historical buffer sizes are not install limits.
 use super::*;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
+
+use super::super::super::PackError;
+
+const MAX_IMPORT_BYTES: u64 = super::super::create_pack::CREATE_UPLOAD_MAX_EXTRACTED;
+const MAX_IMPORT_ENTRIES: usize = super::super::create_pack::CREATE_UPLOAD_MAX_FILES;
+
+pub(in crate::packs::workspace) fn open_package<R: Read + Seek>(
+    mut reader: R,
+) -> std::result::Result<zip::ZipArchive<R>, PackError> {
+    if reader
+        .seek(SeekFrom::End(0))
+        .map_err(|_| PackError::InvalidArchive)?
+        > MAX_IMPORT_BYTES
+    {
+        return Err(PackError::TooLarge);
+    }
+    reader.rewind().map_err(|_| PackError::InvalidArchive)?;
+    let mut zip = crate::zip_archive::open(reader).map_err(|_| PackError::InvalidArchive)?;
+    if zip.len() > MAX_IMPORT_ENTRIES {
+        return Err(PackError::TooLarge);
+    }
+    // Sizes come from the central directory. ZipArchive::decompressed_size gives up on
+    // entries with data descriptors, which streamed ZIPs (most pack tools) use throughout.
+    let mut expanded = 0u64;
+    for index in 0..zip.len() {
+        let member = zip
+            .by_index_raw(index)
+            .map_err(|_| PackError::InvalidArchive)?;
+        expanded = expanded.saturating_add(member.size());
+        if member.size() > vesta_protocol::pack::catalogue::MAX_FILE_SIZE
+            || expanded > MAX_IMPORT_BYTES
+        {
+            return Err(PackError::TooLarge);
+        }
+    }
+    Ok(zip)
+}
 
 fn warning(rule: &str, item: &str, actual: u64, limit: u64) -> InstallWarning {
     InstallWarning {
@@ -25,8 +62,10 @@ pub(crate) fn inspect(
     compressed: u64,
     item: &str,
 ) -> Result<Vec<InstallWarning>> {
-    let mut zip =
-        zip::ZipArchive::new(reader).map_err(|_| super::super::super::PackError::InvalidArchive)?;
+    if compressed > MAX_IMPORT_BYTES {
+        return Err(PackError::TooLarge.into());
+    }
+    let mut zip = open_package(reader)?;
     let mut warnings = Vec::new();
     exceeded(
         &mut warnings,
@@ -54,7 +93,10 @@ pub(crate) fn inspect(
         total = total
             .checked_add(file.size())
             .ok_or(super::super::super::PackError::TooLarge)?;
-        let member = format!("{item} / {}", file.name());
+        let name = file
+            .name()
+            .map_err(|_| super::super::super::PackError::InvalidArchive)?;
+        let member = format!("{item} / {name}");
         exceeded(
             &mut warnings,
             "legacy_member_bytes",
@@ -70,7 +112,7 @@ pub(crate) fn inspect(
             vesta_protocol::pack::catalogue::MAX_FILE_SIZE,
         );
         if matches!(
-            file.name(),
+            name.as_ref(),
             "modrinth.index.json" | "manifest.json" | vesta_protocol::pack::INDEX_NAME
         ) {
             metadata = metadata
@@ -164,6 +206,19 @@ pub(super) fn manifest_warnings(
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn oversized_upload_is_rejected_before_opening_the_archive() {
+        let result = inspect(
+            Cursor::new(Vec::<u8>::new()),
+            MAX_IMPORT_BYTES + 1,
+            "upload",
+        );
+        assert!(matches!(
+            result,
+            Err(ReleaseError::Pack(PackError::TooLarge))
+        ));
+    }
     #[test]
     fn thresholds_are_inclusive_and_have_reviewable_identity() {
         let mut warnings = Vec::new();
@@ -198,6 +253,20 @@ mod tests {
         assert!(
             warnings.is_empty(),
             "a 16 MiB file is ordinary streamed content"
+        );
+    }
+    #[test]
+    fn streamed_zip_with_data_descriptors_opens() {
+        let mut zip = zip::ZipWriter::new_stream(Cursor::new(Vec::new()));
+        zip.start_file("config/a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"streamed").unwrap();
+        let bytes = zip.finish().unwrap().into_inner().into_inner();
+        let archive = open_package(Cursor::new(&bytes)).expect("streamed archive opens");
+        assert_eq!(
+            archive.decompressed_size(),
+            None,
+            "fixture uses data descriptors"
         );
     }
 }

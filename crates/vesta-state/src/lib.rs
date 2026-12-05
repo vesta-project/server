@@ -18,6 +18,7 @@ mod database;
 mod directory;
 mod error;
 mod migrations;
+mod persistence;
 mod values;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -26,10 +27,11 @@ mod windows_security;
 pub use clock::{Clock, SystemClock};
 pub use database::{
     BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, ReadTransaction, RuntimeLease, StateDatabase,
-    WriteTransaction,
+    WriteTransaction, restore_sqlite_snapshot, snapshot_sqlite_file,
 };
 pub use directory::{RunnerLock, StateDirectory};
 pub use error::{StateError, TransactionError};
+pub use persistence::persist_rename;
 
 pub type Result<T> = std::result::Result<T, StateError>;
 

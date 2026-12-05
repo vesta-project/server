@@ -30,6 +30,7 @@ mod public_access;
 mod removed;
 mod startup;
 mod storage;
+pub mod updates;
 
 /// Builds the in-process worker for a registered imported server.
 pub type WorkerFactory = dyn Fn(Uuid, bool) -> Result<Worker, JobError> + Send + Sync;
@@ -37,6 +38,12 @@ pub type WorkerFactory = dyn Fn(Uuid, bool) -> Result<Worker, JobError> + Send +
 pub struct ImportService {
     pub jobs: ImportJobs,
     create: Box<WorkerFactory>,
+}
+#[derive(Clone)]
+struct ConfiguredWorker {
+    server: Uuid,
+    source: Option<std::path::PathBuf>,
+    create: Arc<WorkerFactory>,
 }
 #[derive(Clone)]
 pub struct HostRouter {
@@ -47,15 +54,19 @@ pub struct HostRouter {
     /// Workers this router created or adopted; the host shuts them down.
     owned: Arc<Mutex<Vec<Worker>>>,
     imports: Option<Arc<ImportService>>,
-    configured_worker: Option<(Uuid, Arc<WorkerFactory>)>,
+    configured_worker: Option<ConfiguredWorker>,
     catalogue: Option<Arc<dyn vesta_control::machine::creates::Catalogue>>,
     creator: Option<Arc<dyn vesta_control::machine::creates::CreateInstaller>>,
     removal_lock: Arc<Mutex<()>>,
     storage: Arc<storage::Measurements>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
+    update_barrier: Arc<vesta_control::machine::UpdateBarrier>,
+    updates: Arc<updates::HostUpdateController>,
 }
 impl HostRouter {
     pub fn new(identity: Arc<HostIdentity>, name: String, folders: Arc<FolderBrowser>) -> Self {
+        let update_barrier = vesta_control::machine::UpdateBarrier::new();
+        let updates = updates::HostUpdateController::new(update_barrier.clone(), None);
         Self {
             identity,
             name,
@@ -69,10 +80,50 @@ impl HostRouter {
             removal_lock: Default::default(),
             storage: Default::default(),
             stopping: Default::default(),
+            update_barrier,
+            updates,
         }
     }
+    pub fn with_update_barrier(
+        mut self,
+        barrier: Arc<vesta_control::machine::UpdateBarrier>,
+    ) -> Self {
+        if let Some(service) = &self.imports {
+            service.jobs.set_update_barrier(barrier.clone());
+        }
+        if let Ok(owned) = self.owned.lock() {
+            for worker in owned.iter() {
+                worker.set_update_barrier(barrier.clone());
+            }
+        }
+        self.updates = updates::HostUpdateController::new(barrier.clone(), None);
+        self.update_barrier = barrier;
+        self
+    }
+    pub fn with_update_backend(mut self, backend: Arc<dyn updates::HostUpdateBackend>) -> Self {
+        self.updates =
+            updates::HostUpdateController::new(self.update_barrier.clone(), Some(backend));
+        self
+    }
+    pub fn update_controller(&self) -> &Arc<updates::HostUpdateController> {
+        &self.updates
+    }
+    pub fn update_barrier(&self) -> &Arc<vesta_control::machine::UpdateBarrier> {
+        &self.update_barrier
+    }
+    pub fn live_supervisions(&self) -> Vec<vesta_control::worker::LiveSupervisionInfo> {
+        self.workers
+            .lock()
+            .map(|workers| {
+                workers
+                    .iter()
+                    .filter_map(|w| w.live_supervision())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     /// Enable the import job routes. `create` builds a registered server's
-    /// worker (normally `ImportJobs::create_worker` with the host clock).
+    /// worker (normally `ImportJobs::open_worker` with the Host's supervisor opener).
     pub fn with_imports(
         self,
         jobs: ImportJobs,
@@ -86,6 +137,7 @@ impl HostRouter {
         jobs: ImportJobs,
         create: impl Fn(Uuid, bool) -> Result<Worker, JobError> + Send + Sync + 'static,
     ) -> Self {
+        jobs.set_update_barrier(self.update_barrier.clone());
         self.catalogue = vesta_control::machine::creates::LiveCatalogue::open(jobs.servers_root())
             .ok()
             .map(|c| Arc::new(c) as Arc<dyn vesta_control::machine::creates::Catalogue>);
@@ -99,17 +151,22 @@ impl HostRouter {
     pub fn with_configured_worker(
         mut self,
         server: Uuid,
+        source: Option<std::path::PathBuf>,
         create: impl Fn(Uuid, bool) -> Result<Worker, JobError> + Send + Sync + 'static,
     ) -> Self {
-        self.configured_worker = Some((server, Arc::new(create)));
+        self.configured_worker = Some(ConfiguredWorker {
+            server,
+            source,
+            create: Arc::new(create),
+        });
         self
     }
 
     fn worker_factory(&self, id: Uuid) -> Result<&WorkerFactory, JobError> {
-        if let Some((configured, factory)) = &self.configured_worker
-            && *configured == id
+        if let Some(configured) = &self.configured_worker
+            && configured.server == id
         {
-            return Ok(factory.as_ref());
+            return Ok(configured.create.as_ref());
         }
         self.imports
             .as_ref()
@@ -152,7 +209,7 @@ impl HostRouter {
     }
     /// Close machine job admission before transport drain. Late installs may
     /// finish their current safe phase but cannot create/start another worker.
-    pub fn request_system_shutdown(&self) {
+    pub fn request_shutdown(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
         if let Some(jobs) = self.imports() {
@@ -160,16 +217,14 @@ impl HostRouter {
         }
         if let Ok(owned) = self.owned.lock() {
             for worker in owned.iter() {
-                if let Err(e) = worker.request_system_shutdown() {
-                    eprintln!("host_worker_shutdown_request_failed: {}", e.code());
-                }
+                worker.request_detach();
             }
         }
     }
-    pub fn advance_system_shutdown(&self) {
+    pub fn advance_shutdown(&self) {
         if let Ok(owned) = self.owned.try_lock() {
             for worker in owned.iter() {
-                worker.advance_system_shutdown();
+                worker.advance_detach();
             }
         }
     }
@@ -185,6 +240,7 @@ impl HostRouter {
     /// Route a worker the router owns from now on (registered at startup or
     /// imported while running); its management routes work immediately.
     pub fn adopt_worker(&self, worker: Worker) -> WorkerHandle {
+        worker.set_update_barrier(self.update_barrier.clone());
         let handle = worker.handle();
         self.add_worker(Arc::new(handle.clone()));
         self.owned.lock().expect("owned workers").push(worker);
@@ -238,9 +294,10 @@ impl HostRouter {
             return Err(JobError("worker_unavailable"));
         }
         let worker = self.worker_factory(server_id)?(server_id, false)?;
+        worker.set_update_barrier(self.update_barrier.clone());
         let handle = worker.handle();
         if self.is_stopping() || self.imports().is_some_and(ImportJobs::is_stopping) {
-            let _ = worker.request_system_shutdown();
+            worker.request_detach();
             owned.push(worker);
             return Err(JobError("host_stopping"));
         }
@@ -266,15 +323,35 @@ impl HostRouter {
             .map(|(e, r)| {
                 let fact = facts.get(&e.server_id).cloned().unwrap_or_default();
                 let worker = workers.iter().find(|w| w.server_id() == e.server_id);
+                let name = self.branding_name(e.server_id, worker.map(Arc::as_ref)).unwrap_or(e.name);
                 let icon = worker.and_then(|w| w.icon_etag());
                 let game_icon = worker.and_then(|w| w.game_icon_etag());
                 let icon_source = worker.map(|w| w.icon_source()).unwrap_or_default();
-                json!({"serverId":e.server_id,"name":e.name,"gamePort":e.game_port,
+                json!({"serverId":e.server_id,"name":name,"gamePort":e.game_port,
                     "state":format!("{:?}",e.state).to_lowercase(),"enabled":e.state != vesta_control::machine::registry::ServerState::Disabled,"role":role_name(r),
                     "software":fact.software.map(|(kind,version)|json!({"kind":kind,"version":version})),
                     "minecraftVersion":fact.minecraft_version,"iconEtag":icon,"gameIconEtag":game_icon,"iconSource":icon_source})
             })
             .collect()
+    }
+
+    fn branding_name(&self, id: Uuid, worker: Option<&dyn ServerWorker>) -> Option<String> {
+        use vesta_control::identity::management::permissions::branding::managed_name;
+
+        if let Some(worker) = worker {
+            return worker.branding_name();
+        }
+        if let Some(configured) = &self.configured_worker
+            && configured.server == id
+        {
+            return managed_name(configured.source.as_deref()?, id);
+        }
+        let source = self
+            .imports()?
+            .servers_root()
+            .join(id.to_string())
+            .join("host.toml");
+        managed_name(&source, id)
     }
     /// After a host restart, give every registered server that has a managed
     /// `<servers>/<serverId>/host.toml` (created or imported) its worker back.
@@ -295,7 +372,7 @@ impl HostRouter {
             let configured = self
                 .configured_worker
                 .as_ref()
-                .is_some_and(|(server, _)| *server == id);
+                .is_some_and(|worker| worker.server == id);
             let managed = self
                 .imports()
                 .is_some_and(|jobs| jobs.server_dir(id).join("host.toml").is_file());
@@ -736,6 +813,46 @@ impl Application {
             )),
             AdmissionDecision::ClockUnavailable | AdmissionDecision::Saturated => {
                 Err(failure(StatusCode::SERVICE_UNAVAILABLE, "host_busy"))
+            }
+        }
+    }
+
+    fn check_update_barrier(&self, method: &Method, path: &str) -> Option<Reply> {
+        if path.starts_with("/v1/host/update") || matches!(*method, Method::GET | Method::HEAD) {
+            return None;
+        }
+        use vesta_control::machine::UpdatePhase;
+        match self.router.update_barrier.phase() {
+            UpdatePhase::Idle | UpdatePhase::Staging { .. } => None,
+            UpdatePhase::Preparing {
+                target_version,
+                blockers,
+                ..
+            } => {
+                if !is_fenced_during_preparing(path) {
+                    return None;
+                }
+                let mut reply = routes::json(json!({
+                    "error": {
+                        "code": "host_update_preparing",
+                        "requestId": Uuid::new_v4(),
+                        "targetVersion": target_version,
+                        "blockers": blockers,
+                    }
+                }));
+                *reply.status_mut() = StatusCode::CONFLICT;
+                Some(reply)
+            }
+            UpdatePhase::Cutover { target_version } => {
+                let mut reply = routes::json(json!({
+                    "error": {
+                        "code": "host_updating",
+                        "requestId": Uuid::new_v4(),
+                        "targetVersion": target_version,
+                    }
+                }));
+                *reply.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                Some(with_retry_after(reply, Duration::from_secs(2)))
             }
         }
     }
@@ -1219,6 +1336,9 @@ impl Application {
         if let Err(reply) = self.check_device_rate(device.device_id) {
             return reply;
         }
+        if let Some(reply) = self.check_update_barrier(method, path) {
+            return reply;
+        }
         if method == Method::GET && path == "/v1/host/realtime" {
             return failure(StatusCode::NOT_IMPLEMENTED, "realtime_multiplexer_deferred");
         }
@@ -1424,7 +1544,7 @@ impl Application {
                 },
                 None => None,
             };
-            let mut reply = crate::worker::dispatch_host(
+            let reply = crate::worker::dispatch_host(
                 worker.as_ref(),
                 subject,
                 crate::worker::WorkerRequest {
@@ -1442,24 +1562,10 @@ impl Application {
                     range: h("range"),
                     if_range: h("if-range"),
                 },
-                &entry.name,
                 self.tls.clone(),
                 peer.ip(),
                 self.downloads.clone(),
             );
-            // A source-only branding change also works before a custom name is set.
-            if suffix == "manage/server"
-                && reply.status() == StatusCode::OK
-                && let ReplyBody::Bytes(bytes) = reply.body_mut()
-                && let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes)
-                && let Some(branding) = value["data"].as_object_mut()
-                && branding.get("name").is_some_and(serde_json::Value::is_null)
-            {
-                branding.insert("name".into(), json!(entry.name));
-                *bytes = serde_json::to_vec(&value).expect("JSON value").into();
-                let size = bytes.len();
-                reply.headers_mut().insert("content-length", size.into());
-            }
             if let Some(port) = new_port {
                 // 202 means the edit still awaits confirmation; only a finished edit moves the port.
                 if reply.status() == StatusCode::OK {
@@ -1504,6 +1610,7 @@ impl Application {
                 "resource-plan",
                 "removed-server-retention",
                 "console-history",
+                "host-updates",
             ];
             if self.router.imports.is_some() {
                 capabilities.extend(["removed-servers", "server-purge", "storage"]);
@@ -1530,6 +1637,9 @@ impl Application {
                 value["defaultOnAgentStart"] = json!(settings.default_on_agent_start);
             }
             return routes::json(value);
+        }
+        if path == "/v1/host/update" || path.starts_with("/v1/host/update/") {
+            return updates::dispatch(&self.router, actor, &host_caps, method, path, bytes);
         }
         let delegated = (method == Method::PATCH
             && path == "/v1/host"
@@ -1624,6 +1734,48 @@ impl Application {
         failure(StatusCode::NOT_FOUND, "not_found")
     }
 }
+fn is_fenced_during_preparing(path: &str) -> bool {
+    if path.starts_with("/v1/host/imports/")
+        || path.starts_with("/v1/host/creates/")
+        || path.starts_with("/v1/host/servers/")
+        || path == "/v1/host/storage/cleanup"
+    {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/v1/servers/")
+        && let Some((_, suffix)) = rest.split_once('/')
+    {
+        // Live game console commands remain allowed while preparing; heavy server
+        // lifecycle, software, backup, pack, and file mutations are fenced.
+        if suffix == "manage/console/command" {
+            return false;
+        }
+        return suffix.starts_with("manage/software")
+            || suffix.starts_with("manage/backups")
+            || suffix.starts_with("manage/restore")
+            || suffix.starts_with("manage/files")
+            || suffix.starts_with("manage/sftp")
+            || suffix.starts_with("manage/pack")
+            || suffix.starts_with("manage/modpack")
+            || suffix.starts_with("manage/resource-packs")
+            || suffix.starts_with("manage/operations")
+            || suffix.starts_with("manage/lifecycle")
+            || suffix == "manage/enabled"
+            || matches!(
+                suffix,
+                "manage/start"
+                    | "manage/stop"
+                    | "manage/restart"
+                    | "manage/kill"
+                    | "manage/server/start"
+                    | "manage/server/stop"
+                    | "manage/server/restart"
+                    | "manage/server/kill"
+            );
+    }
+    false
+}
+
 fn lan(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
@@ -1825,3 +1977,5 @@ impl Application {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod update_tests;

@@ -61,6 +61,18 @@ fn keep_backups_by_default() -> bool {
     true
 }
 impl Removed {
+    fn branding_name(&self, root: &Path) -> Option<String> {
+        crate::identity::management::permissions::branding::managed_name(
+            &self.path(root).join("host.toml"),
+            self.server_id,
+        )
+    }
+
+    pub(super) fn display_name(&self, root: &Path) -> String {
+        self.branding_name(root)
+            .unwrap_or_else(|| self.name.clone())
+    }
+
     pub fn reply(&self) -> serde_json::Value {
         serde_json::json!({"serverId":self.server_id,"removedAt":self.removed_at,"restoreUntil":self.restore_until})
     }
@@ -100,6 +112,7 @@ pub fn prepare(
     server: Uuid,
     req: &RemoveRequest,
     measured_bytes: Option<u64>,
+    branding_name: Option<&str>,
 ) -> JobResult<(Removed, bool)> {
     if !req.permanently && req.keep_backups.is_some() {
         return Err(JobError::INVALID);
@@ -130,7 +143,16 @@ pub fn prepare(
         }
         let entry: Option<(String,String)> = c.query_row("SELECT name,state FROM machine_servers WHERE server_id=? AND state!='deleted'", [server.to_string()], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((name,_)) = entry else { result=Some(Err(JobError("not_found"))); return Ok(()); };
-        if name != req.confirm_name { result=Some(Err(JobError("confirm_name_mismatch"))); return Ok(()); }
+        // Recovery can find the directory already moved. The pending receipt
+        // binds the original confirmation and the still-current registry name.
+        let confirmed = branding_name.unwrap_or_else(|| {
+            if pending.as_ref().is_some_and(|record| record.name == name) {
+                &req.confirm_name
+            } else {
+                &name
+            }
+        });
+        if confirmed != req.confirm_name { result=Some(Err(JobError("confirm_name_mismatch"))); return Ok(()); }
         let imports: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='machine_import_jobs')", [], |r| r.get(0))?;
         if imports && c.query_row("SELECT EXISTS(SELECT 1 FROM machine_import_jobs WHERE server_id=? AND state IN ('planning','applying','starting','interrupted'))", [server.to_string()], |r| r.get::<_,bool>(0))? { result=Some(Err(JobError("server_busy"))); return Ok(()); }
         if let Some(record)=pending { result=Some(Ok((record,false))); return Ok(()); }
@@ -138,7 +160,7 @@ pub fn prepare(
         let retention = i64::from(super::settings::removal_retention_in(c)?) * DAY_MS;
         let record=Removed { server_id: server, name, removed_at: super::sessions::timestamp(now), removed_by: account, restore_until: super::sessions::timestamp(now.saturating_add(retention)), removed_ms: now, restore_until_ms: now.saturating_add(retention), permanently: req.permanently, keep_backups: req.keep_backups.unwrap_or(true), purge_bytes: measured_bytes.filter(|_| req.permanently) };
         let raw=serde_json::to_string(&record).map_err(|_| super::state::reject(crate::IdentityErrorCode::InvalidRequest))?;
-        c.execute("INSERT INTO machine_removal_receipts(account,key,server,name,record) VALUES(?,?,?,?,?)", params![account.to_string(), req.idempotency_key.to_string(), server.to_string(), record.name, raw])?;
+        c.execute("INSERT INTO machine_removal_receipts(account,key,server,name,record) VALUES(?,?,?,?,?)", params![account.to_string(), req.idempotency_key.to_string(), server.to_string(), req.confirm_name, raw])?;
         result=Some(Ok((record,false)));
         Ok(())
     })?;

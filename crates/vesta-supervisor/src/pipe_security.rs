@@ -209,13 +209,14 @@ pub fn process_state(pid: u32) -> crate::native::ProcessState {
     )
 }
 
-/// Whether this process may outlive its parent's job. `Unknown` (query failure) and a
-/// kill-on-close job without breakaway both mean an independent lifetime is unproven.
+/// Whether retrying without the explicit breakaway flag can preserve the
+/// supervisor's lifetime. An explicit breakaway permission alone does not
+/// protect a child launched without that flag.
 pub fn job_allows_independent_lifetime() -> bool {
     use windows_sys::Win32::System::JobObjects::{
-        IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject,
     };
     let mut in_job = 0;
     // SAFETY: current-process pseudo-handle, null job means "any job", writable output.
@@ -242,5 +243,5 @@ pub fn job_allows_independent_lifetime() -> bool {
     }
     let flags = info.BasicLimitInformation.LimitFlags;
     flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0
-        || flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0
+        || flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK != 0
 }
