@@ -644,6 +644,7 @@ struct ModrinthFile {
     url: String,
     primary: bool,
     hashes: ModrinthHashes,
+    size: Option<u64>,
 }
 #[derive(Deserialize)]
 struct ModrinthHashes {
@@ -669,6 +670,7 @@ fn modrinth_source(version: ModrinthVersion, project: &str, id: &str) -> Result<
         filename: file.filename,
         download_url: file.url,
         expected_hash: ExpectedHash::Sha512(file.hashes.sha512.to_ascii_lowercase()),
+        expected_size: file.size,
     };
     super::validate_source(&source)?;
     Ok(source)
@@ -685,6 +687,7 @@ struct CurseforgeFile {
     file_name: String,
     download_url: Option<String>,
     hashes: Vec<CurseforgeHash>,
+    file_length: Option<u64>,
 }
 #[derive(Deserialize)]
 struct CurseforgeHash {
@@ -733,6 +736,7 @@ fn curseforge_source(file: CurseforgeFile, project: u64, id: u64) -> Result<Reso
         filename: file.file_name,
         download_url,
         expected_hash,
+        expected_size: file.file_length,
     };
     super::validate_source(&source)?;
     Ok(source)

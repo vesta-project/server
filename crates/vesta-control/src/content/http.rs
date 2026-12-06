@@ -308,6 +308,7 @@ mod range_tests {
             download_url:
                 "https://cdn.modrinth.com/data/6HvKwSky/versions/WjiUurYs/Homestead%202.0.1.mrpack"
                     .into(),
+            expected_size: None,
             expected_hash: super::super::ExpectedHash::Sha1(
                 "554468613c025e1e7148c5fe7c0e802f7ada9aaa".into(),
             ),

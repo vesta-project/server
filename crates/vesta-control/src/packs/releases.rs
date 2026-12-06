@@ -1018,6 +1018,7 @@ mod url_provenance_tests {
             provider: crate::content::Provider::Modrinth,
             filename: "pack.zip".into(),
             download_url: url.into(),
+            expected_size: None,
             expected_hash: crate::content::ExpectedHash::Sha512("a".repeat(128)),
         };
         let error = crate::content::fetch_verified_source(

@@ -78,8 +78,33 @@ pub(crate) fn apply(c: &Connection, version: u32, now_ms: i64) -> crate::Result<
             c.execute_batch("ALTER TABLE file_trash ADD COLUMN directory_restore_pending INTEGER CHECK(directory_restore_pending IN (0,1));")?;
             Ok(())
         }
+        39 => apply_v39(c),
         _ => Err(crate::StateError::new("state_migration_unknown")),
     }
+}
+
+/// Widen upload reservations without disturbing resumable rows or their staged files.
+fn apply_v39(c: &Connection) -> crate::Result<()> {
+    // Freeze the schema ceiling here so future policy changes cannot alter v39.
+    c.execute_batch(
+        r#"
+        ALTER TABLE file_uploads RENAME TO file_uploads_v38;
+        CREATE TABLE file_uploads (
+            id TEXT PRIMARY KEY CHECK (length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+            server_id TEXT NOT NULL REFERENCES server_identity(server_id),
+            principal_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            path TEXT NOT NULL CHECK (length(CAST(path AS BLOB)) BETWEEN 1 AND 4096),
+            expected_sha256 TEXT CHECK (expected_sha256 IS NULL OR (length(expected_sha256) = 64 AND expected_sha256 NOT GLOB '*[^0-9a-f]*')),
+            total_size INTEGER NOT NULL CHECK (total_size BETWEEN 0 AND 268435456),
+            final_sha256 TEXT NOT NULL CHECK (length(final_sha256) = 64 AND final_sha256 NOT GLOB '*[^0-9a-f]*'),
+            expires_at INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO file_uploads SELECT * FROM file_uploads_v38;
+        DROP TABLE file_uploads_v38;
+        "#,
+    )?;
+    Ok(())
 }
 
 fn apply_v32(c: &Connection) -> crate::Result<()> {
