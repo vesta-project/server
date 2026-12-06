@@ -187,7 +187,8 @@ pub(super) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
             return error(StatusCode::BAD_REQUEST, "invalid_request");
         }
         if matches!(action, ModerationAction::Lightning { .. }) {
-            let mut version = host.configuration().pack().minecraft_version().split('.');
+            let minecraft = host.minecraft_version();
+            let mut version = minecraft.split('.');
             if version.next() == Some("1")
                 && version
                     .next()
