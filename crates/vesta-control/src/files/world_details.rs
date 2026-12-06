@@ -224,6 +224,7 @@ impl FileBrowser {
             size_observed_at_ms: Some(size.at),
             last_modified_at_ms: size.modified,
             last_played_at_ms: level.last_played_at_ms,
+            minecraft_version: level.minecraft_version,
             dimensions,
             datapacks,
             datapack_state_source: "saved_level_dat".into(),

@@ -9,6 +9,8 @@ exists and revision, and adds:
   mark the size incomplete. Private/ignored/linked paths are excluded.
 - last_modified_at_ms: latest observed file/folder modification within that scan;
   last_played_at_ms: saved `Data.LastPlayed` from level.dat, nullable.
+- minecraft_version: saved `Data.Version.Name` from level.dat (the release that last
+  saved the world), nullable. The launcher warns when a pack targets an older release.
 - dimensions: overworld/nether/end with present, layout and game-relative folders.
   Vanilla nested DIM-1/DIM1 and Paper-style world_nether/DIM-1 and
   world_the_end/DIM1 are parts of the same world; split folders count toward size.

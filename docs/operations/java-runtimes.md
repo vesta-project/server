@@ -45,6 +45,18 @@ Software previews now report `java_compatible`, `selected_java_major`, and nulla
 previews cannot be applied or approved. Download that major, select it after the
 job succeeds, then re-plan. An unprobeable runtime remains an explicit error.
 
+When the selected Java can't run a preview but an installed runtime of the required
+major can (managed first), the preview is made with that runtime instead and reports
+`java_switch {from_major, major, version, vendor, managed}`. Applying it writes that
+runtime into the launch with the software, so a version change switches Java in the
+same activation and rollback restores the old pair. Older launchers ignore the field.
+
+A modpack install or update whose software switch needs a Java none of the installed
+runtimes satisfy downloads the managed major first (the same verified Adoptium path as
+`POST /java/download`), then plans again and switches to it. If no runtime can be
+found or downloaded, the request fails with `pack_java_unavailable` instead of an
+expired plan. Manual software changes still offer the download in the review.
+
 Native commands: server_java_inventory / server_java_select / server_java_download.
 TS: native-java.ts ServerJavaRuntime / ServerJavaInventory, javaInventory / javaSelect /
 javaDownload, and hosting-native.ts SoftwarePlan's compatibility fields. Fixtures

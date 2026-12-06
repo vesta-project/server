@@ -268,7 +268,10 @@ pub(crate) fn open(
         original,
         Arc::new(hooks),
     )
-    .map(Some)
+    .map(|service| {
+        service.set_java_config(config.clone());
+        Some(service)
+    })
 }
 pub(crate) fn identity(
     config: &HostConfiguration,
