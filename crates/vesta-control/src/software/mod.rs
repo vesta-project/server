@@ -11,8 +11,8 @@ mod store;
 mod worker;
 pub use custom::{CustomJarPlan, CustomJarRequest};
 pub use model::{
-    ApplyRequest, Installation, Job, PlanRequest, PreparedPlan, PreparedRollback, Result,
-    RollbackRequest, SoftwareError, Status,
+    ApplyRequest, Installation, JavaSwitch, Job, PlanRequest, PreparedPlan, PreparedRollback,
+    Result, RollbackRequest, SoftwareError, Status,
 };
 pub use runtime::{RuntimeHooks, StoppedGuard};
 
@@ -91,6 +91,8 @@ struct Inner {
     wake: Condvar,
     cancel: AtomicBool,
     update_barrier: std::sync::OnceLock<Arc<crate::machine::UpdateBarrier>>,
+    /// Where installed Java runtimes are found, so a plan can switch to one that fits.
+    java_config: std::sync::OnceLock<crate::config::HostConfiguration>,
     #[cfg(test)]
     completion_probe: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
@@ -159,6 +161,7 @@ impl SoftwareService {
             wake: Condvar::new(),
             cancel: AtomicBool::new(false),
             update_barrier: std::sync::OnceLock::new(),
+            java_config: std::sync::OnceLock::new(),
             #[cfg(test)]
             completion_probe: Mutex::new(None),
         });
@@ -174,6 +177,10 @@ impl SoftwareService {
             inner,
             worker: Some(worker),
         })
+    }
+    /// Lets plans look for an installed Java that fits when the selected one doesn't.
+    pub fn set_java_config(&self, config: crate::config::HostConfiguration) {
+        let _ = self.inner.java_config.set(config);
     }
     pub fn set_update_barrier(&self, barrier: Arc<crate::machine::UpdateBarrier>) {
         let _ = self.inner.update_barrier.set(barrier);
@@ -509,21 +516,53 @@ impl SoftwareHandle {
         if before.recovery_required {
             return Err(SoftwareError::RecoveryRequired);
         }
-        let plan = self
+        let selection = vesta_server_install::Selection {
+            version: Some(request.version),
+            build: request.build,
+            loader_version: request.loader_version,
+            experimental: request.experimental,
+        };
+        let selected = self.selected_java_path(subject)?;
+        let mut plan = self
             .inner
             .installer
             .plan_preview(
                 request.software,
-                &vesta_server_install::Selection {
-                    version: Some(request.version),
-                    build: request.build,
-                    loader_version: request.loader_version,
-                    experimental: request.experimental,
-                },
-                &self.selected_java_path(subject)?,
+                &selection,
+                &selected,
                 &SilentProgressReporter,
             )
             .await?;
+        // A version change can need a different Java. When the selected one can't run
+        // it but an installed runtime of the required major can, plan with that one:
+        // applying the plan then switches the server's Java with the software.
+        let mut java_switch = None;
+        if !plan.runtime_compatible()
+            && let Some(runtime) = self
+                .installed_java(&selected, plan.java_requirement().major)
+                .await
+        {
+            let retry = self
+                .inner
+                .installer
+                .plan_preview(
+                    request.software,
+                    &selection,
+                    std::path::Path::new(&runtime.path),
+                    &SilentProgressReporter,
+                )
+                .await?;
+            if retry.runtime_compatible() {
+                java_switch = Some(JavaSwitch {
+                    from_major: plan.selected_java_major(),
+                    major: runtime.major,
+                    version: runtime.version,
+                    vendor: runtime.vendor,
+                    managed: runtime.managed,
+                });
+                plan = retry;
+            }
+        }
         let after = self.status(subject)?;
         if after.revision != before.revision || after.recovery_required {
             return Err(SoftwareError::RevisionConflict);
@@ -548,6 +587,7 @@ impl SoftwareHandle {
             selected_java_major: plan.selected_java_major(),
             managed_download_major: (!plan.runtime_compatible())
                 .then_some(plan.java_requirement().major),
+            java_switch,
             warnings: plan.warnings().to_vec(),
             risks: vec![
                 "review_backup_before_switch",
@@ -796,21 +836,34 @@ impl SoftwareHandle {
             }
         }
         let legacy_checksum = pack_checksum_acknowledged(&target.warnings, &pack.input);
-        let prepared = self
-            .plan(
-                subject,
-                PlanRequest {
-                    software: serde_json::from_value(serde_json::json!(target.software))
-                        .map_err(|_| SoftwareError::InvalidRequest)?,
-                    version: target.minecraft_version,
-                    loader_version: target.loader_version,
-                    build: None,
-                    experimental: false,
-                },
+        let request = PlanRequest {
+            software: serde_json::from_value(serde_json::json!(target.software))
+                .map_err(|_| SoftwareError::InvalidRequest)?,
+            version: target.minecraft_version,
+            loader_version: target.loader_version,
+            build: None,
+            experimental: false,
+        };
+        let mut prepared = self.plan(subject, request.clone()).await?;
+        // The pack moves to a Minecraft version no installed Java runs: download the
+        // managed runtime it needs (never selected on its own), then plan again, which
+        // switches the server to it with the software.
+        if !prepared.java_compatible
+            && let (Some(major), Some(config)) = (
+                prepared.managed_download_major,
+                self.inner.java_config.get(),
             )
-            .await?;
+        {
+            crate::java::download(config, major).await?;
+            prepared = self.plan(subject, request).await?;
+        }
         if prepared.expected_revision != before.revision {
             return Err(SoftwareError::RevisionConflict);
+        }
+        // Still no Java for it (no download for this platform, or it didn't probe):
+        // say so, rather than failing on a plan that was never kept.
+        if !prepared.java_compatible {
+            return Err(SoftwareError::PackFailure("pack_java_unavailable"));
         }
         self.apply_inner(
             subject,
@@ -824,6 +877,17 @@ impl SoftwareHandle {
             Some(Box::new(pack)),
             Some(binding),
         )
+    }
+    /// The installed runtime to switch to for a required major (managed first), if the
+    /// host's Java locations are known and one probes successfully.
+    async fn installed_java(
+        &self,
+        selected: &std::path::Path,
+        major: u32,
+    ) -> Option<crate::java::JavaRuntime> {
+        let config = self.inner.java_config.get()?;
+        let inventory = crate::java::inventory(config, selected).await.ok()?;
+        crate::java::select_compatible(&inventory.runtimes, major).cloned()
     }
     pub fn prepare_rollback(
         &self,
