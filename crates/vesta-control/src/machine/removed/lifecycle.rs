@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     config::{BackupRepository, BackupSettings, HostConfiguration},
+    identity::Capability,
     machine::{
         imports::{browse::plain_directory, jobs},
         registry::ServerState,
@@ -148,12 +149,10 @@ pub fn list_page(
         })
         .transpose()?;
     let root = root(servers)?;
-    if host.host_role(account)?.is_none() {
-        return Err(JobError::FORBIDDEN);
-    }
     let mut records = list(&root)?;
     host.write(|c| {
-        require_owner(c, Actor::Account(account))?;
+        // Owners hold it; a delegated purge needs to see what it may delete.
+        crate::machine::access::require(c, Actor::Account(account), Capability::HostServersPurge)?;
         schema(c)?;
         let mut statement = c.prepare("SELECT record FROM machine_server_purges WHERE complete=0")?;
         let pending = statement.query_map([], |row| row.get::<_, String>(0))?
@@ -189,7 +188,7 @@ pub fn list_page(
             last = Some(format!("{}.{}", key.0, key.1));
             let state = if purge.is_some() || record.restore_until_ms <= now { "purging" } else { "restorable" };
             let name = record.display_name(&root);
-            page.push(json!({"serverId":record.server_id,"name":name,"removedAt":record.removed_at,
+            page.push(json!({"serverId":record.server_id,"revision":record.revision(),"name":name,"removedAt":record.removed_at,
                 "restoreUntil":record.restore_until,"removedBy":record.removed_by,
                 "state":state,"bytes":null,"minecraftVersion":null,"software":null}));
         }
@@ -209,7 +208,7 @@ pub fn queue_purge(
     let root = root(servers)?;
     let input = encode(request)?;
     host.write(|c| {
-        require_owner(c, Actor::Account(account))?;
+        crate::machine::access::require(c, Actor::Account(account), Capability::HostServersPurge)?;
         schema(c)?;
         if let Some(reply) = replay(c, account, "purge", key, id, &input)? {
             return Ok(reply);
@@ -254,6 +253,59 @@ pub fn queue_purge(
     })?
 }
 
+/// `DELETE /v1/removed-servers/{removalId}`: queue the purge of exactly the
+/// removal named by `revision`. The check runs in the Host write that queues
+/// it. A repeat after success finds the purge running (`purging`) or done
+/// (`gone`); there is no receipt, the revision already makes it safe to repeat.
+pub fn purge_removal(
+    host: &HostState,
+    servers: &Path,
+    account: Uuid,
+    id: Uuid,
+    revision: &str,
+    keep_backups: bool,
+    measured_bytes: Option<u64>,
+) -> JobResult<Value> {
+    let root = root(servers)?;
+    host.write(|c| {
+        crate::machine::access::require(c, Actor::Account(account), Capability::HostServersPurge)?;
+        schema(c)?;
+        if let Some(complete) = purge_state(c, id)? {
+            return Ok(Err(JobError(if complete { "gone" } else { "purging" })));
+        }
+        let record = match removed_record(&root, id) {
+            Ok(record) => record,
+            Err(error) => return Ok(Err(error)),
+        };
+        let deleted = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM machine_servers WHERE server_id=? AND state='deleted')",
+            [id.to_string()],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !deleted {
+            return Ok(Err(JobError("not_found")));
+        }
+        if record.revision() != revision {
+            return Ok(Err(JobError("precondition_failed")));
+        }
+        let now = host.now_ms();
+        let started_at = super::super::sessions::timestamp(now);
+        insert_purge(c, &record, &started_at, keep_backups)?;
+        changed(
+            c,
+            false,
+            "server_purging",
+            &account.to_string(),
+            &id.to_string(),
+            now,
+        )?;
+        Ok(Ok(
+            json!({"removalId":id,"serverId":id,"revision":record.revision(),
+            "purgeStartedAt":started_at,"keepBackups":keep_backups,"bytes":measured_bytes}),
+        ))
+    })?
+}
+
 pub fn restore_remote(
     host: &HostState,
     servers: &Path,
@@ -262,7 +314,22 @@ pub fn restore_remote(
     key: Uuid,
     request: &RestoreRequest,
 ) -> JobResult<Value> {
-    restore_inner(host, servers, id, Some((account, key)), request).map(|(_, value)| value)
+    restore_inner(host, servers, id, Some((account, key)), request, None).map(|(_, value)| value)
+}
+
+/// `POST /v1/removed-servers/{removalId}/restore`: as `restore_remote`, and
+/// when `expected` is given it must name the current removal (`precondition_failed`).
+pub fn restore_removal(
+    host: &HostState,
+    servers: &Path,
+    account: Uuid,
+    id: Uuid,
+    key: Uuid,
+    request: &RestoreRequest,
+    expected: Option<&str>,
+) -> JobResult<Value> {
+    restore_inner(host, servers, id, Some((account, key)), request, expected)
+        .map(|(_, value)| value)
 }
 
 pub(super) fn restore_local(host: &HostState, servers: &Path, id: Uuid) -> JobResult<Removed> {
@@ -275,6 +342,7 @@ pub(super) fn restore_local(host: &HostState, servers: &Path, id: Uuid) -> JobRe
             name: None,
             game_port: None,
         },
+        None,
     )?
     .0
     .ok_or(JobError::UNAVAILABLE)
@@ -286,6 +354,7 @@ fn restore_inner(
     id: Uuid,
     receipt: Option<(Uuid, Uuid)>,
     request: &RestoreRequest,
+    expected: Option<&str>,
 ) -> JobResult<(Option<Removed>, Value)> {
     let root = root(servers)?;
     let input = encode(request)?;
@@ -313,6 +382,9 @@ fn restore_inner(
             Err(JobError("not_found")) => return Ok(Err(JobError("gone"))),
             Err(error) => return Ok(Err(error)),
         };
+        if expected.is_some_and(|expected| expected != record.revision()) {
+            return Ok(Err(JobError("precondition_failed")));
+        }
         if record.restore_until_ms <= host.now_ms() {
             return Ok(Err(JobError("purging")));
         }
