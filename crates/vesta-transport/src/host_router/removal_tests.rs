@@ -363,3 +363,11 @@ fn req_host_management_wire_grants_memberships_and_disables_one_server() {
     assert_eq!(status, 409);
     assert_eq!(reply["error"]["code"], "server_disabled");
 }
+
+#[test]
+fn asterisk_form_requests_are_refused_without_dropping_the_connection() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let (status, _, _) = host.wire().raw("OPTIONS", "*", "", b"");
+    assert_eq!(status, 400);
+}
+

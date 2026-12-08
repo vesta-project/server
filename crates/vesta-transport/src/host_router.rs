@@ -857,6 +857,10 @@ impl Application {
         if request.headers().contains_key("cookie") {
             return failure(StatusCode::BAD_REQUEST, "invalid_request");
         }
+        // Only origin-form targets name a resource; `OPTIONS *` does not.
+        if !request.uri().path().starts_with('/') {
+            return failure(StatusCode::BAD_REQUEST, "invalid_request");
+        }
         let route = route_table::lookup(request.method(), request.uri().path());
         match route.handler {
             // Server pack uploads stream to a host-private file (up to 2 GiB)
