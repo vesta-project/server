@@ -653,39 +653,11 @@ impl HostUpdateController {
         state: &HostState,
         live_supervisions: &[LiveSupervisionInfo],
     ) -> Reply {
+        // Subscribe before taking the snapshot so no event falls between them.
+        let rx = self.events.subscribe();
         let initial = HostUpdateEvent::Status(self.status(state, live_supervisions)).sse_frame();
-        let mut rx = self.events.subscribe();
         let (tx, body_rx) = tokio::sync::mpsc::channel::<Bytes>(32);
-        tokio::spawn(async move {
-            if tx.send(initial).await.is_err() {
-                return;
-            }
-            let mut keepalive = tokio::time::interval(Duration::from_secs(15));
-            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            keepalive.tick().await;
-            let deadline = tokio::time::sleep(EVENTS_LIFETIME);
-            tokio::pin!(deadline);
-            loop {
-                tokio::select! {
-                    biased;
-                    () = &mut deadline => break,
-                    msg = rx.recv() => match msg {
-                        Ok(event) => {
-                            if tx.send(event.sse_frame()).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
-                    _ = keepalive.tick() => {
-                        if tx.send(Bytes::from_static(b": keep-alive\n\n")).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        tokio::spawn(pump(initial, rx, tx, EVENTS_LIFETIME));
         Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream; charset=utf-8")
@@ -694,6 +666,66 @@ impl HostUpdateController {
             .body(ReplyBody::Stream(body_rx))
             .expect("valid SSE response")
     }
+}
+
+/// Feed one SSE response: the initial status, then events and keep-alives
+/// until `lifetime` ends, the events close or the response is dropped.
+async fn pump(
+    initial: Bytes,
+    mut rx: broadcast::Receiver<HostUpdateEvent>,
+    tx: tokio::sync::mpsc::Sender<Bytes>,
+    lifetime: Duration,
+) {
+    let deadline = tokio::time::sleep(lifetime);
+    tokio::pin!(deadline);
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await;
+    let mut frame = Some(initial);
+    loop {
+        // A client that stops reading fills the channel; the deadline still ends the stream.
+        if let Some(bytes) = frame.take() {
+            tokio::select! {
+                biased;
+                () = &mut deadline => break,
+                sent = tx.send(bytes) => if sent.is_err() { break },
+            }
+        }
+        frame = tokio::select! {
+            biased;
+            () = &mut deadline => break,
+            () = tx.closed() => break,
+            msg = rx.recv() => match msg {
+                Ok(event) => Some(event.sse_frame()),
+                Err(broadcast::error::RecvError::Lagged(_)) => None,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = keepalive.tick() => Some(Bytes::from_static(b": keep-alive\n\n")),
+        };
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn the_event_stream_ends_on_time_when_the_client_stops_reading() {
+    let (events, rx) = broadcast::channel(16);
+    let (tx, _unread) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let feeding = tokio::spawn(pump(
+        Bytes::from_static(b"initial"),
+        rx,
+        tx,
+        Duration::from_millis(100),
+    ));
+    for _ in 0..4 {
+        let _ = events.send(HostUpdateEvent::Draining {
+            target_version: "2.0.0".into(),
+            blockers: Vec::new(),
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(5), feeding)
+        .await
+        .expect("the stream outlived its lifetime")
+        .unwrap();
 }
 
 pub(super) fn dispatch(
