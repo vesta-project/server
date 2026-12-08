@@ -25,6 +25,8 @@ mod console_history;
 pub(super) mod content;
 #[path = "manage_files.rs"]
 pub(super) mod files;
+#[path = "manage_files_v1.rs"]
+pub(super) mod files_v1;
 #[path = "manage_hosting.rs"]
 pub(super) mod hosting;
 #[path = "manage_metrics.rs"]

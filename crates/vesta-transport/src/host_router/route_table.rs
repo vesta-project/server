@@ -16,6 +16,7 @@ pub(super) enum Verb {
     /// GET or HEAD.
     Read,
     Post,
+    Put,
     Patch,
     Delete,
 }
@@ -26,6 +27,7 @@ impl Verb {
             Self::Get => method == Method::GET,
             Self::Read => method == Method::GET || method == Method::HEAD,
             Self::Post => method == Method::POST,
+            Self::Put => method == Method::PUT,
             Self::Patch => method == Method::PATCH,
             Self::Delete => method == Method::DELETE,
         }
@@ -100,6 +102,8 @@ pub(super) enum Handler {
     ServerSettings,
     ServerPower,
     ServerOperations,
+    /// Files, trash and uploads (`server-files-v1`).
+    ServerFiles,
     RemovedServers,
     RemoveServer,
     ServerEnablement,
@@ -176,6 +180,7 @@ impl Route {
                 | Handler::ServerSettings
                 | Handler::ServerPower
                 | Handler::ServerOperations
+                | Handler::ServerFiles
         )
     }
     /// The audit action for this call. A power request is destructive only
@@ -256,6 +261,30 @@ const fn access_read(path: &'static str, handler: Handler) -> Route {
         pool: Pool::Read,
         etag: true,
         ..server(Verb::Get, path, handler)
+    }
+}
+
+/// Native file read: read pool, a query, and a strong body ETag where `etag`.
+const fn native_read(path: &'static str, etag: bool) -> Route {
+    Route {
+        pool: Pool::Read,
+        query: true,
+        etag,
+        ..row(Verb::Get, path, Handler::ServerFiles)
+    }
+}
+/// Native file change: refused while an update prepares.
+const fn files_write(
+    verb: Verb,
+    path: &'static str,
+    query: bool,
+    destructive: Option<&'static str>,
+) -> Route {
+    Route {
+        fence: Fence::Preparing,
+        query,
+        destructive,
+        ..row(verb, path, Handler::ServerFiles)
     }
 }
 
@@ -373,6 +402,71 @@ pub(super) static ROUTES: &[Route] = &[
         V::Any,
         "/v1/servers/{id}/operations/{id}/cancel",
         H::NativeMethod("POST"),
+    ),
+    // Files, trash and uploads. Reads run in the read pool; every change is
+    // refused while an update prepares, as the old `manage/files` routes are.
+    // Moving to the trash is undoable but audited as before; emptying a trash
+    // entry is irreversible.
+    native_read("/v1/servers/{id}/files", true),
+    files_write(V::Post, "/v1/servers/{id}/files", false, None),
+    files_write(V::Patch, "/v1/servers/{id}/files", true, None),
+    files_write(
+        V::Delete,
+        "/v1/servers/{id}/files",
+        true,
+        Some("files.delete"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/files",
+        H::NativeMethod("GET, POST, PATCH, DELETE"),
+    ),
+    native_read("/v1/servers/{id}/files/content", false),
+    files_write(V::Put, "/v1/servers/{id}/files/content", true, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/files/content",
+        H::NativeMethod("GET, PUT"),
+    ),
+    native_read("/v1/servers/{id}/files/preview", false),
+    row(
+        V::Any,
+        "/v1/servers/{id}/files/preview",
+        H::NativeMethod("GET"),
+    ),
+    native_read("/v1/servers/{id}/trash", true),
+    row(V::Any, "/v1/servers/{id}/trash", H::NativeMethod("GET")),
+    files_write(V::Post, "/v1/servers/{id}/trash/{id}/restore", false, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/trash/{id}/restore",
+        H::NativeMethod("POST"),
+    ),
+    files_write(
+        V::Delete,
+        "/v1/servers/{id}/trash/{id}",
+        false,
+        Some("files.trash.purge"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/trash/{id}",
+        H::NativeMethod("DELETE"),
+    ),
+    // One upload mechanism: reserve, stage chunks with Content-Range, then
+    // name the upload in the write that consumes it.
+    files_write(V::Post, "/v1/servers/{id}/uploads", false, None),
+    row(V::Any, "/v1/servers/{id}/uploads", H::NativeMethod("POST")),
+    Route {
+        pool: Pool::Read,
+        ..row(V::Get, "/v1/servers/{id}/uploads/{id}", H::ServerFiles)
+    },
+    files_write(V::Put, "/v1/servers/{id}/uploads/{id}", false, None),
+    files_write(V::Delete, "/v1/servers/{id}/uploads/{id}", false, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/uploads/{id}",
+        H::NativeMethod("GET, PUT, DELETE"),
     ),
     Route {
         query: true,
@@ -633,3 +727,147 @@ pub(super) static ENABLEMENT_FENCE: Route = Route {
     fence: Fence::Preparing,
     ..row(V::Patch, "/v1/servers/{id}", H::ServerSettings)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// File reads run in the read pool and are never fenced; every change is
+    /// refused while an update prepares; only emptying the trash is irreversible
+    /// (moving to the trash stays audited, as the old bulk delete was).
+    #[test]
+    fn native_file_rows_carry_pool_fence_and_audit() {
+        let server = "/v1/servers/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let upload = "0123456789abcdef0123456789abcdef";
+        for (method, path, pool, fence, etag, destructive) in [
+            (Method::GET, "files", Pool::Read, Fence::Cutover, true, None),
+            (
+                Method::GET,
+                "files/content",
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "files/preview",
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                None,
+            ),
+            (Method::GET, "trash", Pool::Read, Fence::Cutover, true, None),
+            (
+                Method::POST,
+                "files",
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "files",
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                "files",
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                Some("files.delete"),
+            ),
+            (
+                Method::PUT,
+                "files/content",
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "trash/abc/restore",
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                "trash/abc",
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                Some("files.trash.purge"),
+            ),
+            (
+                Method::POST,
+                "uploads",
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::PUT,
+                &format!("uploads/{upload}"),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                &format!("uploads/{upload}"),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                &format!("uploads/{upload}"),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                None,
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(route.handler, Handler::ServerFiles, "{method} {path}");
+            assert!(route.native() && route.server() && route.auth == Auth::Session);
+            assert_eq!(
+                (route.pool, route.fence, route.etag, route.destructive),
+                (pool, fence, etag, destructive),
+                "{method} {path}"
+            );
+        }
+        for (method, path, allow) in [
+            (Method::PUT, "files", "GET, POST, PATCH, DELETE"),
+            (Method::POST, "files/content", "GET, PUT"),
+            (Method::POST, "trash", "GET"),
+            (Method::GET, "uploads", "POST"),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                route.handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+        }
+        // The old routes and the follow stream are unchanged.
+        let follow = lookup(&Method::GET, &format!("{server}/manage/files/follow"));
+        assert_eq!(follow.handler, Handler::Stream);
+        let old = lookup(&Method::POST, &format!("{server}/manage/files/delete"));
+        assert_eq!(
+            (old.handler, old.destructive),
+            (Handler::Worker, Some("files.delete"))
+        );
+    }
+}

@@ -1438,6 +1438,7 @@ impl Application {
             | Handler::PackTicket
             | Handler::ServerPower
             | Handler::ServerOperations
+            | Handler::ServerFiles
             | Handler::Worker => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
@@ -1484,6 +1485,7 @@ impl Application {
                     "server-power-v1",
                     "server-operations-v1",
                     "server-settings-v1",
+                    "server-files-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1717,6 +1719,28 @@ impl Application {
                     path: suffix,
                     query,
                     idempotency_key: h("idempotency-key"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerFiles {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::files_v1::dispatch(
+                &host,
+                crate::manage::files_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    idempotency_key: h("idempotency-key"),
+                    if_match: h("if-match"),
+                    if_none_match: h("if-none-match"),
+                    range: h("range"),
+                    if_range: h("if-range"),
+                    content_range: h("content-range"),
                     body: bytes,
                 },
             );

@@ -518,6 +518,414 @@ fn host_default_access_discovery_and_pack_bans() {
         &owner,
         &stranger_token,
     );
+    v1_files_trash_and_uploads(
+        transport.local_addr(),
+        &state,
+        base,
+        server,
+        &owner,
+        &stranger_token,
+    );
+}
+
+/// Native files, trash and uploads on the stopped fixture server.
+fn v1_files_trash_and_uploads(
+    address: std::net::SocketAddr,
+    state: &HostState,
+    base: &Path,
+    server: Uuid,
+    owner: &str,
+    stranger: &str,
+) {
+    use sha2::{Digest, Sha256};
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    // One connection per call: each connection serves a bounded number of requests.
+    let call = |method: &str, path: &str, headers: &str, body: &[u8]| {
+        let mut wire = Wire::connect(address);
+        let (status, bytes, _) = wire.raw(
+            method,
+            &format!("/v1/servers/{server}/{path}"),
+            &format!("Authorization: {owner}\r\n{headers}"),
+            body,
+        );
+        (status, bytes, wire.3)
+    };
+    let json_of = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
+    let key = |name: &str| format!("Idempotency-Key: v1-files-test-{name:0>8}\r\n");
+
+    let mut wire = Wire::connect(address);
+    let (_, info) = wire.request("GET", "/v1/host", Value::Null, Some(owner));
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("server-files-v1"))
+    );
+
+    // Create a file: a precondition and a key are required.
+    let content = b"line one\nline two\nline three\n";
+    let (status, bytes, _) = call(
+        "PUT",
+        "files/content?path=notes%2Fa.txt",
+        &key("w0"),
+        content,
+    );
+    assert_eq!(status, 428, "{}", json_of(&bytes));
+    assert_eq!(json_of(&bytes)["code"], "precondition_required");
+    let (status, bytes, _) = call(
+        "PUT",
+        "files/content?path=notes%2Fa.txt",
+        "If-None-Match: *\r\n",
+        content,
+    );
+    assert_eq!(
+        (status, json_of(&bytes)["code"].clone()),
+        (400, json!("idempotency_key_required"))
+    );
+    std::fs::create_dir_all(base.join("game/notes")).unwrap();
+    let (status, bytes, headers) = call(
+        "PUT",
+        "files/content?path=notes%2Fa.txt",
+        &format!("If-None-Match: *\r\n{}", key("w1")),
+        content,
+    );
+    let written = json_of(&bytes);
+    assert_eq!(status, 200, "{written}");
+    assert_eq!(written["path"], "notes/a.txt");
+    assert_eq!(written["sha256"], sha(content));
+    assert_eq!(written["size"], content.len());
+    assert_eq!(headers["etag"], format!("\"{}\"", sha(content)));
+    assert_eq!(
+        std::fs::read(base.join("game/notes/a.txt")).unwrap(),
+        content
+    );
+
+    // The path is one parameter: duplicates and escapes are refused.
+    for query in [
+        "path=notes%2Fa.txt&path=notes%2Fa.txt",
+        "path=..%2Fprivate%2Flaunch.toml",
+        "path=notes%2F..%2F..%2Fserver.toml",
+    ] {
+        let (status, bytes, _) = call("GET", &format!("files/content?{query}"), "", b"");
+        assert_eq!(status, 400, "{query}: {}", json_of(&bytes));
+    }
+
+    // Read: bytes with the SHA-256 validator, 304 when unchanged, ranges, lines.
+    let (status, bytes, headers) = call("GET", "files/content?path=notes%2Fa.txt", "", b"");
+    assert_eq!((status, bytes.as_slice()), (200, content.as_slice()));
+    let tag = headers["etag"].to_str().unwrap().to_owned();
+    assert_eq!(tag, format!("\"{}\"", sha(content)));
+    assert_eq!(headers["x-vesta-sha256"], sha(content));
+    assert!(headers.get("x-vesta-api-version").is_none());
+    let (status, _, _) = call(
+        "GET",
+        "files/content?path=notes%2Fa.txt",
+        &format!("If-None-Match: {tag}\r\n"),
+        b"",
+    );
+    assert_eq!(status, 304);
+    let (status, bytes, headers) = call(
+        "GET",
+        "files/content?path=notes%2Fa.txt",
+        "Range: bytes=0-3\r\n",
+        b"",
+    );
+    assert_eq!((status, bytes.as_slice()), (206, b"line".as_slice()));
+    assert_eq!(
+        headers["content-range"],
+        format!("bytes 0-3/{}", content.len())
+    );
+    let (status, bytes, _) = call("GET", "files/content?path=notes%2Fa.txt&lines=1", "", b"");
+    let page = json_of(&bytes);
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["size"], content.len());
+    assert!(page["prevByte"].is_u64(), "{page}");
+
+    // Overwrite needs the current validator.
+    let stale = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, bytes, _) = call(
+        "PUT",
+        "files/content?path=notes%2Fa.txt",
+        &format!("{stale}{}", key("w2")),
+        b"other",
+    );
+    let problem = json_of(&bytes);
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(problem["currentSha256"], sha(content));
+
+    // Folders, listing and metadata.
+    let (status, bytes, _) = call(
+        "POST",
+        "files",
+        &key("mkdir1"),
+        br#"{"path":"notes/sub","type":"folder"}"#,
+    );
+    assert_eq!(status, 201, "{}", json_of(&bytes));
+    let (status, bytes, headers) = call("GET", "files?path=notes", "", b"");
+    let listing = json_of(&bytes);
+    assert_eq!(status, 200, "{listing}");
+    assert!(headers["etag"].to_str().unwrap().starts_with('"'));
+    assert_eq!(listing["type"], "folder");
+    assert_eq!(
+        listing["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["path"].as_str().unwrap(), i["type"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [("notes/a.txt", "file"), ("notes/sub", "folder")]
+    );
+    assert_eq!(listing["next"], Value::Null);
+    let (status, bytes, _) = call("GET", "files?path=notes%2Fa.txt", "", b"");
+    let stat = json_of(&bytes);
+    assert_eq!(status, 200, "{stat}");
+    assert_eq!(
+        (&stat["type"], &stat["size"]),
+        (&json!("file"), &json!(content.len()))
+    );
+    // A cursor is bound to the listing it came from.
+    let (status, bytes, _) = call("GET", "files?path=notes&limit=1", "", b"");
+    let first = json_of(&bytes);
+    assert_eq!(status, 200, "{first}");
+    let cursor = first["next"].as_str().unwrap().to_owned();
+    std::fs::write(base.join("game/notes/b.txt"), b"b").unwrap();
+    let (status, bytes, _) = call(
+        "GET",
+        &format!("files?path=notes&limit=1&cursor={cursor}"),
+        "",
+        b"",
+    );
+    assert_eq!(
+        (status, json_of(&bytes)["code"].clone()),
+        (409, json!("cursor_stale"))
+    );
+
+    // Move, then delete to the trash, restore, delete again and purge.
+    let if_match = format!("If-Match: \"{}\"\r\n", sha(content));
+    let (status, bytes, _) = call(
+        "PATCH",
+        "files?path=notes%2Fa.txt",
+        &format!("{if_match}{}", key("move1")),
+        br#"{"path":"notes/sub/a.txt"}"#,
+    );
+    assert_eq!(status, 200, "{}", json_of(&bytes));
+    assert!(base.join("game/notes/sub/a.txt").is_file());
+    let (status, bytes, _) = call(
+        "DELETE",
+        "files?path=notes%2Fsub%2Fa.txt",
+        &key("del1"),
+        b"",
+    );
+    assert_eq!(
+        (status, json_of(&bytes)["code"].clone()),
+        (428, json!("precondition_required"))
+    );
+    let (status, bytes, _) = call(
+        "DELETE",
+        "files?path=notes%2Fsub%2Fa.txt",
+        &format!("{if_match}{}", key("del2")),
+        b"",
+    );
+    let deleted = json_of(&bytes);
+    assert_eq!(status, 200, "{deleted}");
+    let trash_id = deleted["trashId"].as_str().unwrap().to_owned();
+    assert!(!base.join("game/notes/sub/a.txt").exists());
+    let (status, bytes, _) = call("GET", "trash", "", b"");
+    let trash = json_of(&bytes);
+    assert_eq!(status, 200, "{trash}");
+    assert_eq!(trash["items"][0]["id"], trash_id);
+    assert_eq!(trash["items"][0]["path"], "notes/sub/a.txt");
+    let (status, bytes, _) = call(
+        "POST",
+        &format!("trash/{trash_id}/restore"),
+        &key("restore1"),
+        b"",
+    );
+    assert_eq!(status, 200, "{}", json_of(&bytes));
+    assert_eq!(
+        std::fs::read(base.join("game/notes/sub/a.txt")).unwrap(),
+        content
+    );
+    let (status, bytes, _) = call(
+        "DELETE",
+        "files",
+        &key("bulk1"),
+        &serde_json::to_vec(&json!({"items":[
+            {"path":"notes/sub/a.txt","sha256":sha(content)},
+            {"path":"notes/missing.txt","sha256":sha(b"x")},
+        ]}))
+        .unwrap(),
+    );
+    let batch = json_of(&bytes);
+    assert_eq!(status, 200, "{batch}");
+    assert!(batch["items"][0]["error"].is_null(), "{batch}");
+    assert!(batch["items"][1]["error"].is_string(), "{batch}");
+    let trash_id = batch["items"][0]["trashId"].as_str().unwrap().to_owned();
+    // Emptying a trash entry is one request; it is audited and irreversible.
+    let (status, bytes, headers) = call("DELETE", &format!("trash/{trash_id}"), "", b"");
+    assert_eq!(status, 204, "{}", json_of(&bytes));
+    assert!(
+        headers
+            .get("content-type")
+            .is_none_or(|v| v != "application/problem+json")
+    );
+    let (status, bytes, _) = call(
+        "POST",
+        &format!("trash/{trash_id}/restore"),
+        &key("restore2"),
+        b"",
+    );
+    assert_eq!(
+        (status, json_of(&bytes)["code"].clone()),
+        (404, json!("trash_entry_not_found"))
+    );
+    let (status, _, _) = call("DELETE", &format!("trash/{trash_id}"), "", b"");
+    assert_eq!(status, 404);
+    let purges = state
+        .destructive_calls(50)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.action == "files.trash.purge")
+        .map(|c| c.status)
+        .collect::<Vec<_>>();
+    assert_eq!(purges.len(), 2, "{purges:?}");
+    assert!(purges.contains(&Some(204)) && purges.contains(&Some(404)));
+
+    // Uploads: reserve, stage chunks with Content-Range (a retried chunk is
+    // accepted), then name the upload in the write.
+    let payload = b"0123456789";
+    let begin = json!({"purpose":"file","path":"notes/upload.bin","size":payload.len(),"sha256":sha(payload)});
+    let (status, bytes, headers) = call(
+        "POST",
+        "uploads",
+        &key("upload1"),
+        &serde_json::to_vec(&begin).unwrap(),
+    );
+    let upload = json_of(&bytes);
+    assert_eq!(status, 201, "{upload}");
+    let id = upload["uploadId"].as_str().unwrap().to_owned();
+    assert_eq!(upload["received"], 0);
+    assert_eq!(upload["chunkSize"], 1024 * 1024);
+    assert!(upload["expiresAt"].is_i64());
+    assert_eq!(
+        headers["location"],
+        format!("/v1/servers/{server}/uploads/{id}")
+    );
+    let chunk = |range: &str, body: &[u8]| {
+        call(
+            "PUT",
+            &format!("uploads/{id}"),
+            &format!("Content-Range: {range}\r\n"),
+            body,
+        )
+    };
+    assert_eq!(chunk("bytes 0-5/10", &payload[..6]).0, 200);
+    assert_eq!(chunk("bytes 0-5/10", &payload[..6]).0, 200);
+    let (status, bytes, _) = chunk("bytes 0-5/10", b"xxxxxx");
+    assert_eq!(
+        (status, json_of(&bytes)["code"].clone()),
+        (409, json!("upload_offset_conflict"))
+    );
+    let (status, bytes, _) = chunk("bytes 6-9/11", &payload[6..]);
+    assert_eq!(
+        (status, json_of(&bytes)["code"].clone()),
+        (400, json!("content_range_invalid"))
+    );
+    let (status, bytes, _) = call("GET", &format!("uploads/{id}"), "", b"");
+    assert_eq!(
+        (status, json_of(&bytes)["received"].clone()),
+        (200, json!(6))
+    );
+    let (status, bytes, _) = call(
+        "PUT",
+        &format!("files/content?path=notes%2Fupload.bin&uploadId={id}"),
+        &format!("If-None-Match: *\r\n{}", key("commit0")),
+        b"",
+    );
+    assert_eq!(
+        (status, json_of(&bytes)["code"].clone()),
+        (409, json!("upload_incomplete"))
+    );
+    let (status, bytes, _) = chunk("bytes 6-9/10", &payload[6..]);
+    assert_eq!(
+        (status, json_of(&bytes)["received"].clone()),
+        (200, json!(10))
+    );
+    let (status, bytes, _) = call(
+        "PUT",
+        &format!("files/content?path=notes%2Fother.bin&uploadId={id}"),
+        &format!("If-None-Match: *\r\n{}", key("commit1")),
+        b"",
+    );
+    assert_eq!(
+        (status, json_of(&bytes)["code"].clone()),
+        (409, json!("upload_mismatch"))
+    );
+    let (status, bytes, _) = call(
+        "PUT",
+        &format!("files/content?path=notes%2Fupload.bin&uploadId={id}"),
+        &format!("If-None-Match: *\r\n{}", key("commit2")),
+        b"",
+    );
+    let committed = json_of(&bytes);
+    assert_eq!(status, 200, "{committed}");
+    assert_eq!(committed["sha256"], sha(payload));
+    assert_eq!(
+        std::fs::read(base.join("game/notes/upload.bin")).unwrap(),
+        payload
+    );
+    assert_eq!(call("GET", &format!("uploads/{id}"), "", b"").0, 404);
+    // Cancel discards a reservation.
+    let begin = json!({"purpose":"file","path":"notes/cancel.bin","size":3,"sha256":sha(b"abc")});
+    let (status, bytes, _) = call(
+        "POST",
+        "uploads",
+        &key("upload2"),
+        &serde_json::to_vec(&begin).unwrap(),
+    );
+    assert_eq!(status, 201, "{}", json_of(&bytes));
+    let id = json_of(&bytes)["uploadId"].as_str().unwrap().to_owned();
+    assert_eq!(call("DELETE", &format!("uploads/{id}"), "", b"").0, 204);
+    assert_eq!(call("GET", &format!("uploads/{id}"), "", b"").0, 404);
+    let (status, bytes, _) = call(
+        "POST",
+        "uploads",
+        &key("upload3"),
+        br#"{"purpose":"packDraft","path":"a","size":1,"sha256":"00"}"#,
+    );
+    assert_eq!(status, 400, "{}", json_of(&bytes));
+
+    // Raw admission files: one write behind If-Match, no confirmation step.
+    let ops = b"[]";
+    std::fs::write(base.join("game/ops.json"), ops).unwrap();
+    let (status, bytes, _) = call(
+        "PUT",
+        "files/content?path=ops.json",
+        &format!("If-Match: \"{}\"\r\n{}", sha(ops), key("ops1")),
+        b"[ ]",
+    );
+    let applied = json_of(&bytes);
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!(applied["restartNeeded"], true);
+    assert_eq!(std::fs::read(base.join("game/ops.json")).unwrap(), b"[ ]");
+
+    // Wrong methods name what is allowed; strangers see no server.
+    let (status, _, headers) = call("PATCH", "trash", "", b"");
+    assert_eq!((status, &headers["allow"]), (405, &"GET".parse().unwrap()));
+    let mut wire = Wire::connect(address);
+    let (status, bytes, _) = wire.raw(
+        "GET",
+        &format!("/v1/servers/{server}/files"),
+        &format!("Authorization: {stranger}\r\n"),
+        b"",
+    );
+    assert_eq!(
+        (status, json_of(&bytes)["code"].clone()),
+        (404, json!("server_not_found"))
+    );
 }
 
 /// `PATCH /v1/servers/{id}`, power and operations on a stopped fixture server.

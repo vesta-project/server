@@ -156,3 +156,146 @@ route), `summaryPurged`, `outcome` and `links.self`. Progress changes on
 every read, so these reads carry no ETag. This is a read model over the
 server's operations journal. Software, backup, content and automation jobs
 keep their own routes for now.
+
+## Server files, trash and uploads
+
+The Host advertises `server-files-v1` in `GET /v1/host`. The old
+`manage/files*`, `manage/trash*` and `manage/files/uploads*` routes stay
+until older launchers are retired. `manage/files/follow` (the append
+stream) is unchanged.
+
+A file is named by one `path` query parameter, a root-relative path with
+`/` separators, percent-encoded once (`?path=config%2Fexample.toml`).
+It is decoded once, a repeated parameter is `400`, and it is parsed with
+the same `RelativePath` rules as before. The file layer keeps the root
+containment, link and protected-path checks. Every parameter appears at
+most once and unknown parameters are `400`. Capabilities are those of
+the old routes (`files.list`, `files.read`, `files.create`,
+`files.overwrite`, `files.mkdir`, `files.rename`, `files.delete`).
+Reads run in the read pool. Every change is refused with
+`409 host_update_preparing` while an update prepares.
+
+Changes need an `Idempotency-Key` header (16 to 128 visible ASCII
+characters) scoped to the caller's device, this server and the route's
+intent (`400 idempotency_key_required`). Chunk uploads and upload
+cancellation do not; the upload id makes them repeatable. A replay with
+the same key and input returns the first result; another input with that
+key is `409 idempotency_conflict`.
+
+### Reading
+
+- `GET files?path=&cursor=&limit=` lists a folder (no `path`, or an empty
+  one, is the server root): `{path, type:"folder", items, next}`. Items
+  carry `name`, `path`, `type` (`file` or `folder`), `size` (files),
+  `modifiedAtMs` and `protected` (a Minecraft admission or properties
+  document at the root, which the launcher warns about when editing).
+  `limit` is 1 to 100, default 50. A cursor is bound to the server, the
+  caller's device, the folder and the listing's exact contents. When
+  entries change between pages, the next page is `409 cursor_stale` and
+  the client starts again. The reply has a strong `ETag`. When `path`
+  names a file, the reply is its metadata: `{name, path, type:"file",
+  size, protected}`.
+- `GET files/content?path=` returns the bytes.
+  - A file up to 1 MiB is returned whole with `ETag: "<sha256>"`, the
+    validator writes take, `X-Vesta-Sha256` (the same hash, so a client
+    can tell it from a streamed read) and `X-Vesta-Encoding`. `If-None-Match` with
+    that tag returns `304`.
+  - A larger file, or `decompress=1` for a gzip log, is streamed whole
+    with an opaque `ETag`.
+  - `Range: bytes=N-` resumes a streamed read. With a matching `If-Range`
+    it returns `206`, otherwise the whole file again. A closed range
+    (`bytes=a-b`, at most 4 MiB) returns that part.
+  - `lines=N` returns a JSON page of whole lines instead of bytes:
+    `{bytesBase64, encoding, startByte, endByte, nextByte, prevByte,
+    size, etag}`. It reads from the end by default, or from `fromByte`
+    in `direction` (`forward` or `backward`). This replaces
+    `files/tail` and `files/lines`.
+- `GET files/preview?path=` returns a bounded image preview, or
+  `415 unsupported_media_type`.
+
+There is no folder download (`files/archive`): the old API has none.
+
+### Changing
+
+- `PUT files/content?path=` writes the body (up to 4 MiB; use an upload
+  for more). `If-None-Match: *` creates a file and `If-Match: "<sha256>"`
+  replaces exactly that version. One of them is required
+  (`428 precondition_required`). A stale validator is
+  `412 precondition_failed` with `currentSha256`. Returns
+  `{path, sha256, size, trashId}` and the new `ETag`. `trashId` is the
+  recoverable copy of replaced bytes. Raw edits of the admission and
+  properties documents (`ops.json`, `whitelist.json`,
+  `banned-players.json`, `banned-ips.json`, `server.properties`) take
+  `If-Match`, need `config.edit`, are validated and audited as before,
+  apply in this one request and add `restartNeeded: true`. There is no
+  confirmation token.
+- `PUT files/content?path=&uploadId=` with an empty body commits a
+  finished upload. Its path and precondition must be the ones the upload
+  declared (`409 upload_mismatch`). A short or mismatched upload is
+  `409 upload_incomplete`.
+- `POST files` `{path, type:"folder"}` creates a folder: `201`.
+- `PATCH files?path=` `{path}` moves or renames a file, with
+  `If-Match: "<sha256>"`. Returns the new location and validator.
+- `DELETE files?path=` moves a file (`If-Match` required) or, with
+  `recursive=true`, a folder to the trash: `{path, trashId}`.
+  `DELETE files` with `{items:[{path, sha256?, recursive?}]}` (1 to 100
+  items, `sha256` for files, `recursive: true` for folders) moves them in
+  one batch with one receipt: `{batchId, items:[{path, trashId, error}]}`.
+  Items fail independently; the batch is not atomic. Deletes are audited
+  as `files.delete`.
+
+### Trash
+
+- `GET trash?cursor=&limit=` lists the caller's trashed copies, oldest
+  first, paged as above: `{id, path, type, sha256, size, trashedAtMs,
+  expiresAtMs, batchId}`. Copies expire by the Host's trash policy.
+- `POST trash/{id}/restore` puts a copy back at its old path. Returns
+  `{id, sha256, size}`. `404 trash_entry_not_found` when it is gone.
+  Something now at that path is `409 restore_target_exists`. Restoring an
+  admission document stays refused.
+- `DELETE trash/{id}` removes a copy for good: `204`. It needs
+  `files.delete` on the original path, is audited as `files.trash.purge`
+  and is the only irreversible file call. A copy held by an unfinished
+  change is `409 recovery_required`.
+
+### Uploads
+
+One mechanism stages large bodies in a Host-private file. Today it
+serves file writes. Its limits are those of the old file uploads: 1 MiB
+chunks, 256 MiB per file, the per-device, global and staged-byte
+reservations, and a fixed expiry that chunks do not extend.
+
+- `POST uploads` `{purpose:"file", path, size, sha256, expectedSha256?}`
+  reserves an upload for the file it will write. Without `expectedSha256`
+  it can only create a file. The caller needs `files.create` (or
+  `files.overwrite` with `expectedSha256`) on that path now, and again at
+  every chunk and at the commit. Returns `201` with `{uploadId, purpose,
+  path, size, received, chunkSize, expiresAt}` (ms) and `Location`.
+  An unknown purpose is `400 upload_purpose_unsupported`.
+- `PUT uploads/{uploadId}` with `Content-Range: bytes a-b/size` stages
+  one chunk of at most `chunkSize` bytes at offset `a`. `size` must be
+  the declared size. Bytes already staged may be sent again when they
+  match, so a client resumes from `received` or simply resends its last
+  chunk. A gap or different bytes are `409 upload_offset_conflict`.
+  Returns the upload.
+- `GET uploads/{uploadId}` returns the upload, so a client can resume.
+- `DELETE uploads/{uploadId}` discards it: `204`.
+- Uploads belong to the caller's device. Another caller's id is
+  `404 upload_not_found`.
+
+Later slices move the other upload paths onto this one. They add a
+`purpose` and keep their own staging and checks behind it:
+
+- `packDraftFile` for `pack/draft/uploads/{begin,chunk,finish,cancel}`:
+  `POST uploads` carries the draft path; the pack draft file write takes
+  `uploadId`.
+- `resourcePack` for `resource-packs/uploads/*`: the build request takes
+  `uploadId`.
+- `serverCreate` on `POST /v1/host/uploads` (before a server exists),
+  replacing the single streamed `POST /v1/host/creates/uploads` (up to
+  2 GiB, owner only). Chunks keep that cap and stream to the same private
+  file. `POST /v1/servers` with `source: upload` takes `uploadId`.
+
+`POST uploads` dispatches on `purpose` to that consumer's reservation,
+`PUT` and `DELETE` to its chunk and cancel, and the consumer's commit
+names `uploadId`. The wire shape above does not change.
