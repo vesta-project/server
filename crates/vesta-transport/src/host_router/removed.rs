@@ -89,6 +89,10 @@ pub(super) fn removed_routes(
         return failure(StatusCode::NOT_FOUND, "not_found");
     };
     let (id, action) = suffix.split_once('/').unwrap_or((suffix, ""));
+    // `removed/{id}/` is not another spelling of purge; only the audited row is.
+    if suffix.contains('/') && action.is_empty() {
+        return failure(StatusCode::NOT_FOUND, "not_found");
+    }
     let Ok(id) = Uuid::parse_str(id) else {
         return failure(StatusCode::NOT_FOUND, "not_found");
     };
