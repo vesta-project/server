@@ -1762,24 +1762,14 @@ fn is_fenced_during_preparing(path: &str) -> bool {
             || suffix.starts_with("manage/resource-packs")
             || suffix.starts_with("manage/operations")
             || suffix.starts_with("manage/lifecycle")
-            || suffix == "manage/enabled"
-            || matches!(
-                suffix,
-                "manage/start"
-                    | "manage/stop"
-                    | "manage/restart"
-                    | "manage/kill"
-                    | "manage/server/start"
-                    | "manage/server/stop"
-                    | "manage/server/restart"
-                    | "manage/server/kill"
-            );
+            || suffix == "manage/enabled";
     }
     false
 }
 
 fn lan(ip: std::net::IpAddr) -> bool {
-    match ip {
+    // A dual-stack listener reports IPv4 peers as IPv4-mapped IPv6 addresses.
+    match ip.to_canonical() {
         std::net::IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
         std::net::IpAddr::V6(v) => {
             v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local()
