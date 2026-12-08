@@ -219,12 +219,13 @@ impl Route {
     }
 }
 
-/// The row serving this request. The last row matches every path.
+/// The row serving this request. Anything no row names, including a request
+/// target that is not a path, gets the final catch-all row.
 pub(super) fn lookup(method: &Method, path: &str) -> &'static Route {
     ROUTES
         .iter()
         .find(|route| route.matches(method, path))
-        .expect("the table ends with a catch-all row")
+        .unwrap_or(&ROUTES[ROUTES.len() - 1])
 }
 
 const fn row(verb: Verb, path: &'static str, handler: Handler) -> Route {

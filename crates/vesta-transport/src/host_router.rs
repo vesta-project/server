@@ -894,6 +894,10 @@ impl Application {
         if request.headers().contains_key("cookie") {
             return failure(StatusCode::BAD_REQUEST, "invalid_request");
         }
+        // Only origin-form targets name a resource; `OPTIONS *` does not.
+        if !request.uri().path().starts_with('/') {
+            return failure(StatusCode::BAD_REQUEST, "invalid_request");
+        }
         match route.handler {
             Handler::NativeMethod(allow) => {
                 let mut reply =
