@@ -371,3 +371,46 @@ fn asterisk_form_requests_are_refused_without_dropping_the_connection() {
     assert_eq!(status, 400);
 }
 
+#[test]
+fn a_trailing_slash_does_not_purge_a_removed_server_outside_the_audit() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let owner = host.state.snapshot().unwrap().primary_account_id.unwrap();
+    let id = Uuid::new_v4();
+    host.state
+        .register_server(
+            Actor::Account(owner),
+            &ServerEntry {
+                server_id: id,
+                name: "Discard".to_owned(),
+                game_port: free_port(),
+                state: ServerState::Stopped,
+                visibility: Visibility::Private,
+            },
+            host.state.snapshot().unwrap().revision,
+        )
+        .unwrap();
+    let root = host.router.imports().unwrap().servers_root();
+    std::fs::create_dir_all(root.join(id.to_string()).join("game")).unwrap();
+    let removal = json!({"confirmName":"Discard","idempotencyKey":Uuid::new_v4()});
+    let (status, removed) = host.call(
+        "DELETE",
+        &format!("/v1/host/servers/{id}"),
+        removal,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{removed}");
+    let audited = host.state.destructive_calls(10).unwrap().len();
+
+    let headers = format!(
+        "Authorization: {}\r\nContent-Type: application/json\r\nIdempotency-Key: {}\r\n",
+        host.owner,
+        Uuid::new_v4()
+    );
+    let body = serde_json::to_vec(&json!({"confirmName":"Discard","keepBackups":false})).unwrap();
+    let path = format!("/v1/host/servers/removed/{id}/");
+    let (status, _, _) = host.wire().raw("DELETE", &path, &headers, &body);
+    assert_eq!(status, 404);
+    assert_eq!(host.state.destructive_calls(10).unwrap().len(), audited);
+    let (_, page) = host.call("GET", "/v1/host/servers/removed", Value::Null, &host.owner);
+    assert_eq!(page["servers"][0]["serverId"], json!(id), "{page}");
+}
