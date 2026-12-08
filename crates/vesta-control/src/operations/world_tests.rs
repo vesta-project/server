@@ -652,6 +652,26 @@ fn a_new_world_is_undone_by_selecting_the_kept_world_again() {
     assert!(select("plugins", &active.revision, "plain-folder").is_err());
     assert!(select("../world", &active.revision, "escape-select").is_err());
 
+    // Switching the active world is the owner's, as a new world is.
+    let as_role = |role: &str| {
+        h.db.write(|c| {
+            c.execute(
+                "UPDATE role_assignments SET role_id=?1 WHERE principal_id=?2",
+                rusqlite::params![role, h.subject.principal.as_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    as_role("administrator");
+    let before = fs::read(h.cwd.join("server.properties")).unwrap();
+    assert!(matches!(
+        select("world", &active.revision, "admin-select"),
+        Err(crate::files::FileError::Control(_))
+    ));
+    assert_eq!(fs::read(h.cwd.join("server.properties")).unwrap(), before);
+    as_role("owner");
+
     let switched = select("world", &active.revision, "undo-select").unwrap();
     assert_eq!(switched["previous_world"], fresh.as_str());
     let world = files.world(&h.subject).unwrap();
