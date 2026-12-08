@@ -418,6 +418,14 @@ impl PackReleases {
                 .is_some_and(|v| v["allow_custom_content"] == true))
         })?)
     }
+    /// Whether a published source is configured and present, without preparing
+    /// an artifact or allocating a new player-offering revision.
+    pub fn offering_summary(
+        &self,
+    ) -> Result<(bool, super::workspace::ClientPackMode), ReleaseError> {
+        super::delivery::summary(&self.db)
+    }
+
     pub fn offered(&self) -> Result<Option<PackRelease>, ReleaseError> {
         super::delivery::offered(&self.db, &self.artifacts)
     }

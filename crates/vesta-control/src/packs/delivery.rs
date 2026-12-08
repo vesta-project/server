@@ -31,6 +31,48 @@ pub(super) fn initialize(db: &StateDatabase) -> Result<()> {
 fn unavailable() -> ReleaseError {
     PackError::Unavailable.into()
 }
+pub(super) fn summary(db: &StateDatabase) -> Result<(bool, ClientPackMode)> {
+    Ok(db.read_with(|tx| {
+        let c = tx.connection();
+        let configured: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='client_pack_config')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !configured {
+            let published = super::releases::current(c, db.server_id())?.is_some();
+            return Ok((
+                published,
+                if published {
+                    ClientPackMode::Custom
+                } else {
+                    ClientPackMode::None
+                },
+            ));
+        }
+        let raw: Option<String> = c
+            .query_row(
+                "SELECT body FROM client_pack_config WHERE server_id=?",
+                [db.server_id()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let config: ClientPackConfig = raw
+            .map(|r| serde_json::from_str(&r).map_err(|_| unavailable()))
+            .transpose()?
+            .unwrap_or_default();
+        let published = match config.mode {
+            ClientPackMode::None => false,
+            ClientPackMode::Custom => super::releases::current(c, db.server_id())?.is_some(),
+            ClientPackMode::ServerModpack => {
+                super::workspace::server_link::read_link(c, db.server_id())?
+                    .is_some_and(|link| link.installed.is_some())
+            }
+        };
+        Ok((published, config.mode))
+    })?)
+}
+
 pub(super) fn offered(
     db: &StateDatabase,
     artifacts: &PackArtifacts,

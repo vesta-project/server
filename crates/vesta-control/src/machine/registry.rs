@@ -68,6 +68,12 @@ pub struct ServerEntry {
     pub visibility: Visibility,
 }
 
+pub struct ServerAccessView {
+    pub entry: ServerEntry,
+    pub role: EffectiveRole,
+    pub capabilities: std::collections::BTreeSet<crate::identity::Capability>,
+}
+
 impl HostState {
     /// Deleted ids remain tombstoned and can never be reused. Active names
     /// and ports are unique across all servers.
@@ -245,25 +251,60 @@ impl HostState {
         })
     }
     pub fn visible_servers(&self, account: Uuid) -> Result<Vec<(ServerEntry, EffectiveRole)>> {
+        self.read(|c| visible_servers_in(c, account))
+    }
+
+    pub fn visible_server_access(&self, account: Uuid) -> Result<(u64, Vec<ServerAccessView>)> {
         self.read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT server_id FROM machine_servers WHERE state!='deleted' ORDER BY server_id",
-            )?;
-            let ids = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut entries = Vec::new();
-            for id in ids {
-                let id = uuid(id)?;
-                if let Some(role) = effective_role_in(c, account, id)?
-                    && let Some(entry) = server_in(c, id)?
-                {
-                    entries.push((entry, role));
-                }
+            let revision = snapshot_in(c)?.auth_generation;
+            let mut views = Vec::new();
+            for (entry, role) in visible_servers_in(c, account)? {
+                let capabilities = super::roles::effective(c, entry.server_id, account, role)?;
+                views.push(ServerAccessView {
+                    entry,
+                    role,
+                    capabilities,
+                });
             }
-            Ok(entries)
+            Ok((revision, views))
         })
     }
+
+    pub fn server_access_view(&self, account: Uuid, id: Uuid) -> Result<Option<ServerAccessView>> {
+        self.read(|c| {
+            let Some(role) = effective_role_in(c, account, id)? else {
+                return Ok(None);
+            };
+            let Some(entry) = server_in(c, id)? else {
+                return Ok(None);
+            };
+            let capabilities = super::roles::effective(c, id, account, role)?;
+            Ok(Some(ServerAccessView {
+                entry,
+                role,
+                capabilities,
+            }))
+        })
+    }
+}
+
+fn visible_servers_in(c: &Connection, account: Uuid) -> Result<Vec<(ServerEntry, EffectiveRole)>> {
+    let mut stmt = c.prepare(
+        "SELECT server_id FROM machine_servers WHERE state!='deleted' ORDER BY server_id",
+    )?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut entries = Vec::new();
+    for id in ids {
+        let id = uuid(id)?;
+        if let Some(role) = effective_role_in(c, account, id)?
+            && let Some(entry) = server_in(c, id)?
+        {
+            entries.push((entry, role));
+        }
+    }
+    Ok(entries)
 }
 fn validate(entry: &ServerEntry) -> Result<()> {
     if entry.server_id.is_nil()

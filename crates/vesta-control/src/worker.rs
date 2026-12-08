@@ -172,9 +172,43 @@ pub struct LiveSupervisionInfo {
     pub state_db_path: Option<std::path::PathBuf>,
 }
 
+/// The latest in-process game observations for a server card.
+#[derive(Clone, Copy)]
+pub struct ServerActivity {
+    pub lifecycle: Option<crate::motd::State>,
+    pub players_online: Option<u32>,
+    pub players_max: Option<u32>,
+}
+
+impl ServerActivity {
+    pub fn read(host: &NetworkHost) -> Option<Self> {
+        let runtime = host.runtime();
+        let game = runtime.game_snapshot().ok()?;
+        let ping = runtime
+            .readiness()
+            .ok()
+            .filter(|view| game.generation.is_some() && view.generation == game.generation)
+            .and_then(|view| view.players);
+        let players_online = runtime
+            .last_player_count(game.generation)
+            .map(|(online, _)| online)
+            .or(ping.map(|(online, _)| online));
+        Some(Self {
+            lifecycle: host.sleep().public_state(runtime).ok(),
+            players_online,
+            players_max: ping
+                .map(|(_, max)| max)
+                .or_else(|| runtime.last_player_max(game.generation)),
+        })
+    }
+}
+
 /// Stable seam for future authenticated IPC. Subjects and policy are data only;
 /// the returned facade is the temporary in-process dispatch adapter.
 pub trait ServerWorker: Send + Sync {
+    fn card_activity(&self) -> Option<ServerActivity> {
+        None
+    }
     fn server_id(&self) -> Uuid;
     /// Only the immutable published asset service; never management authority.
     fn public_resource_packs(&self) -> Option<crate::resource_packs::hosting::Handle> {
@@ -408,6 +442,9 @@ impl Worker {
     }
 }
 impl ServerWorker for WorkerHandle {
+    fn card_activity(&self) -> Option<ServerActivity> {
+        ServerActivity::read(&self.network)
+    }
     fn minecraft_version(&self) -> Option<String> {
         Some(self.network.minecraft_version()).filter(|version| !version.is_empty())
     }
