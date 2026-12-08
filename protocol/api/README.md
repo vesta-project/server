@@ -160,8 +160,9 @@ Reads need `tasks.view`. An operation has `operationId`, `kind`, `state`,
 rechecks), timestamps, `actor`, `summary` (redacted as for the old
 route), `summaryPurged`, `outcome` and `links.self`. Progress changes on
 every read, so these reads carry no ETag. This is a read model over the
-server's operations journal, plus backup jobs as `backup-<jobId>`.
-Software, content and automation jobs keep their own routes for now.
+server's operations journal, plus backup jobs as `backup-<jobId>` and
+software jobs as `software-<jobId>` (see Server software). Content and
+automation jobs keep their own routes for now.
 
 ## Server files, trash and uploads
 
@@ -425,6 +426,121 @@ Changes need `If-Match` with the active world's `revision` and an
   runs it is sent to the console and answers `202` with the operation;
   while stopped the world's data is edited and it answers `200` with
   `{id, enabled, revision}`. `404 datapack_not_found` when unknown.
+
+## Server software
+
+The Host advertises `server-software-v1` in `GET /v1/host`. The old
+`manage/software*` routes (`plan`, `apply`, `rollback/plan`, `rollback`,
+`custom-jar/plan`, `custom-jar/apply`, `restore-managed/plan`, `versions`,
+`releases`, `jobs`) and their confirmation tokens stay until older launchers
+are retired. Software belongs to the Host owner: every route needs the owner
+role and `content.install` (`403 management_forbidden` otherwise). Plans and
+applies are refused with `409 host_update_preparing` while an update
+prepares. A server whose launch Vesta does not manage answers `GET software`
+with `available: false` and the other routes with
+`503 software_runtime_unavailable`.
+
+- `GET software` returns `{available, revision, current, previous,
+  rollbackAvailable, recoveryRequired, catalog}` with a strong `ETag`. An
+  installation is `{software, version, build, loaderVersion, customJar,
+  managed}`; `customJar` is `{path}` when the server runs an owner-chosen
+  jar, and `managed` is false then. `catalog` lists each software with
+  `automatic`, `unavailableReason`, `source`, `licence`, `eula`, `caution`.
+- `GET software/releases?kind=&version=&cursor=&limit=` lists what can be
+  installed: the versions `kind` (a software id such as `paper`) offers, or
+  with `version` that version's builds (`{id, build, loaderVersion}`).
+  `{kind, version, items, next}`; `limit` 1 to 200, default 100. It asks the
+  provider, so it can be slow or `503 server_install.*`.
+
+### POST /v1/servers/{id}/software/plans
+
+Body `{change, ...}`:
+
+| change | members |
+|---|---|
+| `install` | `software`, `version`, `build?`, `loaderVersion?`, `experimental?` |
+| `update` | as `install`, with the software the server runs now |
+| `rollback` | none |
+| `customJar` | `path` (a jar in the server folder) or `uploadId` |
+| `restoreManaged` | none |
+
+Unknown members are `400`. A custom jar from the launcher's disk goes
+through the shared uploads: `POST uploads {purpose:"file", path, size,
+sha256}` with a `.jar` path, its chunks, then `{change:"customJar",
+uploadId}` once it is complete (`409 upload_incomplete` before). Planning
+writes nothing; the plan's apply writes the upload to its path just before
+the switch, and refuses (`412 plan_stale`) if the written jar is not the
+uploaded one.
+
+Returns `201` with `ETag: "<digest>"`:
+`{planId, digest, expiresAt, change, revision, changes, warnings, risks,
+applicable, details}`.
+
+- `changes`: `from` and `to` (installations), `replace` (`launch`, and
+  `java` when the plan switches the server to another installed Java),
+  `download` (`{path, size}` of each file the install fetches), `write`
+  (`{path, size, sha256, uploadId}` for an uploaded jar) and `keep`
+  (`world`, `configuration`, `content`, and `customJarFile` when leaving a
+  custom jar: the file stays).
+- `details`: for installs `java` (`{major, evidence}`), `javaCompatible`,
+  `selectedJavaMajor`, `managedDownloadMajor`, `javaSwitch` and
+  `legacyChecksum`; for a custom jar `mainClass` (null for an upload until
+  it is written).
+- `applicable: false` when no Java on the Host runs the plan. It is shown
+  for review; applying it is `409 software_java_incompatible`. Download
+  that Java and plan again.
+- `warnings` and `risks` are codes. Applying the plan accepts them: the
+  digest covers them.
+- `expiresAt` is in ms; a plan lasts 2 minutes. Plans live in the server's
+  memory (lost on restart), at most 4 per caller and 32 in all, the oldest
+  dropped first.
+
+Refusals: `409 software_previous_unavailable` (nothing to roll back to or
+no managed software to return to), `409 software_recovery_required` (a
+change stopped part-way: only a rollback can be planned),
+`409 software_busy`, `409 software_revision_conflict` (the software changed
+while planning), `400 invalid_request`, `404 upload_not_found`.
+
+### POST /v1/servers/{id}/software/plans/{planId}/apply
+
+No body (or `{}`). `If-Match: "<digest>"` is required. There is no
+confirmation token: the reviewed plan is the confirmation.
+
+- `428 precondition_required` without `If-Match`; `412 precondition_failed`
+  with another digest.
+- `412 plan_stale` when the software changed since planning (another change
+  ran, or one stopped part-way). Make a new plan.
+- `410 plan_expired` for 30 minutes after it expires, then
+  `404 plan_not_found`. An unknown plan, or another caller's or device's, is
+  `404 plan_not_found`.
+- Audited as `software.apply` before it runs, even when refused.
+
+Returns `202` with the operation and `Location`. Applying the plan again
+returns the same operation. The switch never starts or stops Minecraft; a
+running game refuses activation (the job fails, nothing changes).
+
+### Software operations
+
+Software jobs are operations `software-<jobId>` in the server's operations
+collection: `GET operations?kind=software` (or one kind:
+`software.apply`, `software.rollback`, `software.customJar`,
+`software.restoreManaged`, `software.javaSelect`, `software.javaDownload`),
+with the same `state`, `actor`, `order`, `limit` and `cursor` parameters.
+They need what every software call needs. An operation has the common
+fields, `summary: {warnings}`, `outcome: {code}` on failure, and in
+`recovery_required` `recovery: {choices:["rollback"]}`: recover by planning
+and applying `{change:"rollback"}`. Software jobs cannot be cancelled
+(`409 operation_not_cancellable` until finished, then `200`), and resolve
+answers `409 operation_not_recoverable`.
+
+The old routes map as follows: `software/plan` + `software/apply` →
+`install`/`update`; `software/rollback/plan` + `software/rollback` →
+`rollback`; `software/custom-jar/plan` + `custom-jar/apply` → `customJar`;
+`software/restore-managed/plan` + `custom-jar/apply` → `restoreManaged`;
+`software/versions` and `software/releases` → `software/releases`;
+`software/jobs` → `operations?kind=software`. The old `apply`, `rollback`
+and `custom-jar/apply` are now audited too (`software.apply`,
+`software.rollback`, `software.custom_jar`).
 
 ## Removed servers
 

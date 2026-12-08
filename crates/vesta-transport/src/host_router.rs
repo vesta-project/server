@@ -1440,6 +1440,7 @@ impl Application {
             | Handler::ServerFiles
             | Handler::ServerBackups
             | Handler::ServerWorlds
+            | Handler::ServerSoftware
             | Handler::Worker => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
@@ -1489,6 +1490,7 @@ impl Application {
                     "server-files-v1",
                     "server-backups-v1",
                     "server-worlds-v1",
+                    "server-software-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1756,6 +1758,23 @@ impl Application {
                     range: h("range"),
                     if_range: h("if-range"),
                     content_range: h("content-range"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerSoftware {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::software_v1::dispatch(
+                &host,
+                crate::manage::software_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
                     body: bytes,
                 },
             );

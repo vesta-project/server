@@ -3352,3 +3352,312 @@ fn v1_force_stop_is_one_request_bound_to_the_running_generation() {
     );
     assert_eq!((status, &cancelled["state"]), (200, &json!("succeeded")));
 }
+
+/// Software on `/v1`: plan, review, apply exactly the reviewed plan once. The
+/// created fixture server is never started; activation only swaps its launch.
+#[test]
+fn v1_software_plans_apply_once_with_their_digest() {
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Software", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "software-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("server-software-v1"))
+    );
+    let base = format!("/v1/servers/{server}/software");
+    // Many requests from one peer: back off when the listener limits us.
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone());
+        }
+    };
+    let audited = |action: &str| {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.action == action)
+            .count()
+    };
+
+    let (status, view, _) = send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["available"], true);
+    assert_eq!(view["current"]["software"], "vanilla", "{view}");
+    assert_eq!(view["current"]["managed"], true);
+    assert!(view["current"]["customJar"].is_null());
+    assert_eq!(view["rollbackAvailable"], false);
+    let (status, _, headers) = send(&host.owner, "PUT", &base, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("GET"))
+    );
+
+    // A jar already in the server folder.
+    let game = host
+        .router
+        .imports()
+        .unwrap()
+        .servers_root()
+        .join(&server)
+        .join("game");
+    std::fs::write(
+        game.join("custom.jar"),
+        zip_bytes(&[(
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nMain-Class: example.Server\r\n\r\n",
+        )]),
+    )
+    .unwrap();
+    let plans = format!("{base}/plans");
+    let body = br#"{"change":"customJar","path":"custom.jar"}"#;
+    for bad in [
+        &br#"{"change":"customJar"}"#[..],
+        br#"{"change":"customJar","path":"custom.jar","uploadId":"x"}"#,
+        br#"{"change":"rollback","confirm":true}"#,
+        br#"{"change":"replace"}"#,
+        br#"{"path":"custom.jar"}"#,
+    ] {
+        let (status, problem, _) = send(&host.owner, "POST", &plans, "", bad);
+        assert_eq!(status, 400, "{problem} {}", String::from_utf8_lossy(bad));
+    }
+    let (status, problem, _) = send(&host.owner, "POST", &plans, "", br#"{"change":"rollback"}"#);
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("software_previous_unavailable"))
+    );
+    let (status, plan, headers) = send(&host.owner, "POST", &plans, "", body);
+    assert_eq!(status, 201, "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{digest}\""));
+    assert_eq!(plan["change"], "customJar");
+    assert_eq!(plan["applicable"], true);
+    assert_eq!(plan["details"]["mainClass"], "example.Server");
+    assert_eq!(plan["changes"]["from"]["software"], "vanilla");
+    assert_eq!(plan["changes"]["to"]["customJar"]["path"], "custom.jar");
+    assert!(plan["expiresAt"].as_i64().is_some());
+    assert!(!plan.to_string().contains("confirmation"));
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let matching = format!("If-Match: \"{digest}\"\r\n");
+
+    // Missing and stale digests run nothing; both are audited.
+    let before = audited("software.apply");
+    let (status, problem, headers) = send(&host.owner, "POST", &apply, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    assert_eq!(headers["content-type"], "application/problem+json");
+    let stale = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, problem, _) = send(&host.owner, "POST", &apply, &stale, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(audited("software.apply"), before + 2);
+    let (status, _, headers) = send(&host.owner, "GET", &apply, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("POST"))
+    );
+    let unknown = format!("{plans}/{}/apply", Uuid::new_v4());
+    let (status, problem, _) = send(&host.owner, "POST", &unknown, &matching, b"");
+    assert_eq!((status, &problem["code"]), (404, &json!("plan_not_found")));
+    let (status, _, _) = send(
+        &host.owner,
+        "POST",
+        &apply,
+        &matching,
+        br#"{"confirm":true}"#,
+    );
+    assert_eq!(status, 400);
+
+    // A stranger has no such server; a server admin is not the Host owner.
+    let (status, problem, _) = send(&host.stranger, "POST", &apply, &matching, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("server_not_found"))
+    );
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            stranger,
+            Some(HostServerRole::Admin),
+            revision,
+        )
+        .unwrap();
+    for (method, path, headers, body) in [
+        ("GET", base.as_str(), "", &b""[..]),
+        ("POST", plans.as_str(), "", &body[..]),
+        ("POST", apply.as_str(), matching.as_str(), b""),
+    ] {
+        let (status, problem, _) = send(&host.stranger, method, path, headers, body);
+        assert_eq!(
+            (status, &problem["code"]),
+            (403, &json!("management_forbidden")),
+            "{method} {path}"
+        );
+    }
+
+    // A second plan made now goes stale once the first one runs.
+    let (status, second, _) = send(&host.owner, "POST", &plans, "", body);
+    assert_eq!(status, 201, "{second}");
+    let (status, op, headers) = send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!(status, 202, "{op}");
+    let op_id = op["operationId"].as_str().unwrap().to_owned();
+    assert!(op_id.starts_with("software-"), "{op}");
+    assert_eq!(op["kind"], "software.customJar");
+    assert_eq!(
+        headers["location"],
+        format!("/v1/servers/{server}/operations/{op_id}")
+    );
+    // Applying again returns the same operation.
+    let (status, again, _) = send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!((status, &again["operationId"]), (202, &json!(op_id)));
+    let operation = format!("/v1/servers/{server}/operations/{op_id}");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let (status, value, _) = send(&host.owner, "GET", &operation, "", b"");
+        assert_eq!(status, 200, "{value}");
+        if !matches!(value["state"].as_str(), Some("queued" | "running")) {
+            break value;
+        }
+        assert!(std::time::Instant::now() < until, "{value}");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    // This harness's test supervisor refuses to replace a launch, so the
+    // switch stops part-way: the server needs a rollback, and the operation
+    // says so. (`vesta-control` software tests cover a switch that succeeds.)
+    assert_eq!(done["state"], "recovery_required", "{done}");
+    assert_eq!(done["recovery"]["choices"], json!(["rollback"]));
+    assert_eq!(done["kind"], "software.customJar");
+    assert_eq!(
+        done["actor"]["principalId"].as_str().map(str::len),
+        Some(36)
+    );
+    let (status, problem, _) = send(&host.owner, "POST", &format!("{operation}/cancel"), "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("operation_not_cancellable"))
+    );
+    let (status, problem, _) = send(
+        &host.owner,
+        "POST",
+        &format!("{operation}/resolve"),
+        "",
+        b"{}",
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("operation_not_recoverable"))
+    );
+    // A plan made before that is stale; only a rollback can be planned now.
+    let second_apply = format!("{plans}/{}/apply", second["planId"].as_str().unwrap());
+    let (status, problem, _) = send(
+        &host.owner,
+        "POST",
+        &second_apply,
+        &format!("If-Match: \"{}\"\r\n", second["digest"].as_str().unwrap()),
+        b"",
+    );
+    assert_eq!((status, &problem["code"]), (412, &json!("plan_stale")));
+    let (status, problem, _) = send(&host.owner, "POST", &plans, "", body);
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("software_recovery_required"))
+    );
+    let (status, view, _) = send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200);
+    assert_eq!(
+        (&view["recoveryRequired"], &view["rollbackAvailable"]),
+        (&json!(true), &json!(true)),
+        "{view}"
+    );
+    let (status, rollback, _) = send(&host.owner, "POST", &plans, "", br#"{"change":"rollback"}"#);
+    assert_eq!(status, 201, "{rollback}");
+    assert_eq!(
+        rollback["changes"]["to"]["software"], "vanilla",
+        "{rollback}"
+    );
+
+    // The operation is in the server's operations collection.
+    for query in [
+        "kind=software",
+        "kind=software.customJar&state=active&actor=me",
+    ] {
+        let (status, list, _) = send(
+            &host.owner,
+            "GET",
+            &format!("/v1/servers/{server}/operations?{query}"),
+            "",
+            b"",
+        );
+        assert_eq!(status, 200, "{list}");
+        assert!(
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["operationId"] == op_id),
+            "{query}: {list}"
+        );
+    }
+    for query in ["kind=software.rollback", "kind=software&state=finished"] {
+        let (status, list, _) = send(
+            &host.owner,
+            "GET",
+            &format!("/v1/servers/{server}/operations?{query}"),
+            "",
+            b"",
+        );
+        assert_eq!((status, &list["items"]), (200, &json!([])), "{query}");
+    }
+    let (status, _, _) = send(
+        &host.owner,
+        "GET",
+        &format!("/v1/servers/{server}/operations?kind=software&state=bogus"),
+        "",
+        b"",
+    );
+    assert_eq!(status, 400);
+    // Another member cannot read the server's software operations.
+    let (status, problem, _) = send(&host.stranger, "GET", &operation, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden"))
+    );
+}

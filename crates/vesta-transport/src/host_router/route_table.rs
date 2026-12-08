@@ -108,6 +108,8 @@ pub(super) enum Handler {
     ServerBackups,
     /// Worlds and the active world's datapacks (`server-worlds-v1`).
     ServerWorlds,
+    /// Software, its releases, and plan-then-apply changes (`server-software-v1`).
+    ServerSoftware,
     RemovedServers,
     RemoveServer,
     /// `DELETE /v1/servers/{id}`: always soft (`removed-servers-v1`).
@@ -193,6 +195,7 @@ impl Route {
                 | Handler::ServerFiles
                 | Handler::ServerBackups
                 | Handler::ServerWorlds
+                | Handler::ServerSoftware
                 | Handler::RemoveServerV1
                 | Handler::RemovedServersV1
                 | Handler::StoragePlans
@@ -593,6 +596,53 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/servers/{id}/worlds/active/datapacks/{id}",
         H::NativeMethod("PATCH"),
     ),
+    // Software. Plans and applies are refused while an update prepares, as
+    // the old `manage/software` routes are. Planning changes nothing;
+    // applying replaces the server's launch (its jar, or a rollback), so it
+    // is audited before it runs. Catalogue reads query providers: default pool.
+    v1_read("/v1/servers/{id}/software", H::ServerSoftware, false, true),
+    row(V::Any, "/v1/servers/{id}/software", H::NativeMethod("GET")),
+    Route {
+        query: true,
+        etag: true,
+        ..row(
+            V::Get,
+            "/v1/servers/{id}/software/releases",
+            H::ServerSoftware,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/software/releases",
+        H::NativeMethod("GET"),
+    ),
+    Route {
+        fence: Fence::Preparing,
+        ..row(
+            V::Post,
+            "/v1/servers/{id}/software/plans",
+            H::ServerSoftware,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/software/plans",
+        H::NativeMethod("POST"),
+    ),
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("software.apply"),
+        ..row(
+            V::Post,
+            "/v1/servers/{id}/software/plans/{id}/apply",
+            H::ServerSoftware,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/software/plans/{id}/apply",
+        H::NativeMethod("POST"),
+    ),
     // Files, trash and uploads. Reads run in the read pool; every change is
     // refused while an update prepares, as the old `manage/files` routes are.
     // Moving to the trash is undoable but audited as before; emptying a trash
@@ -805,6 +855,31 @@ pub(super) static ROUTES: &[Route] = &[
     Route {
         etag: true,
         ..server(V::Get, "/v1/servers/{id}/manage/content", H::Worker)
+    },
+    // The old software changes replace the server's launch: audited like the
+    // v1 apply. Their plan routes change nothing.
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("software.apply"),
+        ..server(V::Post, "/v1/servers/{id}/manage/software/apply", H::Worker)
+    },
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("software.rollback"),
+        ..server(
+            V::Post,
+            "/v1/servers/{id}/manage/software/rollback",
+            H::Worker,
+        )
+    },
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("software.custom_jar"),
+        ..server(
+            V::Post,
+            "/v1/servers/{id}/manage/software/custom-jar/apply",
+            H::Worker,
+        )
     },
     fenced("/v1/servers/{id}/manage/software"),
     fenced("/v1/servers/{id}/manage/software/*"),
@@ -1462,5 +1537,103 @@ mod tests {
         assert_eq!(old.destructive, Some("backups.restore_in_place"));
         let old = lookup(&Method::POST, &format!("{server}/manage/world/new"));
         assert_eq!(old.handler, Handler::Worker);
+    }
+
+    #[test]
+    fn native_software_rows_carry_pool_fence_and_audit() {
+        let server = "/v1/servers/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let plan = "5d0f7a3e-2c1b-4f8a-9e6d-1a2b3c4d5e6f";
+        for (method, path, pool, fence, etag, query, destructive) in [
+            (
+                Method::GET,
+                "software".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "software/releases".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                true,
+                true,
+                None,
+            ),
+            (
+                Method::POST,
+                "software/plans".to_owned(),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("software/plans/{plan}/apply"),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                false,
+                Some("software.apply"),
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(route.handler, Handler::ServerSoftware, "{method} {path}");
+            assert!(route.native() && route.server() && route.auth == Auth::Session);
+            assert_eq!(route.scope, Scope::Handler, "the service checks the owner");
+            assert_eq!(
+                (
+                    route.pool,
+                    route.fence,
+                    route.etag,
+                    route.query,
+                    route.destructive
+                ),
+                (pool, fence, etag, query, destructive),
+                "{method} {path}"
+            );
+            // The apply takes no body; its audit never depends on one.
+            assert_eq!(route.destructive_for(b"{}"), destructive);
+        }
+        for (method, path, allow) in [
+            (Method::POST, "software".to_owned(), "GET"),
+            (Method::DELETE, "software/releases".to_owned(), "GET"),
+            (Method::GET, "software/plans".to_owned(), "POST"),
+            (Method::GET, format!("software/plans/{plan}/apply"), "POST"),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                route.handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+        }
+        // Old routes keep working, fenced as before; the ones that replace
+        // the server's launch are now audited too.
+        for (path, destructive) in [
+            ("manage/software/apply", Some("software.apply")),
+            ("manage/software/rollback", Some("software.rollback")),
+            (
+                "manage/software/custom-jar/apply",
+                Some("software.custom_jar"),
+            ),
+            ("manage/software/plan", None),
+            ("manage/software/rollback/plan", None),
+            ("manage/software/custom-jar/plan", None),
+            ("manage/software/restore-managed/plan", None),
+        ] {
+            let route = lookup(&Method::POST, &format!("{server}/{path}"));
+            assert_eq!(
+                (route.handler, route.fence, route.destructive),
+                (Handler::Worker, Fence::Preparing, destructive),
+                "{path}"
+            );
+        }
+        let old = lookup(&Method::GET, &format!("{server}/manage/software"));
+        assert_eq!((old.handler, old.destructive), (Handler::Worker, None));
     }
 }

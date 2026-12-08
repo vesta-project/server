@@ -34,19 +34,28 @@ pub(crate) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
         (&Method::POST, ["power"]) if query.is_none() => power(host, server, idempotency_key, body),
         (&Method::GET, ["operations"]) if body.is_empty() => list(host, server, query),
         (&Method::GET, ["operations", id]) if query.is_none() && body.is_empty() => {
-            match backup_job(id) {
-                Some(job) => super::backups_v1::get_operation(host, server, job),
-                None => get(host, server, id),
+            match (backup_job(id), software_job(id)) {
+                (Some(job), _) => super::backups_v1::get_operation(host, server, job),
+                (_, Some(job)) => super::software_v1::get_operation(host, server, job),
+                _ => get(host, server, id),
             }
         }
-        (&Method::POST, ["operations", id, "cancel"]) if query.is_none() => match backup_job(id) {
-            Some(_) if !body.is_empty() && decode::<Empty>(body).is_none() => {
-                error(StatusCode::BAD_REQUEST, "invalid_request")
+        (&Method::POST, ["operations", id, "cancel"]) if query.is_none() => {
+            match (backup_job(id), software_job(id)) {
+                (Some(_), _) | (_, Some(_))
+                    if !body.is_empty() && decode::<Empty>(body).is_none() =>
+                {
+                    error(StatusCode::BAD_REQUEST, "invalid_request")
+                }
+                (Some(job), _) => super::backups_v1::cancel_operation(host, server, job),
+                (_, Some(job)) => super::software_v1::cancel_operation(host, server, job),
+                _ => cancel(host, server, id, body),
             }
-            Some(job) => super::backups_v1::cancel_operation(host, server, job),
-            None => cancel(host, server, id, body),
-        },
+        }
         (&Method::POST, ["operations", id, "resolve"]) if query.is_none() => {
+            if let Some(job) = software_job(id) {
+                return super::software_v1::resolve_operation(host, server, job);
+            }
             match backup_job(id) {
                 Some(job) => super::backups_v1::resolve(host, server, job, idempotency_key, body),
                 // Journal operations needing recovery are resolved by their own areas.
@@ -74,6 +83,11 @@ pub(crate) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
 /// A backup job's id in the operations collection (`backup-<jobId>`).
 fn backup_job(id: &str) -> Option<&str> {
     id.strip_prefix(super::backups_v1::OPERATION_PREFIX)
+        .filter(|job| uuid::Uuid::parse_str(job).is_ok())
+}
+/// A software job's id in the operations collection (`software-<jobId>`).
+fn software_job(id: &str) -> Option<&str> {
+    id.strip_prefix(super::software_v1::OPERATION_PREFIX)
         .filter(|job| uuid::Uuid::parse_str(job).is_ok())
 }
 
@@ -313,7 +327,17 @@ fn list(host: &NetworkHost, server: Uuid, query: Option<&str>) -> Reply {
             .find_map(super::backups_v1::stored_kinds)
     });
     if let Some(kinds) = backup_kinds {
-        return list_backups(host, server, query.unwrap_or_default(), kinds);
+        return list_jobs(host, server, query.unwrap_or_default(), kinds, false);
+    }
+    // Software jobs need what every software call needs (the Host owner).
+    let software_kinds = query.and_then(|query| {
+        query
+            .split('&')
+            .filter_map(|field| field.strip_prefix("kind="))
+            .find_map(super::software_v1::stored_kinds)
+    });
+    if let Some(kinds) = software_kinds {
+        return list_jobs(host, server, query.unwrap_or_default(), kinds, true);
     }
     let subject = match tasks_subject(host) {
         Ok(subject) => subject,
@@ -410,13 +434,20 @@ fn list(host: &NetworkHost, server: Uuid, query: Option<&str>) -> Reply {
     }
 }
 
-/// `GET operations?kind=backup…`: the same parameters, over backup jobs.
-fn list_backups(
+/// `GET operations?kind=backup…` (or `kind=software…` when `software`): the
+/// same parameters, over backup or software jobs.
+fn list_jobs(
     host: &NetworkHost,
     server: Uuid,
     query: &str,
     kinds: &'static [&'static str],
+    software: bool,
 ) -> Reply {
+    let stored_states = if software {
+        super::software_v1::stored_states
+    } else {
+        super::backups_v1::stored_states
+    };
     let invalid = || error(StatusCode::BAD_REQUEST, "invalid_request");
     if query.len() > 700 {
         return invalid();
@@ -433,7 +464,7 @@ fn list_backups(
                 true
             }
             "state" if states.is_none() => {
-                states = super::backups_v1::stored_states(value);
+                states = stored_states(value);
                 states.is_some()
             }
             "actor" if !actor_me && value == "me" => {
@@ -465,6 +496,21 @@ fn list_backups(
         Ok(subject) => subject,
         Err(e) => return management_error(e),
     };
+    if software {
+        return super::software_v1::list_operations(
+            host,
+            server,
+            &subject,
+            super::software_v1::ListFilter {
+                kinds,
+                states: states.unwrap_or(&[]),
+                actor_me,
+                newest: newest.unwrap_or(false),
+                limit: limit.unwrap_or(50),
+                cursor,
+            },
+        );
+    }
     super::backups_v1::list_operations(
         host,
         server,
