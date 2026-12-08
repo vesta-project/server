@@ -526,6 +526,13 @@ fn host_default_access_discovery_and_pack_bans() {
         &owner,
         &stranger_token,
     );
+    v1_backups_and_worlds(
+        transport.local_addr(),
+        &state,
+        server,
+        &owner,
+        &stranger_token,
+    );
 }
 
 /// Native files, trash and uploads on the stopped fixture server.
@@ -1916,3 +1923,157 @@ fn host_account_sign_in_enrolls_new_device_without_code() {
 
 #[path = "import_tests.rs"]
 mod imports;
+
+/// Native backups and worlds on the fixture server: backups are not set up
+/// there, so this covers the wire contract, refusals and audit, not the jobs
+/// (`vesta-control/tests/backups.rs` and `world_tests.rs` run those).
+fn v1_backups_and_worlds(
+    address: std::net::SocketAddr,
+    state: &HostState,
+    server: Uuid,
+    owner: &str,
+    stranger: &str,
+) {
+    let wire = &mut Wire::connect(address);
+    let (_, info) = wire.request("GET", "/v1/host", Value::Null, Some(owner));
+    for capability in ["server-backups-v1", "server-worlds-v1"] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)),
+            "{capability}"
+        );
+    }
+    let path = format!("/v1/servers/{server}");
+    let auth = format!("Authorization: {owner}\r\n");
+    let send = |wire: &mut Wire, method: &str, route: &str, headers: &str, body: &[u8]| {
+        let (status, bytes, _) = wire.raw(method, route, &format!("{auth}{headers}"), body);
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    };
+
+    // Not configured: an empty list says so; changes are refused by name.
+    let backups = format!("{path}/backups");
+    let (status, list) = send(wire, "GET", &backups, "", b"");
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(
+        list,
+        json!({"items":[],"next":null,"configured":false,"recoveryRequired":false})
+    );
+    let (status, problem) = send(wire, "GET", &format!("{backups}?kind=bogus"), "", b"");
+    assert_eq!((status, &problem["code"]), (400, &json!("invalid_request")));
+    let point = "0123456789abcdef0123456789abcdef";
+    let restore = format!("{backups}/{point}/restore");
+    let key = "Idempotency-Key: v1-backup-route-0001\r\n";
+    let (status, problem) = send(wire, "POST", &restore, "", br#"{"mode":"asNew"}"#);
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("idempotency_key_required"))
+    );
+    assert_eq!(wire.3["content-type"], "application/problem+json");
+    for body in [
+        &br#"{"mode":"overwrite"}"#[..],
+        br#"{"mode":"inPlace","paths":["../escape"]}"#,
+        br#"{"mode":"inPlace","confirm":true}"#,
+    ] {
+        let (status, _) = send(wire, "POST", &restore, key, body);
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(body));
+    }
+    // Restore in place is audited before it runs, even when refused.
+    let audited = |action: &str| {
+        state
+            .destructive_calls(50)
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.action == action)
+            .count()
+    };
+    let before = audited("backups.restore_in_place");
+    let (status, problem) = send(wire, "POST", &restore, key, br#"{"mode":"inPlace"}"#);
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("backups_not_configured"))
+    );
+    assert_eq!(audited("backups.restore_in_place"), before + 1);
+    let (status, _) = send(wire, "POST", &restore, key, br#"{"mode":"asNew"}"#);
+    assert_eq!(status, 409);
+    assert_eq!(audited("backups.restore_in_place"), before + 1);
+    let (status, problem) = send(wire, "DELETE", &format!("{backups}/{point}"), "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("backup_not_found"))
+    );
+    let (status, problem) = send(
+        wire,
+        "PATCH",
+        &format!("{backups}/settings"),
+        "",
+        br#"{"initializeRepository":true}"#,
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let (status, _, _) = wire.raw("PUT", &backups, &auth, b"");
+    assert_eq!(
+        (status, &wire.3["allow"]),
+        (405, &http::HeaderValue::from_static("GET, POST"))
+    );
+    // Recovery is resolved on the operation; an unknown one is not found.
+    let resolve = format!("{path}/operations/backup-{}/resolve", Uuid::new_v4());
+    let (status, problem) = send(wire, "POST", &resolve, key, br#"{"choice":"keepCurrent"}"#);
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("operation_not_found")),
+        "{problem}"
+    );
+    let (status, _) = send(wire, "POST", &resolve, key, br#"{"choice":"later"}"#);
+    assert_eq!(status, 400);
+
+    // Worlds: the active world carries the revision changes must match.
+    let wire = &mut Wire::connect(address);
+    let worlds = format!("{path}/worlds");
+    let (status, list) = send(wire, "GET", &worlds, "", b"");
+    assert_eq!(status, 200, "{list}");
+    assert!(list["items"].is_array() && list["next"].is_null());
+    assert_eq!(list["active"]["worldId"], "world");
+    let revision = list["revision"].as_str().unwrap().to_owned();
+    assert_eq!(list["active"]["revision"], json!(revision));
+    let active = format!("{worlds}/active");
+    let select = |world: &str| serde_json::to_vec(&json!({ "worldId": world })).unwrap();
+    let (status, problem) = send(wire, "PUT", &active, key, &select("world"));
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let stale = format!("If-Match: \"{}\"\r\n{key}", "0".repeat(64));
+    let (status, problem) = send(wire, "PUT", &active, &stale, &select("other"));
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed")),
+        "{problem}"
+    );
+    let current = format!("If-Match: \"{revision}\"\r\n");
+    let (status, _) = send(wire, "PUT", &active, &current, &select("other"));
+    assert_eq!(status, 400, "an Idempotency-Key is required");
+    let (status, problem) = send(
+        wire,
+        "PUT",
+        &active,
+        &format!("{current}Idempotency-Key: v1-world-route-0001\r\n"),
+        &select("other"),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("world_not_found")),
+        "{problem}"
+    );
+    assert!(audited("world.select") >= 2, "switching worlds is audited");
+    // Without access the server does not exist for the caller.
+    let (status, problem) = wire.request("GET", &worlds, Value::Null, Some(stranger));
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("server_not_found"))
+    );
+}

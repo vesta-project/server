@@ -104,6 +104,10 @@ pub(super) enum Handler {
     ServerOperations,
     /// Files, trash and uploads (`server-files-v1`).
     ServerFiles,
+    /// Backups, their settings and export (`server-backups-v1`).
+    ServerBackups,
+    /// Worlds and the active world's datapacks (`server-worlds-v1`).
+    ServerWorlds,
     RemovedServers,
     RemoveServer,
     ServerEnablement,
@@ -181,17 +185,33 @@ impl Route {
                 | Handler::ServerPower
                 | Handler::ServerOperations
                 | Handler::ServerFiles
+                | Handler::ServerBackups
+                | Handler::ServerWorlds
         )
     }
-    /// The audit action for this call. A power request is destructive only
-    /// when it force stops the game, so that row decides from the body.
+    /// The audit action for this call. Some rows decide from the body: power
+    /// only when it force stops the game, a restore only when it overwrites
+    /// the server's files (in place, or by resolving a recovery that way).
     pub fn destructive_for(&self, body: &[u8]) -> Option<&'static str> {
-        if self.handler == Handler::ServerPower {
-            let action = serde_json::from_slice::<serde_json::Value>(body).ok();
-            let action = action.as_ref().and_then(|v| v.get("action")?.as_str());
-            return (action == Some("forceStop")).then_some("lifecycle.kill");
+        let member = |name: &str| {
+            serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get(name)?.as_str().map(str::to_owned))
+        };
+        match self.handler {
+            Handler::ServerPower => {
+                (member("action").as_deref() == Some("forceStop")).then_some("lifecycle.kill")
+            }
+            Handler::ServerBackups if self.path.ends_with("/restore") => {
+                // Anything but an explicit `asNew` is audited.
+                (member("mode").as_deref() != Some("asNew")).then_some("backups.restore_in_place")
+            }
+            Handler::ServerOperations if self.path.ends_with("/resolve") => {
+                (member("choice").as_deref() != Some("keepCurrent"))
+                    .then_some("backups.restore_in_place")
+            }
+            _ => self.destructive,
         }
-        self.destructive
     }
     /// Per-server routes: 4 MiB bodies and their own body budget.
     pub fn server(&self) -> bool {
@@ -285,6 +305,25 @@ const fn files_write(
         query,
         destructive,
         ..row(verb, path, Handler::ServerFiles)
+    }
+}
+
+/// Native backup or world read: read pool, never fenced.
+const fn v1_read(path: &'static str, handler: Handler, query: bool, etag: bool) -> Route {
+    Route {
+        pool: Pool::Read,
+        query,
+        etag,
+        ..row(Verb::Get, path, handler)
+    }
+}
+/// Native backup change: refused while an update prepares, as the old
+/// `manage/backups` and `manage/restore` routes are.
+const fn backups_write(verb: Verb, path: &'static str, destructive: Option<&'static str>) -> Route {
+    Route {
+        fence: Fence::Preparing,
+        destructive,
+        ..row(verb, path, Handler::ServerBackups)
     }
 }
 
@@ -402,6 +441,135 @@ pub(super) static ROUTES: &[Route] = &[
         V::Any,
         "/v1/servers/{id}/operations/{id}/cancel",
         H::NativeMethod("POST"),
+    ),
+    // Resolve an operation that needs recovery (an interrupted in-place
+    // restore). Restoring its safety snapshot overwrites files: fenced like a
+    // restore and audited (see `Route::destructive_for`).
+    Route {
+        fence: Fence::Preparing,
+        ..row(
+            V::Post,
+            "/v1/servers/{id}/operations/{id}/resolve",
+            H::ServerOperations,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/operations/{id}/resolve",
+        H::NativeMethod("POST"),
+    ),
+    // Backups. Reads run in the read pool; every change is refused while an
+    // update prepares. Restore in place is audited (`Route::destructive_for`);
+    // deleting a backup is irreversible. Fixed names come before `{id}`.
+    v1_read("/v1/servers/{id}/backups", H::ServerBackups, true, true),
+    backups_write(V::Post, "/v1/servers/{id}/backups", None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/backups",
+        H::NativeMethod("GET, POST"),
+    ),
+    // The settings reply carries its own revision as the ETag.
+    v1_read(
+        "/v1/servers/{id}/backups/settings",
+        H::ServerBackups,
+        false,
+        false,
+    ),
+    backups_write(V::Patch, "/v1/servers/{id}/backups/settings", None),
+    backups_write(V::Delete, "/v1/servers/{id}/backups/settings", None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/backups/settings",
+        H::NativeMethod("GET, PATCH, DELETE"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/backups/storage",
+        H::ServerBackups,
+        false,
+        false,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/backups/storage",
+        H::NativeMethod("GET"),
+    ),
+    // A one-time export: no validator, nothing to fence.
+    row(V::Get, "/v1/servers/{id}/backups/export", H::ServerBackups),
+    row(V::Post, "/v1/servers/{id}/backups/export", H::ServerBackups),
+    row(
+        V::Any,
+        "/v1/servers/{id}/backups/export",
+        H::NativeMethod("GET, POST"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/backups/{id}",
+        H::ServerBackups,
+        false,
+        true,
+    ),
+    backups_write(
+        V::Delete,
+        "/v1/servers/{id}/backups/{id}",
+        Some("backups.delete"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/backups/{id}",
+        H::NativeMethod("GET, DELETE"),
+    ),
+    backups_write(V::Post, "/v1/servers/{id}/backups/{id}/verify", None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/backups/{id}/verify",
+        H::NativeMethod("POST"),
+    ),
+    backups_write(V::Post, "/v1/servers/{id}/backups/{id}/restore", None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/backups/{id}/restore",
+        H::NativeMethod("POST"),
+    ),
+    // Worlds. Changes keep the old `manage/world*` fence (held at cutover);
+    // a new world and a switch of the active world are audited.
+    v1_read("/v1/servers/{id}/worlds", H::ServerWorlds, false, true),
+    Route {
+        destructive: Some("world.new"),
+        ..row(V::Post, "/v1/servers/{id}/worlds", H::ServerWorlds)
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/worlds",
+        H::NativeMethod("GET, POST"),
+    ),
+    Route {
+        destructive: Some("world.select"),
+        ..row(V::Put, "/v1/servers/{id}/worlds/active", H::ServerWorlds)
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/worlds/active",
+        H::NativeMethod("PUT"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/worlds/active/datapacks",
+        H::ServerWorlds,
+        false,
+        true,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/worlds/active/datapacks",
+        H::NativeMethod("GET"),
+    ),
+    row(
+        V::Patch,
+        "/v1/servers/{id}/worlds/active/datapacks/{id}",
+        H::ServerWorlds,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/worlds/active/datapacks/{id}",
+        H::NativeMethod("PATCH"),
     ),
     // Files, trash and uploads. Reads run in the read pool; every change is
     // refused while an update prepares, as the old `manage/files` routes are.
@@ -869,5 +1037,234 @@ mod tests {
             (old.handler, old.destructive),
             (Handler::Worker, Some("files.delete"))
         );
+    }
+
+    #[test]
+    fn native_backup_and_world_rows_carry_pool_fence_and_audit() {
+        let server = "/v1/servers/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let backup = "0123456789abcdef0123456789abcdef";
+        use Handler::{ServerBackups as B, ServerWorlds as W};
+        let read = (Pool::Read, Fence::Cutover);
+        let write = (Pool::Default, Fence::Preparing);
+        let world = (Pool::Default, Fence::Cutover);
+        for (method, path, handler, (pool, fence), etag, query, destructive) in [
+            (Method::GET, "backups".to_owned(), B, read, true, true, None),
+            (
+                Method::POST,
+                "backups".to_owned(),
+                B,
+                write,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "backups/settings".to_owned(),
+                B,
+                read,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "backups/settings".to_owned(),
+                B,
+                write,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                "backups/settings".to_owned(),
+                B,
+                write,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "backups/storage".to_owned(),
+                B,
+                read,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "backups/export".to_owned(),
+                B,
+                world,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "backups/export".to_owned(),
+                B,
+                world,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                format!("backups/{backup}"),
+                B,
+                read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("backups/{backup}"),
+                B,
+                write,
+                false,
+                false,
+                Some("backups.delete"),
+            ),
+            (
+                Method::POST,
+                format!("backups/{backup}/verify"),
+                B,
+                write,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("backups/{backup}/restore"),
+                B,
+                write,
+                false,
+                false,
+                None,
+            ),
+            (Method::GET, "worlds".to_owned(), W, read, true, false, None),
+            (
+                Method::POST,
+                "worlds".to_owned(),
+                W,
+                world,
+                false,
+                false,
+                Some("world.new"),
+            ),
+            (
+                Method::PUT,
+                "worlds/active".to_owned(),
+                W,
+                world,
+                false,
+                false,
+                Some("world.select"),
+            ),
+            (
+                Method::GET,
+                "worlds/active/datapacks".to_owned(),
+                W,
+                read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "worlds/active/datapacks/file%2Fextra.zip".to_owned(),
+                W,
+                world,
+                false,
+                false,
+                None,
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(route.handler, handler, "{method} {path}");
+            assert!(route.native() && route.server() && route.auth == Auth::Session);
+            assert_eq!(
+                (
+                    route.pool,
+                    route.fence,
+                    route.etag,
+                    route.query,
+                    route.destructive
+                ),
+                (pool, fence, etag, query, destructive),
+                "{method} {path}"
+            );
+        }
+        for (method, path, allow) in [
+            (Method::PUT, "backups".to_owned(), "GET, POST"),
+            (
+                Method::POST,
+                "backups/settings".to_owned(),
+                "GET, PATCH, DELETE",
+            ),
+            (Method::PUT, format!("backups/{backup}"), "GET, DELETE"),
+            (Method::GET, format!("backups/{backup}/restore"), "POST"),
+            (Method::GET, "worlds/active".to_owned(), "PUT"),
+            (
+                Method::GET,
+                "operations/backup-x/resolve".to_owned(),
+                "POST",
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                route.handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+        }
+
+        // Restore in place and restoring a safety snapshot are audited from
+        // the body; restore as new and keeping the current files are not.
+        let restore = lookup(&Method::POST, &format!("{server}/backups/{backup}/restore"));
+        for (body, audited) in [
+            (&br#"{"mode":"inPlace"}"#[..], true),
+            (br#"{"mode":"asNew"}"#, false),
+            (br#"{}"#, true),
+            (b"not json", true),
+        ] {
+            assert_eq!(
+                restore.destructive_for(body),
+                audited.then_some("backups.restore_in_place"),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        let resolve = lookup(
+            &Method::POST,
+            &format!("{server}/operations/backup-x/resolve"),
+        );
+        assert_eq!(
+            (resolve.handler, resolve.fence),
+            (Handler::ServerOperations, Fence::Preparing)
+        );
+        assert_eq!(
+            resolve.destructive_for(br#"{"choice":"keepCurrent"}"#),
+            None
+        );
+        assert_eq!(
+            resolve.destructive_for(br#"{"choice":"restoreSafetySnapshot"}"#),
+            Some("backups.restore_in_place")
+        );
+
+        // The old routes are unchanged.
+        let old = lookup(
+            &Method::POST,
+            &format!("{server}/manage/backups/jobs/x/confirm"),
+        );
+        assert_eq!(old.destructive, Some("backups.restore_in_place"));
+        let old = lookup(&Method::POST, &format!("{server}/manage/world/new"));
+        assert_eq!(old.handler, Handler::Worker);
     }
 }

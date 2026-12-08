@@ -19,6 +19,8 @@ use vesta_control::{
 
 #[path = "manage_automation.rs"]
 mod automation;
+#[path = "manage_backups_v1.rs"]
+pub(super) mod backups_v1;
 #[path = "manage_console_history.rs"]
 mod console_history;
 #[path = "manage_content.rs"]
@@ -45,6 +47,8 @@ pub(super) mod resource_packs;
 pub(super) mod status;
 #[path = "manage_v1.rs"]
 pub(super) mod v1;
+#[path = "manage_worlds_v1.rs"]
+pub(super) mod worlds_v1;
 
 static REQUEST: AtomicU64 = AtomicU64::new(1);
 pub(super) fn permission_endpoint(path: &str) -> bool {

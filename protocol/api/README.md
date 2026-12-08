@@ -140,22 +140,28 @@ generation is not stopped.
   `running`), `kind` (`lifecycle.start`, `lifecycle.wake`,
   `lifecycle.stop`, `lifecycle.sleep`, `lifecycle.restart`,
   `lifecycle.kill`, `console.command`, `players.moderate`, `other`),
-  `actor=me`, `limit` (1 to 100, default 50) and `cursor`. Each parameter
-  appears at most once. Filters apply before the page limit.
+  `actor=me`, `order` (`oldest`, the default, or `newest`), `limit` (1 to
+  100, default 50) and `cursor`. Each parameter appears at most once.
+  Filters apply before the page limit. With `kind=backup` (or one backup
+  kind, below) the list is the server's backup jobs instead, which need
+  `backups.view`; the unfiltered list stays the journal.
 - `GET /v1/servers/{id}/operations/{opId}` returns one operation, or
   `404 operation_not_found`.
 - `POST /v1/servers/{id}/operations/{opId}/cancel` asks it to stop. Only
   the caller who started the operation may cancel it. Returns `202` while
   it stops and `200` when there was nothing left to stop, with the
   operation. Cancelling is allowed while an update prepares.
+- `POST /v1/servers/{id}/operations/{opId}/resolve` `{choice}` settles an
+  operation in `recovery_required` (see Backups). Needs an
+  `Idempotency-Key`; `409 operation_not_recoverable` otherwise.
 
 Reads need `tasks.view`. An operation has `operationId`, `kind`, `state`,
 `progressPercent`, `cancelRequested`, `cancellable` (a hint, since cancel
 rechecks), timestamps, `actor`, `summary` (redacted as for the old
 route), `summaryPurged`, `outcome` and `links.self`. Progress changes on
 every read, so these reads carry no ETag. This is a read model over the
-server's operations journal. Software, backup, content and automation jobs
-keep their own routes for now.
+server's operations journal, plus backup jobs as `backup-<jobId>`.
+Software, content and automation jobs keep their own routes for now.
 
 ## Server files, trash and uploads
 
@@ -299,3 +305,123 @@ Later slices move the other upload paths onto this one. They add a
 `POST uploads` dispatches on `purpose` to that consumer's reservation,
 `PUT` and `DELETE` to its chunk and cancel, and the consumer's commit
 names `uploadId`. The wire shape above does not change.
+
+## Server backups
+
+The Host advertises `server-backups-v1` in `GET /v1/host`. The old
+`manage/backups*`, `manage/backups/jobs/*` and `manage/restore*` routes
+stay until older launchers are retired. Capabilities are those of the old
+routes (`backups.view`, `backups.run`, `backups.restore`,
+`backups.configure`, `recovery.export`). Reads run in the read
+pool. Every change is refused with `409 host_update_preparing` while an
+update prepares. POSTs need an `Idempotency-Key`, scoped as above.
+
+A backup is a point in the server's repository, named by its 32-hex
+`backupId`. Restore points come from backup profiles; safety snapshots are
+taken by the Host before an in-place restore.
+
+- `GET backups?kind=&cursor=&limit=` lists points, newest first.
+  `kind` is `restorePoint` or `safety`; `limit` 1 to 200, default 50.
+  Items: `{backupId, time, profile, kind, parentId, label, kept, pinned,
+  head}`. The page adds `configured` and `recoveryRequired`. A server
+  without backups answers `200` with `configured: false` and no items.
+  A cursor whose point is gone is `409 cursor_stale`.
+- `GET backups/{backupId}` returns one point, or `404 backup_not_found`.
+- `POST backups` `{profile?}` backs up now (the profile may be left out
+  when the server has one). `202` with the operation and `Location`.
+- `POST backups/{backupId}/verify` checks that point's data: `202`.
+- `DELETE backups/{backupId}` removes a point for good: `204`. Needs
+  `backups.configure` and is audited as `backups.delete`. A kept point is
+  `409 backup_kept`; a safety snapshot backing an unresolved recovery is
+  `409 backup_recovery_pinned`; a point a queued or running job uses is
+  `409 backup_busy`. The id names immutable content, so there is no `If-Match`.
+
+### Restore
+
+`POST backups/{backupId}/restore` `{mode, paths?}` is one request.
+`paths` (up to 64 server-relative paths) restores part of the point.
+
+- `mode: "inPlace"` overwrites the server's files. The game must be
+  stopped (`409 game_running`, checked at admission and again when the job
+  runs). The job first takes a safety snapshot of the current files, then
+  restores. There is no confirmation token: the launcher decides when to
+  ask. The call is audited as `backups.restore_in_place` before it runs,
+  even when refused. The finished operation's `result.safetySnapshotId` is
+  the Undo: restoring that snapshot in place puts the files back.
+- `mode: "asNew"` restores into a new server; `409
+  backup_restore_target_unavailable` when this Host cannot.
+
+Safety snapshots are kept per profile: the newest five, any marked kept,
+and any backing an operation in `recovery_required`, which are never
+pruned or deleted until that operation is resolved.
+
+An interrupted in-place restore leaves its operation in
+`recovery_required` with `recovery: {choices, safetySnapshotId}`.
+`POST operations/backup-<jobId>/resolve` `{choice}` settles it:
+`keepCurrent` accepts the files as they are (`200`);
+`restoreSafetySnapshot` restores the safety snapshot in place (`202`,
+audited like a restore). A missing safety snapshot is
+`409 safety_snapshot_missing`.
+
+### Backup operations
+
+Backup jobs are operations `backup-<jobId>` in the server's operations
+collection, with kinds `backup.create`, `backup.verify`,
+`backup.restoreInPlace` and `backup.restoreAsNew`. `summary` is
+`{profile, backupId}`, `result` the job's closed result (`backupId`,
+`safetySnapshotId` and file counts for a restore), `recovery` as above.
+Backup jobs cannot be cancelled: cancel answers `200` once finished and
+`409 operation_not_cancellable` before.
+
+### Settings, storage and export
+
+- `GET backups/settings` returns one document with `ETag` equal to its
+  `revision`: `{revision, source, configured, profiles, limits,
+  repository:{kind, initialized}, scheduleOwner:"automation",
+  safetySnapshots:{keepLast:5, keepsPinned:true}}`. `source` is `stored`
+  or `hostConfig` (not yet edited). The repository location is not sent.
+- `PATCH backups/settings` `{profiles?, limits?, initializeRepository?}`
+  with `If-Match` applies in one step: the policy and the repository
+  initialization share the backup service's policy lock, which checks the
+  revision. Invalid settings are `422 settings_invalid`.
+- `DELETE backups/settings` with `If-Match` returns to the Host config.
+- `GET backups/storage` reports repository usage against its budgets. It
+  reads the repository, so it is not part of the settings document or its
+  revision. `503` while the repository is busy.
+- `GET backups/export`, or `POST backups/export` `{passphrase}` for an
+  encrypted copy, returns the repository recovery export. Needs
+  `recovery.export`.
+
+Schedules stay with automation, as before.
+
+## Server worlds
+
+The Host advertises `server-worlds-v1` in `GET /v1/host`. The old
+`manage/world*` routes stay. Changes keep their
+fence (held during cutover) and capabilities (`config.view`,
+`config.edit`; creating and switching worlds is for the Host owner).
+Changes need `If-Match` with the active world's `revision` and an
+`Idempotency-Key`. A stale revision is `412 precondition_failed` with
+`currentRevision`. Creating and switching worlds need the game stopped
+(`409 game_running`).
+
+- `GET worlds` returns `{items, next:null, active, revision}`. Items are
+  the worlds in the server folder (the active one first, then by last
+  played, at most 64): `{worldId, active, exists, lastPlayedAtMs,
+  minecraftVersion}`. `active` describes the configured world, including
+  `seed`, `configuredSeed` and `exists`.
+- `POST worlds` `{seed?}` makes a fresh world active. The old one stays on
+  disk. `201` with `{worldId, previousWorldId, revision}`. Audited as
+  `world.new`.
+- `PUT worlds/active` `{worldId}` makes a kept world active again (the
+  Undo of a new world). `200` with `{worldId, previousWorldId, revision}`;
+  `previousWorldId` is null when it was already active. Audited as
+  `world.select`. `404 world_not_found` when the folder or its `level.dat`
+  is missing.
+- `GET worlds/active/datapacks` returns `{items, next:null, source,
+  worldId, revision, live}`.
+- `PATCH worlds/active/datapacks/{id}` `{enabled}` (the datapack id
+  percent-encoded as one segment) toggles one datapack. While the game
+  runs it is sent to the console and answers `202` with the operation;
+  while stopped the world's data is edited and it answers `200` with
+  `{id, enabled, revision}`. `404 datapack_not_found` when unknown.

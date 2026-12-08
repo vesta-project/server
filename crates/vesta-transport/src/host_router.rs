@@ -1439,6 +1439,8 @@ impl Application {
             | Handler::ServerPower
             | Handler::ServerOperations
             | Handler::ServerFiles
+            | Handler::ServerBackups
+            | Handler::ServerWorlds
             | Handler::Worker => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
@@ -1486,6 +1488,8 @@ impl Application {
                     "server-operations-v1",
                     "server-settings-v1",
                     "server-files-v1",
+                    "server-backups-v1",
+                    "server-worlds-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1744,6 +1748,42 @@ impl Application {
                     body: bytes,
                 },
             );
+        }
+        if matches!(
+            route.handler,
+            Handler::ServerBackups | Handler::ServerWorlds
+        ) {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return if route.handler == Handler::ServerBackups {
+                crate::manage::backups_v1::dispatch(
+                    &host,
+                    crate::manage::backups_v1::Request {
+                        server: id,
+                        method,
+                        path: suffix,
+                        query,
+                        idempotency_key: h("idempotency-key"),
+                        if_match: h("if-match"),
+                        body: bytes,
+                    },
+                )
+            } else {
+                crate::manage::worlds_v1::dispatch(
+                    &host,
+                    crate::manage::worlds_v1::Request {
+                        server: id,
+                        method,
+                        path: suffix,
+                        query,
+                        idempotency_key: h("idempotency-key"),
+                        if_match: h("if-match"),
+                        body: bytes,
+                    },
+                )
+            };
         }
         if route.handler == Handler::ServerStorage && self.router.imports().is_some() {
             use vesta_control::identity::Capability;

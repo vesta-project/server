@@ -34,13 +34,47 @@ pub(crate) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
         (&Method::POST, ["power"]) if query.is_none() => power(host, server, idempotency_key, body),
         (&Method::GET, ["operations"]) if body.is_empty() => list(host, server, query),
         (&Method::GET, ["operations", id]) if query.is_none() && body.is_empty() => {
-            get(host, server, id)
+            match backup_job(id) {
+                Some(job) => super::backups_v1::get_operation(host, server, job),
+                None => get(host, server, id),
+            }
         }
-        (&Method::POST, ["operations", id, "cancel"]) if query.is_none() => {
-            cancel(host, server, id, body)
+        (&Method::POST, ["operations", id, "cancel"]) if query.is_none() => match backup_job(id) {
+            Some(_) if !body.is_empty() && decode::<Empty>(body).is_none() => {
+                error(StatusCode::BAD_REQUEST, "invalid_request")
+            }
+            Some(job) => super::backups_v1::cancel_operation(host, server, job),
+            None => cancel(host, server, id, body),
+        },
+        (&Method::POST, ["operations", id, "resolve"]) if query.is_none() => {
+            match backup_job(id) {
+                Some(job) => super::backups_v1::resolve(host, server, job, idempotency_key, body),
+                // Journal operations needing recovery are resolved by their own areas.
+                None => match tasks_subject(host) {
+                    Err(reply) => reply,
+                    Ok(subject) => match operation_id(id) {
+                        Err(reply) => reply,
+                        Ok(id) => match host
+                            .runtime()
+                            .operations_service()
+                            .activity_get(&subject, &id)
+                        {
+                            Ok(Some(_)) => error(StatusCode::CONFLICT, "operation_not_recoverable"),
+                            Ok(None) => error(StatusCode::NOT_FOUND, "operation_not_found"),
+                            Err(e) => operation_error(e),
+                        },
+                    },
+                },
+            }
         }
         _ => error(StatusCode::BAD_REQUEST, "invalid_request"),
     }
+}
+
+/// A backup job's id in the operations collection (`backup-<jobId>`).
+fn backup_job(id: &str) -> Option<&str> {
+    id.strip_prefix(super::backups_v1::OPERATION_PREFIX)
+        .filter(|job| uuid::Uuid::parse_str(job).is_ok())
 }
 
 fn native(status: StatusCode, value: Value) -> Reply {
@@ -270,12 +304,24 @@ fn tasks_subject(host: &NetworkHost) -> Result<vesta_control::identity::Subject,
 
 /// `GET /v1/servers/{id}/operations?state=&kind=&actor=me&limit=&cursor=`.
 fn list(host: &NetworkHost, server: Uuid, query: Option<&str>) -> Reply {
+    // Backup jobs need `backups.view`, not `tasks.view`: `kind=backup…`
+    // lists them from their own journal.
+    let backup_kinds = query.and_then(|query| {
+        query
+            .split('&')
+            .filter_map(|field| field.strip_prefix("kind="))
+            .find_map(super::backups_v1::stored_kinds)
+    });
+    if let Some(kinds) = backup_kinds {
+        return list_backups(host, server, query.unwrap_or_default(), kinds);
+    }
     let subject = match tasks_subject(host) {
         Ok(subject) => subject,
         Err(reply) => return reply,
     };
     let server_key = host.management().server_id();
     let (mut kind, mut state, mut actor_me, mut limit, mut after) = (None, None, false, None, None);
+    let mut newest = None;
     if let Some(query) = query {
         if query.is_empty() || query.len() > 700 {
             return error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -302,6 +348,10 @@ fn list(host: &NetworkHost, server: Uuid, query: Option<&str>) -> Reply {
                     actor_me = true;
                     true
                 }
+                "order" if newest.is_none() && matches!(value, "oldest" | "newest") => {
+                    newest = Some(value == "newest");
+                    true
+                }
                 "limit" if limit.is_none() => {
                     limit = value
                         .parse::<usize>()
@@ -310,11 +360,8 @@ fn list(host: &NetworkHost, server: Uuid, query: Option<&str>) -> Reply {
                     limit.is_some()
                 }
                 "cursor" if after.is_none() => {
-                    after = value
-                        .strip_prefix(&format!("{server_key}.v1-operations."))
-                        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                        .and_then(|v| v.parse::<i64>().ok());
-                    after.is_some()
+                    after = Some(value);
+                    true
                 }
                 _ => false,
             };
@@ -323,25 +370,36 @@ fn list(host: &NetworkHost, server: Uuid, query: Option<&str>) -> Reply {
             }
         }
     }
+    let newest = newest.unwrap_or(false);
+    // A cursor belongs to one order.
+    let scope = format!(
+        "{server_key}.v1-operations{}.",
+        if newest { "-n" } else { "" }
+    );
+    let after = match after {
+        None => 0,
+        Some(value) => match value
+            .strip_prefix(&scope)
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            Some(after) => after,
+            None => return error(StatusCode::BAD_REQUEST, "invalid_request"),
+        },
+    };
     let limit = limit.unwrap_or(50);
     let operations = host.runtime().operations_service();
-    let mut items = match operations.activity_list_in_state(
-        &subject,
-        after.unwrap_or(0),
-        limit + 1,
-        kind,
-        state,
-        actor_me,
-    ) {
-        Ok(items) => items,
-        Err(e) => return operation_error(e),
-    };
+    let mut items =
+        match operations.activity_page(&subject, after, newest, limit + 1, kind, state, actor_me) {
+            Ok(items) => items,
+            Err(e) => return operation_error(e),
+        };
     let more = items.len() > limit;
     items.truncate(limit);
     let next = more
         .then(|| items.last())
         .flatten()
-        .map(|item| cursor(server_key, "v1-operations", item.0.seq));
+        .map(|item| format!("{scope}{}", item.0.seq));
     match items
         .iter()
         .map(|item| view(host, server, &subject, item))
@@ -350,6 +408,76 @@ fn list(host: &NetworkHost, server: Uuid, query: Option<&str>) -> Reply {
         Ok(items) => native(StatusCode::OK, json!({"items":items,"next":next})),
         Err(e) => management_error(e),
     }
+}
+
+/// `GET operations?kind=backup…`: the same parameters, over backup jobs.
+fn list_backups(
+    host: &NetworkHost,
+    server: Uuid,
+    query: &str,
+    kinds: &'static [&'static str],
+) -> Reply {
+    let invalid = || error(StatusCode::BAD_REQUEST, "invalid_request");
+    if query.len() > 700 {
+        return invalid();
+    }
+    let (mut kind, mut states, mut actor_me, mut newest, mut limit, mut cursor) =
+        (false, None, false, None, None, None);
+    for field in query.split('&') {
+        let Some((name, value)) = field.split_once('=') else {
+            return invalid();
+        };
+        let accepted = match name {
+            "kind" if !kind => {
+                kind = true;
+                true
+            }
+            "state" if states.is_none() => {
+                states = super::backups_v1::stored_states(value);
+                states.is_some()
+            }
+            "actor" if !actor_me && value == "me" => {
+                actor_me = true;
+                true
+            }
+            "order" if newest.is_none() && matches!(value, "oldest" | "newest") => {
+                newest = Some(value == "newest");
+                true
+            }
+            "limit" if limit.is_none() => {
+                limit = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|v| (1..=100).contains(v) && v.to_string() == value);
+                limit.is_some()
+            }
+            "cursor" if cursor.is_none() => {
+                cursor = Some(value);
+                true
+            }
+            _ => false,
+        };
+        if !accepted {
+            return invalid();
+        }
+    }
+    let subject = match host.management().authenticate("trusted-worker") {
+        Ok(subject) => subject,
+        Err(e) => return management_error(e),
+    };
+    super::backups_v1::list_operations(
+        host,
+        server,
+        &subject,
+        super::backups_v1::ListFilter {
+            kinds,
+            states: states.unwrap_or(&[]),
+            actor_me,
+            newest: newest.unwrap_or(false),
+            limit: limit.unwrap_or(50),
+            cursor,
+        },
+    )
 }
 
 fn operation_id(id: &str) -> Result<OperationId, Reply> {
