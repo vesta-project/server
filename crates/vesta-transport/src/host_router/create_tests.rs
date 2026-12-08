@@ -361,6 +361,8 @@ impl Host {
         self.create_wait(&id, Duration::from_secs(120), |j| j["state"] != "planning")
     }
     fn create_apply(&self, job: &Value, key: &str, extra: Value) -> (u16, Value) {
+        // `eulaAccepted` only records consent for this fake inert server. It
+        // never launches Minecraft, so nothing is actually agreed to.
         let review = &job["review"];
         let mut body = json!({"planId":review["planId"],"confirmation":review["confirmation"],"acknowledgedWarnings":review["warnings"],"eulaAccepted":true});
         for (k, v) in extra.as_object().unwrap() {
