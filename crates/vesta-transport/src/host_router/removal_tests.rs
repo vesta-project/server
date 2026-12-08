@@ -414,3 +414,330 @@ fn a_trailing_slash_does_not_purge_a_removed_server_outside_the_audit() {
     let (_, page) = host.call("GET", "/v1/host/servers/removed", Value::Null, &host.owner);
     assert_eq!(page["servers"][0]["serverId"], json!(id), "{page}");
 }
+
+/// A v1 call with complete extra header lines; returns status, JSON and headers.
+fn v1(
+    host: &Host,
+    method: &str,
+    path: &str,
+    auth: &str,
+    extra: &str,
+    body: &[u8],
+) -> (u16, Value, http::HeaderMap) {
+    let mut wire = host.wire();
+    let (status, bytes, _) = wire.raw(
+        method,
+        path,
+        &format!("Authorization: {auth}\r\n{extra}"),
+        body,
+    );
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        wire.3.clone(),
+    )
+}
+
+fn register_removable(host: &Host, name: &str) -> Uuid {
+    let owner = host.state.snapshot().unwrap().primary_account_id.unwrap();
+    let id = Uuid::new_v4();
+    host.state
+        .register_server(
+            Actor::Account(owner),
+            &ServerEntry {
+                server_id: id,
+                name: name.to_owned(),
+                game_port: free_port(),
+                state: ServerState::Stopped,
+                visibility: Visibility::Private,
+            },
+            host.state.snapshot().unwrap().revision,
+        )
+        .unwrap();
+    let dir = host
+        .router
+        .imports()
+        .unwrap()
+        .servers_root()
+        .join(id.to_string());
+    std::fs::create_dir_all(dir.join("game")).unwrap();
+    std::fs::write(dir.join("game/marker"), b"world").unwrap();
+    id
+}
+
+fn grant(host: &Host, capabilities: &[&str]) {
+    let target = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let (status, reply) = host.call(
+        "PUT",
+        &format!("/v1/host/manage/people/{target}/capabilities"),
+        json!({"expected_version":host.state.snapshot().unwrap().revision.to_string(),"capabilities":capabilities}),
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{reply}");
+}
+
+#[test]
+fn v1_remove_is_soft_and_restore_is_its_undo() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    for cap in ["removed-servers-v1", "storage-cleanup-v1"] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(cap))
+        );
+    }
+    assert!(
+        info["hostCapabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("host.servers.purge"))
+    );
+    let id = register_removable(&host, "Survival");
+    let path = format!("/v1/servers/{id}");
+
+    // No body: no typed name, no `permanently`.
+    let json = "Content-Type: application/json\r\n";
+    let body = br#"{"confirmName":"Survival","permanently":true}"#;
+    let (status, reply, _) = v1(&host, "DELETE", &path, &host.owner, json, body);
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(v1(&host, "DELETE", &path, &host.stranger, "", b"").0, 403);
+    let (status, removal, _) = v1(&host, "DELETE", &path, &host.owner, "", b"");
+    assert_eq!(status, 200, "{removal}");
+    assert_eq!(removal["removalId"], json!(id));
+    assert_eq!(removal["serverId"], json!(id));
+    let revision = removal["revision"].as_str().unwrap().to_owned();
+    assert!(removal["purgeAfter"].is_string() && removal["removedAt"].is_string());
+    assert_eq!(
+        host.state.server(id).unwrap().unwrap().state,
+        ServerState::Deleted
+    );
+    // Audited like the old route, under the new path.
+    let calls = host.state.destructive_calls(10).unwrap();
+    assert_eq!(
+        (
+            calls[0].action.as_str(),
+            calls[0].target.as_str(),
+            calls[0].status
+        ),
+        ("server.remove", path.as_str(), Some(200))
+    );
+    // Gone from the servers: a second remove is a problem, not a crash.
+    let (status, problem, headers) = v1(&host, "DELETE", &path, &host.owner, "", b"");
+    assert_eq!(status, 404, "{problem}");
+    assert_eq!(problem["code"], "server_not_found");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    let (status, _, headers) = v1(&host, "PUT", &path, &host.owner, "", b"");
+    assert_eq!(status, 405);
+    assert_eq!(headers["allow"], "GET, PATCH, DELETE");
+
+    // The list carries the removal and its validator.
+    assert_eq!(
+        v1(&host, "GET", "/v1/removed-servers", &host.stranger, "", b"").0,
+        403
+    );
+    let (status, page, _) = v1(&host, "GET", "/v1/removed-servers", &host.owner, "", b"");
+    assert_eq!(status, 200, "{page}");
+    let item = &page["items"][0];
+    assert_eq!(item["removalId"], json!(id));
+    assert_eq!(item["revision"], json!(revision));
+    assert_eq!(item["purgeAfter"], removal["purgeAfter"]);
+    assert_eq!(item["state"], "restorable");
+    assert!(item.get("restoreUntil").is_none());
+    assert!(page["next"].is_null());
+    let (status, _, headers) = v1(&host, "POST", "/v1/removed-servers", &host.owner, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("GET"))
+    );
+
+    // Undo: needs a key, refuses a stale removal, then restores.
+    let restore = format!("/v1/removed-servers/{id}/restore");
+    let (status, problem, _) = v1(&host, "POST", &restore, &host.owner, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("idempotency_key_required"))
+    );
+    let key = format!("Idempotency-Key: {}\r\n", Uuid::new_v4());
+    let stale = format!("{key}If-Match: \"{}\"\r\n", "0".repeat(32));
+    let (status, problem, _) = v1(&host, "POST", &restore, &host.owner, &stale, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(
+        v1(&host, "POST", &restore, &host.stranger, &key, b"").0,
+        403
+    );
+    let current = format!("{key}If-Match: \"{revision}\"\r\n");
+    let (status, restored, _) = v1(&host, "POST", &restore, &host.owner, &current, b"");
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored["removalId"], json!(id));
+    assert_eq!(restored["name"], "Survival");
+    assert_ne!(
+        host.state.server(id).unwrap().unwrap().state,
+        ServerState::Deleted
+    );
+    // The same key repeats the receipt.
+    let (status, again, _) = v1(&host, "POST", &restore, &host.owner, &key, b"");
+    assert_eq!(
+        (status, again["restoredAt"].clone()),
+        (200, restored["restoredAt"].clone())
+    );
+
+    // Removing again is a new removal with a new validator.
+    let (status, second, _) = v1(&host, "DELETE", &path, &host.owner, "", b"");
+    assert_eq!(status, 200, "{second}");
+    assert_ne!(second["revision"], json!(revision));
+}
+
+#[test]
+fn v1_purge_needs_the_removal_revision_and_its_own_capability() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let id = register_removable(&host, "Discard");
+    let path = format!("/v1/servers/{id}");
+    let (status, first, _) = v1(&host, "DELETE", &path, &host.owner, "", b"");
+    assert_eq!(status, 200, "{first}");
+    let purge = format!("/v1/removed-servers/{id}");
+    let matching = |revision: &Value| format!("If-Match: \"{}\"\r\n", revision.as_str().unwrap());
+
+    // Without If-Match: 428. Audited all the same.
+    let (status, problem, _) = v1(&host, "DELETE", &purge, &host.owner, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let calls = host.state.destructive_calls(10).unwrap();
+    assert_eq!(
+        (calls[0].action.as_str(), calls[0].status),
+        ("server.purge", Some(428))
+    );
+
+    // A purge read before a restore and a new removal cannot reach the new one.
+    let restore = format!("/v1/removed-servers/{id}/restore");
+    let key = format!("Idempotency-Key: {}\r\n", Uuid::new_v4());
+    assert_eq!(v1(&host, "POST", &restore, &host.owner, &key, b"").0, 200);
+    let (status, second, _) = v1(&host, "DELETE", &path, &host.owner, "", b"");
+    assert_eq!(status, 200, "{second}");
+    let (status, problem, _) = v1(
+        &host,
+        "DELETE",
+        &purge,
+        &host.owner,
+        &matching(&first["revision"]),
+        b"",
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    let (_, page, _) = v1(&host, "GET", "/v1/removed-servers", &host.owner, "", b"");
+    assert_eq!(page["items"][0]["state"], "restorable", "{page}");
+
+    // Someone who may remove servers may not purge them.
+    grant(&host, &["host.servers.remove"]);
+    assert_eq!(
+        v1(&host, "GET", "/v1/removed-servers", &host.stranger, "", b"").0,
+        403
+    );
+    let (status, _, _) = v1(
+        &host,
+        "DELETE",
+        &purge,
+        &host.stranger,
+        &matching(&second["revision"]),
+        b"",
+    );
+    assert_eq!(status, 403);
+    assert_eq!(
+        v1(
+            &host,
+            "DELETE",
+            &format!("{purge}?keepBackups=maybe"),
+            &host.owner,
+            &matching(&second["revision"]),
+            b""
+        )
+        .0,
+        400
+    );
+
+    // The delegated capability is enough, without being an owner.
+    grant(&host, &["host.servers.remove", "host.servers.purge"]);
+    let (status, page, _) = v1(&host, "GET", "/v1/removed-servers", &host.stranger, "", b"");
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["items"][0]["revision"], second["revision"]);
+    let (status, purging, _) = v1(
+        &host,
+        "DELETE",
+        &purge,
+        &host.stranger,
+        &matching(&second["revision"]),
+        b"",
+    );
+    assert_eq!(status, 202, "{purging}");
+    assert_eq!(purging["removalId"], json!(id));
+    assert_eq!(purging["keepBackups"], true);
+    let calls = host.state.destructive_calls(10).unwrap();
+    assert_eq!(
+        (
+            calls[0].action.as_str(),
+            calls[0].target.as_str(),
+            calls[0].status
+        ),
+        ("server.purge", purge.as_str(), Some(202))
+    );
+    // A repeat finds it purging, or already gone.
+    let (status, again, _) = v1(
+        &host,
+        "DELETE",
+        &purge,
+        &host.owner,
+        &matching(&second["revision"]),
+        b"",
+    );
+    assert!(
+        matches!(
+            (status, again["code"].as_str()),
+            (409, Some("purging")) | (410, Some("removal_gone"))
+        ),
+        "{status} {again}"
+    );
+}
+
+#[test]
+fn v1_removed_server_trailing_slashes_stay_inside_the_audit() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let id = register_removable(&host, "Discard");
+    let (status, removal, _) = v1(
+        &host,
+        "DELETE",
+        &format!("/v1/servers/{id}"),
+        &host.owner,
+        "",
+        b"",
+    );
+    assert_eq!(status, 200, "{removal}");
+    let audited = host.state.destructive_calls(10).unwrap().len();
+    let tag = format!(
+        "If-Match: \"{}\"\r\n",
+        removal["revision"].as_str().unwrap()
+    );
+    // `{id}/` and `{id}/restore/` are not purge rows: nothing is deleted or audited.
+    for path in [
+        format!("/v1/removed-servers/{id}/"),
+        format!("/v1/removed-servers/{id}/restore/"),
+    ] {
+        let status = v1(&host, "DELETE", &path, &host.owner, &tag, b"").0;
+        assert!(matches!(status, 404 | 405), "{path} {status}");
+    }
+    assert_eq!(host.state.destructive_calls(10).unwrap().len(), audited);
+    let (_, page, _) = v1(&host, "GET", "/v1/removed-servers", &host.owner, "", b"");
+    assert_eq!(page["items"][0]["state"], "restorable", "{page}");
+}

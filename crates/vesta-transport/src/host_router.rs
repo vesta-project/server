@@ -64,6 +64,7 @@ pub struct HostRouter {
     creator: Option<Arc<dyn vesta_control::machine::creates::CreateInstaller>>,
     removal_lock: Arc<Mutex<()>>,
     storage: Arc<storage::Measurements>,
+    storage_plans: Arc<Mutex<storage::Plans>>,
     card_icons: Arc<Mutex<std::collections::HashMap<Uuid, server_reads::CardIcons>>>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     update_barrier: Arc<vesta_control::machine::UpdateBarrier>,
@@ -85,6 +86,7 @@ impl HostRouter {
             creator: None,
             removal_lock: Default::default(),
             storage: Default::default(),
+            storage_plans: Default::default(),
             card_icons: Default::default(),
             stopping: Default::default(),
             update_barrier,
@@ -1500,6 +1502,9 @@ impl Application {
                 ];
                 if self.router.imports.is_some() {
                     capabilities.extend(["removed-servers", "server-purge", "storage"]);
+                    // Soft `DELETE /v1/servers/{id}`, `/v1/removed-servers`, and
+                    // cleanup through reviewed plans.
+                    capabilities.extend(["removed-servers-v1", "storage-cleanup-v1"]);
                     capabilities.push("import-jobs");
                     // Removal needs the job store (busy checks, servers root); listed so launchers
                     // can tell an older machine (no route) from a server that is already gone (404).
@@ -1536,6 +1541,15 @@ impl Application {
         match route.handler {
             Handler::StorageCleanup => {
                 storage::cleanup(&self.router, device, query, headers, bytes)
+            }
+            Handler::StoragePlans => {
+                storage::plans(&self.router, device, path, query, headers, bytes)
+            }
+            Handler::RemoveServerV1 => {
+                removed::remove_v1(&self.router, device, path, query, headers, bytes)
+            }
+            Handler::RemovedServersV1 => {
+                removed::removed_v1(&self.router, device, method, path, query, headers, bytes)
             }
             Handler::Storage => storage::dispatch(&self.router, method, path, bytes),
             Handler::Creates => {

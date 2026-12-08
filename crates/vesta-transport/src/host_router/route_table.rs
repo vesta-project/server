@@ -110,6 +110,12 @@ pub(super) enum Handler {
     ServerWorlds,
     RemovedServers,
     RemoveServer,
+    /// `DELETE /v1/servers/{id}`: always soft (`removed-servers-v1`).
+    RemoveServerV1,
+    /// `/v1/removed-servers`: list, restore, purge (`removed-servers-v1`).
+    RemovedServersV1,
+    /// `/v1/host/storage/plans`: plan, then apply (`storage-cleanup-v1`).
+    StoragePlans,
     ServerEnablement,
     ServerDefaultAccess,
     ServerAccess,
@@ -187,6 +193,9 @@ impl Route {
                 | Handler::ServerFiles
                 | Handler::ServerBackups
                 | Handler::ServerWorlds
+                | Handler::RemoveServerV1
+                | Handler::RemovedServersV1
+                | Handler::StoragePlans
         )
     }
     /// The audit action for this call. Some rows decide from the body: power
@@ -332,6 +341,7 @@ use Handler as H;
 use Verb as V;
 
 const SERVERS_CREATE: &[Capability] = &[Capability::HostServersCreate];
+const SERVERS_PURGE: &[Capability] = &[Capability::HostServersPurge];
 
 pub(super) static ROUTES: &[Route] = &[
     // Anonymous.
@@ -398,8 +408,19 @@ pub(super) static ROUTES: &[Route] = &[
     // Host-held settings. `enabled` is also refused while an update prepares;
     // the handler applies that fence (`ENABLEMENT_FENCE`) when the body sets it.
     row(V::Patch, "/v1/servers/{id}", H::ServerSettings),
+    // Removing a server is always soft: it moves to the removed servers, from
+    // which it can be restored. The handler checks `host.servers.remove`.
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("server.remove"),
+        ..row(V::Delete, "/v1/servers/{id}", H::RemoveServerV1)
+    },
     row(V::Any, "/v1/servers", H::NativeMethod("GET")),
-    row(V::Any, "/v1/servers/{id}", H::NativeMethod("GET, PATCH")),
+    row(
+        V::Any,
+        "/v1/servers/{id}",
+        H::NativeMethod("GET, PATCH, DELETE"),
+    ),
     // Power: one closed action per request. `forceStop` is audited as
     // `lifecycle.kill` (see `Route::destructive_for`).
     Route {
@@ -637,6 +658,40 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/servers/{id}/uploads/{id}",
         H::NativeMethod("GET, PUT, DELETE"),
     ),
+    // Removed servers. Listing and purging need `host.servers.purge` (owners
+    // hold it); restoring stays with owners, since removal drops the server's
+    // memberships. A purge names one removal with `If-Match` and is audited.
+    Route {
+        query: true,
+        scope: Scope::OwnerOr(SERVERS_PURGE),
+        ..row(V::Get, "/v1/removed-servers", H::RemovedServersV1)
+    },
+    row(V::Any, "/v1/removed-servers", H::NativeMethod("GET")),
+    Route {
+        fence: Fence::Preparing,
+        ..owner(
+            V::Post,
+            "/v1/removed-servers/{id}/restore",
+            H::RemovedServersV1,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/removed-servers/{id}/restore",
+        H::NativeMethod("POST"),
+    ),
+    Route {
+        query: true,
+        fence: Fence::Preparing,
+        scope: Scope::OwnerOr(SERVERS_PURGE),
+        destructive: Some("server.purge"),
+        ..row(V::Delete, "/v1/removed-servers/{id}", H::RemovedServersV1)
+    },
+    row(
+        V::Any,
+        "/v1/removed-servers/{id}",
+        H::NativeMethod("DELETE"),
+    ),
     Route {
         query: true,
         fence: Fence::Preparing,
@@ -830,6 +885,27 @@ pub(super) static ROUTES: &[Route] = &[
         fence: Fence::Preparing,
         ..owner(V::Any, "/v1/host/storage/cleanup", H::Storage)
     },
+    // Cleanup, plan then apply: the apply runs exactly the reviewed plan and is
+    // audited like the old live run.
+    Route {
+        fence: Fence::Preparing,
+        ..owner(V::Post, "/v1/host/storage/plans", H::StoragePlans)
+    },
+    owner(V::Any, "/v1/host/storage/plans", H::NativeMethod("POST")),
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("storage.cleanup"),
+        ..owner(
+            V::Post,
+            "/v1/host/storage/plans/{id}/apply",
+            H::StoragePlans,
+        )
+    },
+    owner(
+        V::Any,
+        "/v1/host/storage/plans/{id}/apply",
+        H::NativeMethod("POST"),
+    ),
     owner(V::Any, "/v1/host/storage", H::Storage),
     owner(V::Any, "/v1/host/storage/*", H::Storage),
     Route {
@@ -1037,6 +1113,125 @@ mod tests {
         assert_eq!(
             (old.handler, old.destructive),
             (Handler::Worker, Some("files.delete"))
+        );
+    }
+
+    /// Removal is soft and audited; purge has its own capability, not an owner
+    /// row; a cleanup plan is free to make and its apply is audited.
+    #[test]
+    fn removal_purge_and_cleanup_rows_carry_scope_fence_and_audit() {
+        let id = "0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let purge = Scope::OwnerOr(&[Capability::HostServersPurge]);
+        for (method, path, handler, scope, fence, query, destructive) in [
+            (
+                Method::DELETE,
+                format!("/v1/servers/{id}"),
+                Handler::RemoveServerV1,
+                Scope::Handler,
+                Fence::Preparing,
+                false,
+                Some("server.remove"),
+            ),
+            (
+                Method::GET,
+                "/v1/removed-servers".to_owned(),
+                Handler::RemovedServersV1,
+                purge,
+                Fence::Cutover,
+                true,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("/v1/removed-servers/{id}/restore"),
+                Handler::RemovedServersV1,
+                Scope::Owner,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("/v1/removed-servers/{id}"),
+                Handler::RemovedServersV1,
+                purge,
+                Fence::Preparing,
+                true,
+                Some("server.purge"),
+            ),
+            (
+                Method::POST,
+                "/v1/host/storage/plans".to_owned(),
+                Handler::StoragePlans,
+                Scope::Owner,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("/v1/host/storage/plans/{id}/apply"),
+                Handler::StoragePlans,
+                Scope::Owner,
+                Fence::Preparing,
+                false,
+                Some("storage.cleanup"),
+            ),
+        ] {
+            let route = lookup(&method, &path);
+            assert_eq!(route.handler, handler, "{method} {path}");
+            assert!(
+                route.native() && route.auth == Auth::Session,
+                "{method} {path}"
+            );
+            assert_eq!(
+                (route.scope, route.fence, route.query, route.destructive),
+                (scope, fence, query, destructive),
+                "{method} {path}"
+            );
+        }
+        for (method, path, allow) in [
+            (
+                Method::PUT,
+                format!("/v1/servers/{id}"),
+                "GET, PATCH, DELETE",
+            ),
+            (Method::POST, "/v1/removed-servers".to_owned(), "GET"),
+            (Method::GET, format!("/v1/removed-servers/{id}"), "DELETE"),
+            (
+                Method::GET,
+                format!("/v1/removed-servers/{id}/restore"),
+                "POST",
+            ),
+            (Method::GET, "/v1/host/storage/plans".to_owned(), "POST"),
+            (
+                Method::GET,
+                format!("/v1/host/storage/plans/{id}/apply"),
+                "POST",
+            ),
+        ] {
+            assert_eq!(
+                lookup(&method, &path).handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+        }
+        // A trailing slash is no purge row.
+        let slash = lookup(&Method::DELETE, &format!("/v1/removed-servers/{id}/"));
+        assert_eq!(
+            (slash.handler, slash.destructive),
+            (Handler::NotFound, None)
+        );
+        // The old routes are unchanged.
+        let old = lookup(&Method::DELETE, &format!("/v1/host/servers/removed/{id}"));
+        assert_eq!(
+            (old.handler, old.destructive),
+            (Handler::RemovedServers, Some("server.purge"))
+        );
+        let old = lookup(&Method::POST, "/v1/host/storage/cleanup");
+        assert_eq!(
+            (old.handler, old.destructive),
+            (Handler::StorageCleanup, Some("storage.cleanup"))
         );
     }
 

@@ -285,3 +285,173 @@ fn storage_cleanup_previews_then_queues_removed_servers_and_replays_receipt() {
         std::thread::sleep(Duration::from_millis(250));
     }
 }
+
+#[test]
+fn storage_cleanup_v1_applies_exactly_the_reviewed_plan() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let owner = host.state.snapshot().unwrap().primary_account_id.unwrap();
+    let root = host.router.imports().unwrap().servers_root();
+    let register = |name: &str| {
+        let id = Uuid::new_v4();
+        host.state
+            .register_server(
+                Actor::Account(owner),
+                &ServerEntry {
+                    server_id: id,
+                    name: name.into(),
+                    game_port: free_port(),
+                    state: ServerState::Stopped,
+                    visibility: Visibility::Private,
+                },
+                host.state.snapshot().unwrap().revision,
+            )
+            .unwrap();
+        let dir = root.join(id.to_string());
+        std::fs::create_dir_all(dir.join("game/world")).unwrap();
+        std::fs::write(dir.join("game/world/marker"), b"test").unwrap();
+        id
+    };
+    let call = |method: &str, path: &str, auth: &str, extra: &str, body: &[u8]| {
+        let mut wire = host.wire();
+        let (status, bytes, etag) = wire.raw(
+            method,
+            path,
+            &format!("Authorization: {auth}\r\nContent-Type: application/json\r\n{extra}"),
+            body,
+        );
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            etag,
+        )
+    };
+    let remove = |id: Uuid| {
+        let (status, removal, _) =
+            call("DELETE", &format!("/v1/servers/{id}"), &host.owner, "", b"");
+        assert_eq!(status, 200, "{removal}");
+    };
+    let kept = register("Kept");
+    let gone = register("Gone");
+    remove(kept);
+    remove(gone);
+    let plans = "/v1/host/storage/plans";
+    let request = |id: Uuid| {
+        serde_json::to_vec(&json!({"targets":[
+            {"kind":"removed","serverId":id},
+            {"kind":"cache","cache":"temp"}
+        ]}))
+        .unwrap()
+    };
+    // Owners only, and no typed names in v1.
+    assert_eq!(
+        call("POST", plans, &host.stranger, "", &request(gone)).0,
+        403
+    );
+    let named = br#"{"targets":[{"kind":"removed","serverId":"all","confirmName":"Gone"}]}"#;
+    assert_eq!(call("POST", plans, &host.owner, "", named).0, 400);
+    assert_eq!(call("GET", plans, &host.owner, "", b"").0, 405);
+
+    let (status, plan, etag) = call("POST", plans, &host.owner, "", &request(gone));
+    assert_eq!(status, 201, "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_owned();
+    assert_eq!(etag.as_deref(), Some(format!("\"{digest}\"").as_str()));
+    assert!(plan["expiresAt"].as_i64().unwrap() > host.state.now_ms());
+    assert_eq!(
+        plan["changes"][0]["target"],
+        json!({"kind":"removed","serverId":gone})
+    );
+    assert_eq!(plan["changes"][0]["name"], "Gone");
+    assert!(plan["changes"][0]["bytes"].as_u64().unwrap() >= 4);
+    assert_eq!(plan["changes"][1]["skipped"], "notFound");
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let tag = format!("If-Match: \"{digest}\"\r\n");
+
+    // Missing and stale validators change nothing.
+    let (status, problem, _) = call("POST", &apply, &host.owner, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let stale = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, problem, _) = call("POST", &apply, &host.owner, &stale, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(call("POST", &apply, &host.stranger, &tag, b"").0, 403);
+    let other = format!("{plans}/{}/apply", Uuid::new_v4());
+    assert_eq!(
+        call("POST", &other, &host.owner, &tag, b"").1["code"],
+        "plan_not_found"
+    );
+    let (_, removed, _) = call("GET", "/v1/removed-servers", &host.owner, "", b"");
+    assert!(
+        removed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["state"] == "restorable")
+    );
+
+    // It runs exactly the reviewed targets: `Kept` stays restorable.
+    let (status, result, _) = call("POST", &apply, &host.owner, &tag, b"");
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["changes"][0]["target"]["serverId"], json!(gone));
+    assert_eq!(result["bytes"], plan["bytes"]);
+    // A repeat returns the same result and does nothing more.
+    assert_eq!(call("POST", &apply, &host.owner, &tag, b"").1, result);
+    let (_, removed, _) = call("GET", "/v1/removed-servers", &host.owner, "", b"");
+    let state = |id: Uuid| {
+        removed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["removalId"] == json!(id))
+            .map(|item| item["state"].clone())
+    };
+    assert_eq!(state(kept), Some(json!("restorable")), "{removed}");
+    assert_ne!(state(gone), Some(json!("restorable")), "{removed}");
+    let calls = host.state.destructive_calls(20).unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.action == "storage.cleanup" && c.target == apply && c.status == Some(200))
+    );
+
+    // A relevant change since the review: the plan no longer applies.
+    let (_, stale_plan, _) = call("POST", plans, &host.owner, "", &request(kept));
+    let key = format!("Idempotency-Key: {}\r\n", Uuid::new_v4());
+    let restore = format!("/v1/removed-servers/{kept}/restore");
+    assert_eq!(call("POST", &restore, &host.owner, &key, b"").0, 200);
+    let apply = format!("{plans}/{}/apply", stale_plan["planId"].as_str().unwrap());
+    let tag = format!(
+        "If-Match: \"{}\"\r\n",
+        stale_plan["digest"].as_str().unwrap()
+    );
+    let (status, problem, _) = call("POST", &apply, &host.owner, &tag, b"");
+    assert_eq!((status, &problem["code"]), (412, &json!("plan_stale")));
+
+    // An expired plan is 410.
+    remove(kept);
+    let (_, expiring, _) = call("POST", plans, &host.owner, "", &request(kept));
+    {
+        let now = host.state.now_ms();
+        let mut plans = host.router.storage_plans.lock().unwrap();
+        for plan in plans.items.iter_mut() {
+            plan.expires_at_ms = now - 1;
+        }
+    }
+    let apply = format!("{plans}/{}/apply", expiring["planId"].as_str().unwrap());
+    let tag = format!("If-Match: \"{}\"\r\n", expiring["digest"].as_str().unwrap());
+    let (status, problem, _) = call("POST", &apply, &host.owner, &tag, b"");
+    assert_eq!((status, &problem["code"]), (410, &json!("plan_expired")));
+    let (_, removed, _) = call("GET", "/v1/removed-servers", &host.owner, "", b"");
+    assert!(
+        removed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["removalId"] == json!(kept) && item["state"] == "restorable"),
+        "{removed}"
+    );
+}

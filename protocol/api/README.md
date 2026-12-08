@@ -425,3 +425,107 @@ Changes need `If-Match` with the active world's `revision` and an
   runs it is sent to the console and answers `202` with the operation;
   while stopped the world's data is edited and it answers `200` with
   `{id, enabled, revision}`. `404 datapack_not_found` when unknown.
+
+## Removed servers
+
+The Host advertises `removed-servers-v1` in `GET /v1/host`. The old
+`DELETE /v1/host/servers/{id}` (with `confirmName` and `permanently`) and
+`/v1/host/servers/removed*` routes stay until older launchers are retired.
+Errors are problem details.
+
+### DELETE /v1/servers/{id}
+
+Removes a server. Always soft: there is no body, no typed name and no
+`permanently`. The Host stops the server's worker, moves its folder to the
+removed servers and keeps it for the Host's retention (`removedServerRetentionDays`).
+Needs `host.servers.remove` (and, for someone who is not an owner, a role on
+that server), is refused with `409 host_update_preparing` while an update
+prepares, and is audited as `server.remove` before it runs. A body or query
+is `400 invalid_request`. An optional `Idempotency-Key` (a UUID) makes a
+retry return the same removal; without one a repeat answers
+`404 server_not_found`. The old busy codes (`409 server_busy`) stay.
+
+Returns `200` with the removal:
+`{removalId, serverId, revision, removedAt, purgeAfter}`. `removalId` is the
+server's id (a server has at most one removal at a time). `revision` names
+this removal: removing the same server again after a restore gives a new one.
+`purgeAfter` is when the Host deletes it for good. The launcher offers Undo,
+which is the restore below.
+
+### GET /v1/removed-servers
+
+Lists removed servers, newest first: `{items, next}`, `cursor=` for the next
+page (100 per page). Needs `host.servers.purge`. Items:
+`{removalId, serverId, revision, name, removedAt, purgeAfter, removedBy,
+state, bytes, minecraftVersion, software}`. `state` is `restorable` or
+`purging`. `revision` is the item's validator for restore and purge.
+
+### POST /v1/removed-servers/{removalId}/restore
+
+The Undo. Brings the server back stopped. Body: none, or
+`{name?, gamePort?}`; the Host picks a free name (`Name (restored)`) and port
+when the old ones are taken. Needs an `Idempotency-Key` (a UUID,
+`400 idempotency_key_required`); the same key returns the same receipt.
+`If-Match: "<revision>"` is optional; when given, a different removal is
+`412 precondition_failed`. Host owners only: removal drops the server's
+memberships, so a restored server has only its owners until roles are given
+again. Returns `200 {removalId, serverId, name, gamePort, restoredAt}`.
+`404 removal_not_found`, `410 removal_gone` once purged, `409 purging`.
+
+### DELETE /v1/removed-servers/{removalId}
+
+Deletes a removed server for good (purge). Needs `host.servers.purge`, its
+own Host capability: owners hold it, and it can be delegated apart from
+`host.servers.remove`. `If-Match: "<revision>"` is required (missing:
+`428 precondition_required`; another removal: `412 precondition_failed`), and
+is checked in the Host write that queues the purge, so a purge read before a
+restore cannot reach a later removal of the same server. `keepBackups=false`
+in the query also deletes the server's local backup repository; by default
+it is kept under `retained-backups`. No body. Audited as `server.purge`
+before it runs, even when refused.
+
+Returns `202 {removalId, serverId, revision, purgeStartedAt, keepBackups,
+bytes}`; the Host deletes the files in the background. A repeat finds it
+`409 purging`, or `410 removal_gone` when done: both mean the purge
+happened.
+
+## Storage cleanup
+
+The Host advertises `storage-cleanup-v1` in `GET /v1/host`. Host owners only.
+`GET /v1/host/storage` (usage from the last background measurement) and
+`POST /v1/host/storage/measure` are unchanged. The old
+`POST /v1/host/storage/cleanup` dry run and live run stay until older
+launchers are retired; its live run measured again and cleaned whatever was
+there then. v1 applies the plan that was reviewed.
+
+### POST /v1/host/storage/plans
+
+Body: `{targets}` (1 to 100), each one of
+`{kind:"removed", serverId}`, `{kind:"trash", serverId}`,
+`{kind:"logs", serverId, olderThanDays}` or `{kind:"cache", cache}`
+(`java`, `softwareDownloads`, `catalogue`, `packStaging`, `temp`).
+`serverId` is a server id or `all`. There is no typed name. Nothing changes.
+
+Returns `201 {planId, digest, expiresAt, changes, bytes}` with
+`ETag: "<digest>"`. `all` is resolved now, so `changes` names each server:
+`{target, name, bytes, skipped?}` with `skipped` one of `inUse`, `notFound`,
+`busy`. Log ages count from the moment of planning. `expiresAt` is in ms; a
+plan lasts 10 minutes. Plans live in the Host's memory (lost on restart) and
+are bounded: 4 per account, 32 in all, the oldest dropped first.
+
+### POST /v1/host/storage/plans/{planId}/apply
+
+No body (or `{}`). `If-Match: "<digest>"` is required
+(`428 precondition_required`; another digest `412 precondition_failed`).
+Synchronous: `200 {planId, changes, bytes}`. Purging removed servers is
+queued as above and finishes in the background; trash and logs are deleted
+before the reply. Audited as `storage.cleanup` before it runs.
+
+- The apply cleans exactly the plan's targets. In the same Host write it
+  measures them again; if anything differs from the plan's `changes` (a
+  removed server restored, trash added, a server busy), it is
+  `412 plan_stale` and nothing changes. Make a new plan.
+- An expired plan is `410 plan_expired` for 30 minutes after it expires, then
+  forgotten (`404 plan_not_found`). Make a new plan.
+- An unknown plan, or another account's, is `404 plan_not_found`.
+- Applying a plan again returns the first result and does nothing more.

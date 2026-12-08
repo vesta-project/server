@@ -211,19 +211,10 @@ pub(super) fn cleanup(
     let Ok(snapshot) = state.snapshot() else {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
-    let handles = match router.workers.lock() {
-        Ok(workers) => workers.clone(),
-        Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    let workers = match worker_hosts(router, device) {
+        Ok(workers) => workers,
+        Err(reply) => return reply,
     };
-    let mut workers = std::collections::HashMap::new();
-    for worker in handles {
-        let id = worker.server_id();
-        if let Ok(subject) = subject(router, worker.as_ref(), device)
-            && let Ok(network) = worker.authorize(subject)
-        {
-            workers.insert(id, network);
-        }
-    }
     match cleanup::run(
         state,
         jobs.servers_root(),
@@ -241,6 +232,263 @@ pub(super) fn cleanup(
             routes::json(result)
         }
         Err(error) => removed::error(error),
+    }
+}
+
+/// Each running server's worker, authorized for this caller.
+fn worker_hosts(
+    router: &HostRouter,
+    device: &Device,
+) -> Result<std::collections::HashMap<Uuid, vesta_control::host::NetworkHost>, Reply> {
+    let handles = match router.workers.lock() {
+        Ok(workers) => workers.clone(),
+        Err(_) => return Err(failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable")),
+    };
+    let mut workers = std::collections::HashMap::new();
+    for worker in handles {
+        let id = worker.server_id();
+        if let Ok(subject) = subject(router, worker.as_ref(), device)
+            && let Ok(network) = worker.authorize(subject)
+        {
+            workers.insert(id, network);
+        }
+    }
+    Ok(workers)
+}
+
+/// How long a cleanup plan can be applied.
+const PLAN_TTL_MS: i64 = 10 * 60 * 1000;
+/// An expired plan is remembered this much longer, so applying it says so.
+const PLAN_KEEP_EXPIRED_MS: i64 = 30 * 60 * 1000;
+const PLANS_PER_ACCOUNT: usize = 4;
+const PLANS: usize = 32;
+
+/// Reviewed cleanup plans, in memory: short-lived, bounded, and lost on restart.
+#[derive(Default)]
+pub(super) struct Plans {
+    pub(super) items: Vec<StoredPlan>,
+}
+pub(super) struct StoredPlan {
+    id: Uuid,
+    account: Uuid,
+    plan: vesta_control::machine::cleanup::Plan,
+    digest: String,
+    created_ms: i64,
+    pub(super) expires_at_ms: i64,
+    /// The reply of the apply that ran it; a repeat returns it.
+    applied: Option<serde_json::Value>,
+}
+
+impl Plans {
+    fn prune(&mut self, now: i64) {
+        self.items
+            .retain(|plan| plan.expires_at_ms.saturating_add(PLAN_KEEP_EXPIRED_MS) > now);
+    }
+    fn insert(&mut self, plan: StoredPlan, now: i64) {
+        self.prune(now);
+        let account = plan.account;
+        while self.items.iter().filter(|p| p.account == account).count() >= PLANS_PER_ACCOUNT {
+            let oldest = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.account == account)
+                .min_by_key(|(_, p)| p.created_ms)
+                .map(|(i, _)| i)
+                .expect("an account plan");
+            self.items.remove(oldest);
+        }
+        while self.items.len() >= PLANS {
+            let oldest = self
+                .items
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.created_ms)
+                .map(|(i, _)| i)
+                .expect("a plan");
+            self.items.remove(oldest);
+        }
+        self.items.push(plan);
+    }
+}
+
+/// Server names for the review: the server's own branding, else its registry name.
+fn named(router: &HostRouter, changes: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let workers = router
+        .workers
+        .lock()
+        .map(|workers| workers.clone())
+        .unwrap_or_default();
+    changes
+        .iter()
+        .map(|change| {
+            let mut change = change.clone();
+            let id = change["target"]["serverId"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok());
+            if let Some(id) = id {
+                let worker = workers.iter().find(|worker| worker.server_id() == id);
+                let name = router
+                    .branding_name(id, worker.map(Arc::as_ref))
+                    .or_else(|| {
+                        router
+                            .identity
+                            .state
+                            .server(id)
+                            .ok()
+                            .flatten()
+                            .map(|entry| entry.name)
+                    });
+                change["name"] = json!(name);
+            }
+            change
+        })
+        .collect()
+}
+
+/// `POST /v1/host/storage/plans` and `POST /v1/host/storage/plans/{planId}/apply`.
+pub(super) fn plans(
+    router: &HostRouter,
+    device: &Device,
+    path: &str,
+    query: Option<&str>,
+    headers: &http::HeaderMap,
+    body: &[u8],
+) -> Reply {
+    use vesta_control::machine::cleanup;
+    let Some(jobs) = router.imports() else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    };
+    if query.is_some() {
+        return failure(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let state = &router.identity.state;
+    let java = router.storage.java_cache.as_deref();
+    if path == "/v1/host/storage/plans" {
+        let request: cleanup::PlanRequest = match parse(body) {
+            Ok(request) => request,
+            Err(reply) => return reply,
+        };
+        let Ok(_guard) = router.removal_lock.lock() else {
+            return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+        };
+        let workers = match worker_hosts(router, device) {
+            Ok(workers) => workers,
+            Err(reply) => return reply,
+        };
+        let plan = match cleanup::plan(
+            state,
+            jobs.servers_root(),
+            java,
+            device.account_id,
+            &request,
+            &workers,
+        ) {
+            Ok(plan) => plan,
+            Err(e) => return removed::error(e),
+        };
+        let now = state.now_ms();
+        let id = Uuid::new_v4();
+        let digest = plan.digest();
+        let value = json!({"planId":id,"digest":digest,"expiresAt":now + PLAN_TTL_MS,
+            "changes":named(router, &plan.changes),"bytes":plan.bytes});
+        let Ok(mut plans) = router.storage_plans.lock() else {
+            return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+        };
+        plans.insert(
+            StoredPlan {
+                id,
+                account: device.account_id,
+                plan,
+                digest: digest.clone(),
+                created_ms: now,
+                expires_at_ms: now + PLAN_TTL_MS,
+                applied: None,
+            },
+            now,
+        );
+        let mut reply = routes::json(value);
+        *reply.status_mut() = StatusCode::CREATED;
+        if let Ok(tag) = http::HeaderValue::from_str(&format!("\"{digest}\"")) {
+            reply.headers_mut().insert(http::header::ETAG, tag);
+        }
+        return reply;
+    }
+    let Some(id) = path
+        .strip_prefix("/v1/host/storage/plans/")
+        .and_then(|rest| rest.strip_suffix("/apply"))
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
+        return failure(StatusCode::NOT_FOUND, "plan_not_found");
+    };
+    // The plan is the whole request: no body, or `{}`.
+    if !body.is_empty()
+        && !serde_json::from_slice::<serde_json::Value>(body)
+            .is_ok_and(|value| value.as_object().is_some_and(|fields| fields.is_empty()))
+    {
+        return failure(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let given = match removed::if_match(headers) {
+        Ok(Some(given)) => given,
+        Ok(None) => return failure(StatusCode::PRECONDITION_REQUIRED, "precondition_required"),
+        Err(reply) => return reply,
+    };
+    let Ok(_guard) = router.removal_lock.lock() else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    };
+    let now = state.now_ms();
+    let plan = {
+        let Ok(mut plans) = router.storage_plans.lock() else {
+            return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+        };
+        plans.prune(now);
+        let Some(stored) = plans
+            .items
+            .iter()
+            .find(|p| p.id == id && p.account == device.account_id)
+        else {
+            return failure(StatusCode::NOT_FOUND, "plan_not_found");
+        };
+        if stored.expires_at_ms <= now {
+            return failure(StatusCode::GONE, "plan_expired");
+        }
+        if stored.digest != given {
+            return failure(StatusCode::PRECONDITION_FAILED, "precondition_failed");
+        }
+        if let Some(applied) = &stored.applied {
+            return routes::json(applied.clone());
+        }
+        stored.plan.clone()
+    };
+    let Ok(snapshot) = state.snapshot() else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    };
+    let workers = match worker_hosts(router, device) {
+        Ok(workers) => workers,
+        Err(reply) => return reply,
+    };
+    match cleanup::apply(
+        state,
+        jobs.servers_root(),
+        java,
+        device.account_id,
+        &plan,
+        snapshot.auth_generation,
+        &workers,
+    ) {
+        Ok(result) => {
+            router.storage.refresh();
+            let changes = result["changes"].as_array().cloned().unwrap_or_default();
+            let value =
+                json!({"planId":id,"changes":named(router, &changes),"bytes":result["bytes"]});
+            if let Ok(mut plans) = router.storage_plans.lock()
+                && let Some(stored) = plans.items.iter_mut().find(|p| p.id == id)
+            {
+                stored.applied = Some(value.clone());
+            }
+            routes::json(value)
+        }
+        Err(e) => removed::error(e),
     }
 }
 

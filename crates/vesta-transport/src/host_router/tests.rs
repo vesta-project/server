@@ -332,7 +332,7 @@ fn host_default_access_discovery_and_pack_bans() {
         let allow = if path == "/v1/servers" {
             "GET"
         } else {
-            "GET, PATCH"
+            "GET, PATCH, DELETE"
         };
         assert_eq!(wire.3["allow"], allow);
         assert_eq!(wire.3["content-type"], "application/problem+json");
@@ -1072,7 +1072,7 @@ fn v1_settings_power_and_operations(
     for (method, route, allow) in [
         ("GET", power.as_str(), "POST"),
         ("POST", operations.as_str(), "GET"),
-        ("POST", path.as_str(), "GET, PATCH"),
+        ("POST", path.as_str(), "GET, PATCH, DELETE"),
     ] {
         let (status, _, _) = wire.raw(method, route, &auth, b"");
         assert_eq!(
