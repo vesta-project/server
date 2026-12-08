@@ -175,8 +175,20 @@ pub struct PreparedPlan {
     pub java_compatible: bool,
     pub selected_java_major: u32,
     pub managed_download_major: Option<u32>,
+    /// The selected Java can't run this plan but another installed one can: the plan
+    /// was made with that runtime, and applying it switches the server to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub java_switch: Option<JavaSwitch>,
     pub warnings: Vec<Warning>,
     pub risks: Vec<&'static str>,
+}
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+pub struct JavaSwitch {
+    pub from_major: u32,
+    pub major: u32,
+    pub version: String,
+    pub vendor: String,
+    pub managed: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct Installation {

@@ -115,12 +115,13 @@ pub(crate) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
         let name = vesta_control::identity::management::permissions::branding::stored_name(
             host.database(),
         );
+        let minecraft = host.minecraft_version();
         let inputs = PublicInputs {
             server_name: name
                 .as_deref()
                 .or_else(|| host.configuration().registry_name())
                 .unwrap_or_else(|| pack.name()),
-            minecraft_version: pack.minecraft_version(),
+            minecraft_version: &minecraft,
             pack_name: pack.name(),
             pack_version: pack.version(),
             loader_version: pack.loader().map_or("vanilla", |loader| loader.version()),

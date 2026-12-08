@@ -1274,6 +1274,15 @@ impl NetworkHost {
     pub fn software(&self) -> Option<&crate::software::SoftwareHandle> {
         self.software.as_ref()
     }
+    /// The Minecraft version this server runs: its installed software's, else the one it was
+    /// created with. The configuration keeps the creation version; pack installs and software
+    /// switches change only the software state.
+    pub fn minecraft_version(&self) -> String {
+        self.software()
+            .and_then(|software| software.content_target().ok())
+            .and_then(|(_, version)| version)
+            .unwrap_or_else(|| self.configuration().pack().minecraft_version().into())
+    }
     pub fn sftp(&self) -> &Arc<crate::sftp::SftpService> {
         &self.sftp
     }

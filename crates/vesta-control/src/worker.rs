@@ -198,6 +198,10 @@ pub trait ServerWorker: Send + Sync {
     fn game_icon_etag(&self) -> Option<String> {
         None
     }
+    /// Host-side observation: the Minecraft version the server's software runs.
+    fn minecraft_version(&self) -> Option<String> {
+        None
+    }
     fn branding_name(&self) -> Option<String> {
         None
     }
@@ -404,6 +408,9 @@ impl Worker {
     }
 }
 impl ServerWorker for WorkerHandle {
+    fn minecraft_version(&self) -> Option<String> {
+        Some(self.network.minecraft_version()).filter(|version| !version.is_empty())
+    }
     fn branding_name(&self) -> Option<String> {
         crate::identity::management::permissions::branding::stored_name(self.network.database())
     }

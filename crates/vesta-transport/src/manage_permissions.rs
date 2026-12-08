@@ -278,7 +278,7 @@ fn server(host: &NetworkHost, mut value: serde_json::Value) -> serde_json::Value
     }
     value["server_id"] = serde_json::json!(host.management().server_id());
     value["agent_version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
-    value["minecraft_version"] = serde_json::json!(pack.minecraft_version());
+    value["minecraft_version"] = serde_json::json!(host.minecraft_version());
     value["pack_version"] = serde_json::json!(pack.version());
     value["backups_configured"] = serde_json::json!(
         host.backups()

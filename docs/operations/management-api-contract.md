@@ -749,8 +749,9 @@ on remote restore; no cross-owner or alias override capability is added.
 Native checks are not a hostile same-account,
 handle-relative ancestor-walk confinement guarantee.
 
-Writes/upload totals max 16 MiB, chunks max 1 MiB, additionally limited by listener
-configuration. Upload defaults: four per subject, 64 global, 256 MiB reserved,
+`PUT /files/content` writes are limited to 16 MiB. Resumable uploads allow up to
+256 MiB per file and 1 MiB per chunk, subject to listener configuration and the
+available staging budget. Upload defaults include four per subject, 64 global, 256 MiB reserved,
 fixed one-hour expiry. Gaps/mismatched overlap return 412 with null current hash;
 identical overlaps are accepted. Persisted actual stage length permits reconnect
 resume. Finish verifies full size/SHA-256, rechecks original precondition and

@@ -336,12 +336,12 @@ jobs:
                 installer=\$(mktemp)
                 trap 'rm -f -- "\$installer"' EXIT
                 curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 -o "\$installer" https://raw.githubusercontent.com/vesta-project/server/main/scripts/bootstrap/install.sh
-                bash "\$installer" --tag $RELEASE_VERSION
+                sudo bash "\$installer" --tag $RELEASE_VERSION
               )
 
           For the latest nightly, replace --tag $RELEASE_VERSION with --latest-nightly.
           The source script verifies signed setup identity and executable integrity before running setup.
-          Requires Bash, curl, sha256sum and OpenSSL with Ed25519 raw verification support; no Python, jq or Node runtime.
+          Bootstrap verification requires Bash, curl, sha256sum and OpenSSL with Ed25519 support. System setup uses Python 3 and systemd.
           Target-prefixed assets and explicit-pin commands are also attached for manual deployment.
 
           Release public key pin: ${VESTA_RELEASE_PUBLIC_KEY}

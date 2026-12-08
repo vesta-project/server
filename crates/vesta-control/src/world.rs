@@ -313,7 +313,16 @@ impl<'a> Nbt<'a> {
                 self.take(count.checked_mul(width).ok_or(FileError::TooLarge)?)?;
             }
             8 => {
-                self.text()?;
+                let text = self.text()?;
+                // The release that last saved the world, e.g. "1.21.1" or "26.3".
+                if path.len() == 3
+                    && path[0] == b"Data"
+                    && path[1] == b"Version"
+                    && path[2] == b"Name"
+                    && text.len() <= 64
+                {
+                    self.details.minecraft_version = nbt_text_decode(text).ok();
+                }
             }
             9 => {
                 let payload_start = self.offset;
@@ -400,6 +409,9 @@ pub struct WorldDetails {
     pub size_observed_at_ms: Option<i64>,
     pub last_modified_at_ms: Option<i64>,
     pub last_played_at_ms: Option<i64>,
+    /// `Data.Version.Name` from level.dat: the Minecraft that last saved the world.
+    #[serde(default)]
+    pub minecraft_version: Option<String>,
     pub dimensions: Vec<WorldDimension>,
     pub datapacks: Vec<Datapack>,
     pub datapack_state_source: String,
@@ -422,6 +434,7 @@ pub struct Datapack {
 #[derive(Default)]
 pub(crate) struct LevelDetails {
     pub last_played_at_ms: Option<i64>,
+    pub minecraft_version: Option<String>,
     pub enabled: Option<Vec<String>>,
     pub disabled: Option<Vec<String>>,
 }
@@ -452,6 +465,13 @@ pub(crate) mod tests {
             nbt.extend(key.as_bytes());
             nbt.extend(value.to_be_bytes());
         }
+        nbt.extend([10, 0, 7]);
+        nbt.extend(b"Version");
+        nbt.extend([8, 0, 4]);
+        nbt.extend(b"Name");
+        nbt.extend([0, 4]);
+        nbt.extend(b"26.3");
+        nbt.push(0);
         nbt.extend([10, 0, 9]);
         nbt.extend(b"DataPacks");
         for (key, values) in [
@@ -475,6 +495,7 @@ pub(crate) mod tests {
     fn saved_datapack_lists_and_last_played_are_bounded_metadata() {
         let details = details(&level_with_packs()).unwrap();
         assert_eq!(details.last_played_at_ms, Some(1791115200000));
+        assert_eq!(details.minecraft_version.as_deref(), Some("26.3"));
         assert_eq!(
             details.enabled.unwrap(),
             vec!["vanilla", "file/enabled.zip"]

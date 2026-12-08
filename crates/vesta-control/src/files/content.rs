@@ -4,6 +4,7 @@ use crate::content::{
     ContentCapabilities, ContentChange, ContentEntry, ContentInventory, ContentKind,
     ContentMutation, ContentProvider, DeclaredMetadata, UreqProviderClient,
 };
+use crate::packs::payload::{Payload, Store};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -47,6 +48,7 @@ impl ContentObservation {
     }
 }
 const MAX_STAGED: i64 = 128 * 1024 * 1024;
+const MAX_CONTENT_STAGED_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(test)]
 thread_local! {
     pub(super) static METADATA_AFTER_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -948,7 +950,15 @@ impl FileBrowser {
             })
             .map_err(FileError::from)?;
         let content = policy.check(Capability::ContentInstall, None).allowed();
-        let has = |cap| policy.check(cap, None).allowed();
+        // File capabilities are path-scoped: a check without a resource is always denied.
+        // These flags only steer the UI; each write still checks its exact path.
+        let has = |cap: Capability| {
+            if cap.scoped() {
+                policy.has_effective_capability(cap)
+            } else {
+                policy.check(cap, None).allowed()
+            }
+        };
         Ok(ContentInventory {
             deferred_writes,
             needs_restart: deferred_writes > 0,
@@ -1110,11 +1120,14 @@ impl FileBrowser {
                 expected: Some(expected),
                 provider: None,
             },
-            &[],
         )
     }
+    pub(crate) fn content_payload_store(&self) -> Result<Store> {
+        Store::open(&self.db)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn content_install_bytes(
+    pub(crate) fn content_install_payload(
         &self,
         runtime: &crate::operations::RuntimeHandle,
         subject: &Subject,
@@ -1123,14 +1136,14 @@ impl FileBrowser {
         path: String,
         expected: Option<String>,
         provider: ContentProvider,
-        bytes: &[u8],
+        payload: Payload,
     ) -> Result<ContentChange> {
         self.queue_content(
             runtime,
             subject,
             key,
             Change {
-                payload: None,
+                payload: Some(payload),
                 pack_file: false,
                 folder: false,
                 kind,
@@ -1145,12 +1158,12 @@ impl FileBrowser {
                 expected,
                 provider: Some(provider),
             },
-            bytes,
         )
     }
     fn validate_content_change(&self, change: &Change) -> Result<()> {
         if change.payload.is_some()
-            && (!change.pack_file || !matches!(change.action.as_str(), "install" | "update"))
+            && (!(change.pack_file || change.provider.is_some())
+                || !matches!(change.action.as_str(), "install" | "update"))
         {
             return Err(FileError::InvalidPath);
         }
@@ -1195,35 +1208,53 @@ impl FileBrowser {
         subject: &Subject,
         key: &str,
         change: Change,
-        bytes: &[u8],
     ) -> Result<ContentChange> {
         let guard = StoppedGuard::acquire(runtime, self.db.directory()).ok();
         let _admission = CONTENT_ADMISSION
             .lock()
             .map_err(|_| FileError::Unavailable)?;
         self.validate_content_change(&change)?;
-        if key.is_empty() || key.len() > 128 || bytes.len() > MAX_WRITE_BYTES {
+        if key.is_empty() || key.len() > 128 {
             return Err(FileError::InvalidPath);
         }
         let raw = serde_json::to_string(&change).map_err(|_| FileError::Unavailable)?;
-        let hash = hex::encode(Sha256::digest([raw.as_bytes(), bytes].concat()));
+        let hash = hex::encode(Sha256::digest(raw.as_bytes()));
+        let incoming = change.payload.as_ref().map_or(0, |payload| payload.size);
         let id = self.db.write_with(|tx| {
             let c = tx.connection();
             self.remote_authorize(c, subject, &change.authority())?;
-            if let Some((id, stored)) = c.query_row("SELECT id,request_hash FROM server_content_changes WHERE principal=? AND device=? AND request_key=?",params![subject.principal.as_str(),subject.device.as_str(),key],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? {
-                return if hash == stored { Ok(id) } else { Err(FileError::IdempotencyConflict) };
+            let existing = c.query_row(
+                "SELECT id, request_hash, json_type(change_json,'$.payload') IS NOT NULL
+                 FROM server_content_changes WHERE principal=? AND device=? AND request_key=?",
+                params![subject.principal.as_str(), subject.device.as_str(), key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
+            ).optional()?;
+            if let Some((id, stored, had_payload)) = existing {
+                if hash == stored || (!had_payload && self.matches_legacy_content_hash(&change, &stored)?) {
+                    return Ok(id);
+                }
+                return Err(FileError::IdempotencyConflict);
             }
-            let (count,size): (i64,i64) = c.query_row("SELECT count(*),COALESCE(sum(length(bytes)),0) FROM server_content_changes WHERE state='pending'",[],|r| Ok((r.get(0)?,r.get(1)?)))?;
-            let retained:i64=c.query_row("SELECT count(*) FROM server_content_changes WHERE coalesce(json_extract(change_json,'$.pack_file'),0)=0",[],|r|r.get(0))?;
-            if retained>=10000{return Err(FileError::IntentsFull);}
-            if count >= MAX_PENDING || size + bytes.len() as i64 > MAX_STAGED { return Err(FileError::IntentsFull); }
+            let (count, size): (i64, i64) = c.query_row(
+                "SELECT count(*), coalesce(sum(length(bytes) +
+                    CASE WHEN coalesce(json_extract(change_json,'$.pack_file'),0)=0
+                    THEN coalesce(json_extract(change_json,'$.payload.size'),0) ELSE 0 END),0)
+                 FROM server_content_changes WHERE state='pending'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let size = u64::try_from(size).map_err(|_| FileError::Unavailable)?;
+            let retained: i64 = c.query_row("SELECT count(*) FROM server_content_changes WHERE coalesce(json_extract(change_json,'$.pack_file'),0)=0", [], |r| r.get(0))?;
+            if retained >= 10000 || count >= MAX_PENDING || size.saturating_add(incoming) > MAX_CONTENT_STAGED_BYTES {
+                return Err(FileError::IntentsFull);
+            }
             let busy: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM server_content_changes WHERE state='pending' AND (json_extract(change_json,'$.path') IN (?,?) OR json_extract(change_json,'$.target') IN (?,?)))",params![change.path,change.target,change.path,change.target],|r|r.get(0))?;
             if busy { return Err(FileError::Conflict(None)); }
             // The marker is durable before admission. A crash can leave a harmless
             // extra barrier; the next agent start reconciles it from this table.
             self.content_barrier(true)?;
             let id = uuid::Uuid::new_v4().to_string();
-            c.execute("INSERT INTO server_content_changes VALUES(?,?,?,?,?,?,?,'pending',NULL)",params![id,subject.principal.as_str(),subject.device.as_str(),key,hash,raw,bytes])?;
+            c.execute("INSERT INTO server_content_changes VALUES(?,?,?,?,?,?,X'','pending',NULL)",params![id,subject.principal.as_str(),subject.device.as_str(),key,hash,raw])?;
             content_audit(c, &self.audit, subject, "content.stage", &id)?;
             Ok(id)
         }).map_err(FileError::from)?;
@@ -1233,6 +1264,26 @@ impl FileBrowser {
         }
         self.content_change(&id)
     }
+
+    fn matches_legacy_content_hash(&self, change: &Change, stored: &str) -> Result<bool> {
+        let Some(payload) = &change.payload else {
+            return Ok(false);
+        };
+        if payload.size > MAX_WRITE_BYTES as u64 {
+            return Ok(false);
+        }
+        // Older rows hashed the serialized change followed by the artifact bytes.
+        let legacy = Change {
+            payload: None,
+            ..change.clone()
+        };
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&legacy).map_err(|_| FileError::Unavailable)?);
+        let file = Store::open(&self.db)?.open_file(payload)?;
+        let size = std::io::copy(&mut file.take(payload.size + 1), &mut hash).map_err(io_error)?;
+        Ok(size == payload.size && hex::encode(hash.finalize()) == stored)
+    }
+
     fn content_change(&self, id: &str) -> Result<ContentChange> {
         self.db
             .read_with(|tx| {
@@ -1446,7 +1497,7 @@ impl FileBrowser {
             let outcome = match change.action.as_str() {
                 "install" | "update" => {
                     let condition=change.expected.clone().map_or(WritePrecondition::Absent,WritePrecondition::Matches);
-                    let value=if let Some(payload)=&change.payload { files.write_pack_payload(&subject,&path,&condition,payload)? } else { files.write(&subject,&path,&condition,&bytes)? };
+                    let value=if let Some(payload)=&change.payload { files.write_payload(&subject,&path,&condition,payload)? } else { files.write(&subject,&path,&condition,&bytes)? };
                     json!({"sha256":value.sha256,"size":value.size.to_string(),"trash_id":value.trash})
                 }
                 "remove" | "rotate" if change.folder => {

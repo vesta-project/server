@@ -307,9 +307,9 @@ impl HostRouter {
         owned.push(worker);
         Ok(handle)
     }
-    /// Owner/role-filtered server cards: registry facts plus the software and
-    /// Minecraft version recorded by the job that created or imported the
-    /// server, and the branding icon ETag observed from its worker. Unknown
+    /// Owner/role-filtered server cards: registry facts plus the software
+    /// recorded by the job that created or imported the server, the Minecraft
+    /// version its software runs now (else the recorded one), and the branding icon ETag observed from its worker. Unknown
     /// values are null.
     fn server_cards(
         &self,
@@ -329,10 +329,12 @@ impl HostRouter {
                 let icon = worker.and_then(|w| w.icon_etag());
                 let game_icon = worker.and_then(|w| w.game_icon_etag());
                 let icon_source = worker.map(|w| w.icon_source()).unwrap_or_default();
+                // What the server runs now; the create fact only knows what it started as.
+                let minecraft = worker.and_then(|w| w.minecraft_version()).or(fact.minecraft_version);
                 json!({"serverId":e.server_id,"name":name,"gamePort":e.game_port,
                     "state":format!("{:?}",e.state).to_lowercase(),"enabled":e.state != vesta_control::machine::registry::ServerState::Disabled,"role":role_name(r),
                     "software":fact.software.map(|(kind,version)|json!({"kind":kind,"version":version})),
-                    "minecraftVersion":fact.minecraft_version,"iconEtag":icon,"gameIconEtag":game_icon,"iconSource":icon_source})
+                    "minecraftVersion":minecraft,"iconEtag":icon,"gameIconEtag":game_icon,"iconSource":icon_source})
             })
             .collect()
     }

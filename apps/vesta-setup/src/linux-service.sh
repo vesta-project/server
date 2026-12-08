@@ -87,7 +87,7 @@ removal=
 updater_trust=
 updater_layout=
 declare -A explicit=()
-root=/var/lib/vesta; port=25500; source_dir=; local_only=false; start=true; service=true; answers=; yes=false; json=false
+root=/var/lib/vesta; port=25500; host_name=; source_dir=; local_only=false; start=true; service=true; answers=; yes=false; json=false
 if [[ $mode == install ]]; then binaries=${1:?}; shift; fi
 import_action=
 if [[ $mode == import-root ]]; then
@@ -103,12 +103,18 @@ while (($#)); do
  case $1 in
  --keep-data|--remove-data) [[ -z $removal ]] || fail "Choose one data-removal option"; removal=$1; shift;;
  --root) explicit[root]=true; root=${2:?}; shift 2;; --port) explicit[port]=true; port=${2:?}; shift 2;; --server-dir) explicit[server_dir]=true; source_dir=${2:?}; shift 2;;
+ --name) [[ $mode == install ]] || fail 'A host name requires an installation'; host_name=${2:?}; shift 2;;
  --local-only) explicit[local_only]=true; local_only=true; shift;; --no-start) start=false; shift;; --no-service) service=false; start=false; shift;;
  --updater-trust-file) [[ $mode == install ]] || fail 'Updater trust requires an installation'; updater_trust=${2:?}; shift 2;;
  --updater-layout) [[ $mode == install ]] || fail 'Updater layout requires an installation'; updater_layout=${2:?}; shift 2;;
  --answers) answers=${2:?}; shift 2;; --yes) yes=true; shift;; --json) json=true; shift;; *) fail "Unknown option $1";;
  esac
 done
+if [[ $mode == install && $json == true ]]; then
+ # Keep the result separate from command diagnostics. The wizard requests the
+ # pairing code after a successful apply, through the privileged local CLI.
+ exec 3>&1 1>&2
+fi
 if [[ $mode == import-root || $mode == uninstall ]] && [[ ${explicit[root]:-} != true && -f /usr/local/lib/vesta/data-root ]]; then
  root=$(cat /usr/local/lib/vesta/data-root)
 fi
@@ -363,21 +369,25 @@ done
 stage_file "$lib_stage" /usr/local/lib/vesta/data-root
 printf '%s\n' "$root" > "$lib_stage/data-root"
 # Generate config/identity only once; reruns preserve edits and all host state.
+new_host=false
 if [[ $(bash -c '[[ -f $1/host.toml ]] && echo preserve || echo create' -- "$root") == create ]]; then
  "$lib_stage/vesta-setup" linux-identity "$root"
  interfaces=$(ip -o -4 addr show scope global | awk '$2 != "lo" {print $2}' | sort -u)
- ROOT=$root PORT=$port LOCAL_ONLY=$local_only INTERFACES=$interfaces python3 - <<'PY'
+ ROOT=$root PORT=$port HOST_NAME=$host_name LOCAL_ONLY=$local_only INTERFACES=$interfaces python3 - <<'PY'
 import json,os
 from pathlib import Path
 q=json.dumps
 r=Path(os.environ['ROOT']); local=os.environ['LOCAL_ONLY']=='true'
 c='state = "host"\ncertificate = "certificate.pem"\nprivate-key = "key.pem"\n'
+if os.environ['HOST_NAME']:
+    c+='name = '+q(os.environ['HOST_NAME'], ensure_ascii=False)+'\n'
 c+=f'port = {os.environ["PORT"]}\nlocal-only = {str(local).lower()}\nbind = {q("127.0.0.1" if local else "0.0.0.0")}\n'
 c+='discovery-hostname = '+q(__import__('socket').gethostname().split('.')[0]+'.local.')+'\n'
 c+='discovery-interfaces = '+q(os.environ['INTERFACES'].split())+'\n'
 (r/'host.toml').write_text(c)
 PY
  chmod 644 "$root/certificate.pem"; chmod 640 "$root/host.toml" "$root/key.pem"; chown root:vesta "$root/host.toml" "$root/key.pem"
+ new_host=true
 fi
 # Existing configuration wins on rerun; read the two keys this installer writes.
 requested_port=$port requested_local_only=$local_only
@@ -462,10 +472,10 @@ if [[ $start == true ]]; then
  [[ $ready == true ]] || fail 'Local control channel unavailable; inspect journalctl -u vesta.'
  claimed=$(python3 -c 'import json,sys; print(str(json.loads(sys.argv[1])["claimed"]).lower())' "$status")
 fi
-if [[ $service == true ]]; then systemctl enable vesta.service; fi
+if [[ $service == true ]]; then systemctl enable --quiet vesta.service; fi
 if [[ $service == true && -n $updater_trust && -x "$binaries/vesta-updater" ]]; then
  /usr/local/lib/vesta/vesta-updater provision-trust --descriptor "$updater_trust" --state-dir /var/lib/vesta-updater
- systemctl enable vesta-updater.socket
+ systemctl enable --quiet vesta-updater.socket
  systemctl restart vesta-updater.socket
 fi
 # The installation is committed. An optional import or setup-code failure can be retried separately.
@@ -473,11 +483,31 @@ trap - EXIT HUP INT TERM
 remove_install_stages
 exec {install_lock}<&-
 if [[ -n $source_dir ]]; then /usr/local/bin/vesta import-root add "$source_dir" --root "$root" --yes; fi
+if [[ $json == true ]]; then
+ installed_name=
+ if [[ $new_host == true ]]; then installed_name=$host_name; fi
+ state=manual
+ if [[ $service == true ]]; then state=at_boot; fi
+ if [[ $start == true ]]; then
+  state=ready
+  if [[ $claimed == true ]]; then state=claimed; fi
+ fi
+ python3 - "$state" "$root" "$installed_name" "$port" "$local_only" <<'PY' >&3
+import json,sys
+state,root,name,port,local_only=sys.argv[1:]
+print(json.dumps(dict(state=state, root=root, name=name or None, port=int(port), local_only=local_only == 'true')))
+PY
+ exit
+fi
 if [[ $start == true ]]; then
  if [[ $claimed == true ]]; then
   echo 'Vesta Server is already claimed. To add another device, run: sudo vesta link'
  else
-  echo "Vesta Server is running on $(hostname -s)."
+  if [[ $new_host == true && -n $host_name ]]; then
+   printf '%s is ready to connect in Launcher.\n' "$host_name"
+  else
+   echo "Vesta Server is running on $(hostname -s)."
+  fi
   /usr/local/bin/vesta setup-code || fail 'Service could not issue a setup code.'
  fi
 else echo "Vesta Server installed. Start with: systemctl start vesta (or runuser -u vesta -- /usr/local/lib/vesta/vesta-agent host $root/host.toml)."; fi

@@ -54,6 +54,21 @@ fn later_inventory_rows_and_large_jars_get_mutation_validators() {
     f.browser.delete(&f.owner, &disabled, hash).unwrap();
 }
 
+#[test]
+fn owner_inventory_reports_path_scoped_content_actions() {
+    let f = Fixture::open();
+    f.write("mods/a.jar", b"jar");
+    let world = f.browser.world(&f.owner).unwrap();
+    let caps = f
+        .browser
+        .content_inventory(&f.owner, None, "1.21.1".into(), &world)
+        .unwrap()
+        .capabilities;
+    // File capabilities are path-scoped; checking them without a path denied everyone.
+    assert!(caps.install && caps.update && caps.remove && caps.toggle);
+    assert!(caps.datapack_toggle_offline);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn inventory_validator_rejects_a_same_size_rewrite_with_restored_mtime() {

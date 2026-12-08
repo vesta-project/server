@@ -33,6 +33,9 @@ pub use directory::{RunnerLock, StateDirectory};
 pub use error::{StateError, TransactionError};
 pub use persistence::persist_rename;
 
+/// Maximum declared size of one resumable file upload.
+pub const MAX_UPLOAD_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
 pub type Result<T> = std::result::Result<T, StateError>;
 
 #[cfg(feature = "latency-probe")]

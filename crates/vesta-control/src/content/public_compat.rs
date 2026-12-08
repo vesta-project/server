@@ -201,6 +201,7 @@ fn live_public_compat_range() -> std::result::Result<(), String> {
         download_url:
             "https://cdn.modrinth.com/data/6HvKwSky/versions/WjiUurYs/Homestead%202.0.1.mrpack"
                 .into(),
+        expected_size: None,
         expected_hash: ExpectedHash::Sha1("554468613c025e1e7148c5fe7c0e802f7ada9aaa".into()),
     };
     let mut remote = RemoteZip::open(&source).map_err(|_| "range_open")?;

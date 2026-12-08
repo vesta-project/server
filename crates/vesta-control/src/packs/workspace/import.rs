@@ -1058,6 +1058,7 @@ mod tests {
                 provider,
                 filename: "example's+26.3.jar".into(),
                 download_url: "https://edge.forgecdn.net/example.jar".into(),
+                expected_size: None,
                 expected_hash: crate::content::ExpectedHash::Sha1("a".repeat(40)),
             })
         }
