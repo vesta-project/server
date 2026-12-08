@@ -127,6 +127,70 @@ pub(super) fn jobs(c: &Connection) -> Result<Vec<Job>> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(Into::into)
 }
+/// One job and the principal that started it.
+pub(super) fn job_with_actor(c: &Connection, id: &str) -> Result<Option<(Job, String)>> {
+    let principal: Option<String> = c
+        .query_row(
+            "SELECT principal FROM software_jobs WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    principal
+        .map(|principal| Ok((job(c, id)?, principal)))
+        .transpose()
+}
+/// A filtered page of jobs ordered by `(created_at_ms, id)`, after a cursor.
+/// Empty `kinds` or `states` mean any.
+pub(super) fn jobs_page(
+    c: &Connection,
+    after: Option<(i64, &str)>,
+    newest: bool,
+    limit: usize,
+    kinds: &[&str],
+    states: &[&str],
+    actor: Option<&str>,
+) -> Result<Vec<(Job, String)>> {
+    let mut filters = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    for (column, list) in [("kind", kinds), ("state", states)] {
+        if !list.is_empty() {
+            filters.push(format!("{column} IN ({})", vec!["?"; list.len()].join(",")));
+            values.extend(list.iter().map(|v| (*v).to_owned().into()));
+        }
+    }
+    if let Some(actor) = actor {
+        filters.push("principal=?".into());
+        values.push(actor.to_owned().into());
+    }
+    if let Some((at, id)) = after {
+        filters.push(if newest {
+            "(created_at_ms<? OR (created_at_ms=? AND id<?))".into()
+        } else {
+            "(created_at_ms>? OR (created_at_ms=? AND id>?))".into()
+        });
+        values.extend([at.into(), at.into(), id.to_owned().into()]);
+    }
+    let order = if newest { "DESC" } else { "ASC" };
+    let sql = format!(
+        "SELECT id,principal FROM software_jobs{} ORDER BY created_at_ms {order},id {order} LIMIT {}",
+        if filters.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", filters.join(" AND "))
+        },
+        limit.min(1000)
+    );
+    let mut q = c.prepare(&sql)?;
+    let rows = q
+        .query_map(rusqlite::params_from_iter(values), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(id, principal)| Ok((job(c, &id)?, principal)))
+        .collect()
+}
 pub(super) fn existing(
     c: &Connection,
     subject: &Subject,

@@ -8,6 +8,7 @@ mod custom;
 mod model;
 mod runtime;
 mod store;
+mod v1;
 mod worker;
 pub use custom::{CustomJarPlan, CustomJarRequest};
 pub use model::{
@@ -15,6 +16,7 @@ pub use model::{
     Result, RollbackRequest, SoftwareError, Status,
 };
 pub use runtime::{RuntimeHooks, StoppedGuard};
+pub use v1::{ApplyError as PlanApplyError, Change, JarSource, ReviewedPlan, UploadedJar};
 
 use crate::{identity::Subject, operations::ConfirmationToken};
 use model::StoredLaunch;
@@ -85,6 +87,8 @@ struct Inner {
     plans: Mutex<BTreeMap<String, PendingPlan>>,
     rollbacks: Mutex<BTreeMap<String, PendingRollback>>,
     custom_plans: Mutex<BTreeMap<String, custom::PendingCustom>>,
+    /// Reviewed v1 plans; each names one of the pending plans above.
+    v1_plans: Mutex<Vec<v1::Stored>>,
     query_permit: Semaphore,
     query_waiters: Semaphore,
     queue: Mutex<Queue>,
@@ -155,6 +159,7 @@ impl SoftwareService {
             plans: Mutex::new(BTreeMap::new()),
             rollbacks: Mutex::new(BTreeMap::new()),
             custom_plans: Mutex::new(BTreeMap::new()),
+            v1_plans: Mutex::new(Vec::new()),
             query_permit: Semaphore::new(1),
             query_waiters: Semaphore::new(8),
             queue: Mutex::new(Queue::default()),
