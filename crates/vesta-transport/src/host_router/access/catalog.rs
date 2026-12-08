@@ -29,6 +29,11 @@ fn metadata(capability: Capability) -> (&'static str, &'static str, &'static str
             "Manage server memberships within your server authority.",
         ),
         HostServersRemove => ("Host", "Remove servers", "Remove servers from the Host."),
+        HostServersPurge => (
+            "Host",
+            "Delete removed servers",
+            "Delete removed servers for good. Removing alone keeps a server restorable.",
+        ),
         HostPresetsManage => ("Host", "Manage role presets", "Manage Host role presets."),
         HostUpdatesManage => (
             "Host",
