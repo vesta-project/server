@@ -21,6 +21,7 @@ pub mod invites;
 pub mod link;
 pub mod recovery;
 pub mod resources;
+pub mod server_settings;
 pub mod sessions;
 pub mod settings;
 pub mod signin;
