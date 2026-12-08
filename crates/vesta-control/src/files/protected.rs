@@ -73,6 +73,32 @@ impl FileBrowser {
         token: Option<&str>,
         key: &str,
     ) -> Result<Value> {
+        self.write_protected_inner(subject, path, expected, bytes, Some(token), key)
+    }
+    /// The v1 raw edit: one request guarded by the document's SHA-256, with the
+    /// same permission, validation, replay and audit as the confirmed route.
+    /// The launcher warns while editing; the API does not ask again.
+    pub fn write_protected_now(
+        &self,
+        subject: &Subject,
+        path: &RelativePath,
+        expected: &str,
+        bytes: &[u8],
+        key: &str,
+    ) -> Result<Value> {
+        self.write_protected_inner(subject, path, expected, bytes, None, key)
+    }
+    /// `token` is `Some` on the confirmed route (`Some(None)` asks for a
+    /// confirmation) and `None` for a direct write.
+    fn write_protected_inner(
+        &self,
+        subject: &Subject,
+        path: &RelativePath,
+        expected: &str,
+        bytes: &[u8],
+        token: Option<Option<&str>>,
+        key: &str,
+    ) -> Result<Value> {
         if !protected_minecraft_file(path.as_str()) {
             return Err(FileError::ProtectedPath);
         }
@@ -112,6 +138,25 @@ impl FileBrowser {
         if read.sha256() != expected {
             return Err(FileError::Conflict(Some(read.sha256().into())));
         }
+        let authority = || {
+            Ok(vec![
+                (Capability::ConfigEdit.id().into(), String::new()),
+                (Capability::FilesOverwrite.id().into(), path.as_str().into()),
+            ])
+        };
+        let Some(token) = token else {
+            return files.execute_remote(subject, key, input, authority, |files| {
+                let change = files.write(
+                    subject,
+                    path,
+                    &WritePrecondition::Matches(expected.into()),
+                    bytes,
+                )?;
+                Ok(
+                    json!({"state":"applied","sha256":change.sha256,"size":change.size.to_string(),"trash_id":change.trash,"restart_needed":true}),
+                )
+            });
+        };
         let Some(token) = token else {
             let receipt = operations::prepare_properties_confirmation(
                 &self.db,
@@ -133,7 +178,7 @@ impl FileBrowser {
             expected_sha256: expected.into(),
         };
         files.properties_approval = Some(approval);
-        files.execute_remote(subject,key,input,|| Ok(vec![(Capability::ConfigEdit.id().into(),String::new()),(Capability::FilesOverwrite.id().into(),path.as_str().into())]),|files| {
+        files.execute_remote(subject,key,input,authority,|files| {
             let change = files.write(subject,path,&WritePrecondition::Matches(expected.into()),bytes)?;
             Ok(json!({"state":"applied","sha256":change.sha256,"size":change.size.to_string(),"trash_id":change.trash,"restart_needed":true}))
         })
