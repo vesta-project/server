@@ -1312,7 +1312,9 @@ impl Application {
         let Some(raw_token) = token else {
             return failure(StatusCode::UNAUTHORIZED, "invalid_session");
         };
-        let ticket = if path.ends_with("/pack/artifact") {
+        // A pack ticket stands in for its session on exactly one route: the
+        // artifact download it was issued for. Elsewhere it is not a credential.
+        let ticket = if method == Method::GET && server_suffix(path) == Some("pack/artifact") {
             self.tickets.lock().unwrap().remove(raw_token)
         } else {
             None

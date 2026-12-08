@@ -113,7 +113,7 @@ pub(crate) fn dispatch_host(
     downloads: std::sync::Arc<crate::Downloads<vesta_control::pack_access::RealtimeSession>>,
 ) -> crate::Reply {
     let server = subject.server_id;
-    let host = match worker.authorize(subject.clone()) {
+    let host = match worker.authorize(subject) {
         Ok(h) => h,
         Err(e) => return crate::manage::management_error(e),
     };
@@ -142,7 +142,11 @@ pub(crate) fn dispatch_host(
             request.path = suffix;
             dispatch_authorized(&host, request)
         }
-    } else if (path.starts_with("pack/") || path == "status") && *request.method == Method::GET {
+    } else if matches!(path, "pack/status" | "pack/artifact" | "status")
+        && *request.method == Method::GET
+    {
+        // Only the read routes. Tickets are issued by the host router, and the
+        // legacy per-server identity and ticket routes stay unreachable here.
         let mapped = if path == "status" {
             "/api/v3/status".to_owned()
         } else {
@@ -168,10 +172,6 @@ pub(crate) fn dispatch_host(
             Ok(bytes) => crate::response(http::StatusCode::OK, bytes, "application/json"),
             Err(_) => crate::manage::error(http::StatusCode::BAD_REQUEST, "invalid_request"),
         }
-    } else if path == "status" && *request.method == Method::GET {
-        let mut r = request;
-        r.path = "server/status";
-        dispatch_inner(worker, subject, r)
     } else {
         crate::manage::error(http::StatusCode::NOT_FOUND, "not_found")
     };
