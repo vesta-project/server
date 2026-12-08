@@ -1218,3 +1218,266 @@ fn req_profile_byte_limits_must_be_positive() {
     policy.profiles[0].max_collection_bytes = Some(0);
     assert!(backups.set_policy(&owner(), None, &policy).is_err());
 }
+
+fn restore_now(backups: &Backups, snapshot: &str, key: &str) -> vesta_control::backups::Job {
+    let id = backups
+        .submit(
+            &owner(),
+            "stopped",
+            JobKind::RestoreInPlace {
+                snapshot: snapshot.into(),
+                paths: Vec::new(),
+            },
+            Some(key),
+        )
+        .unwrap();
+    wait(backups, &id)
+}
+
+#[test]
+fn one_request_in_place_restore_is_refused_while_running_replays_and_undoes() {
+    let f = fixture();
+    let (backups, _, _) = open(&f, false);
+    backups.init_repository().unwrap();
+    let snapshot = backup_now(&backups, "stopped");
+    let original = tree(&f.game);
+    fs::write(f.game.join("world/level.dat"), b"griefed").unwrap();
+    let changed = tree(&f.game);
+    drop(backups);
+
+    // A running game refuses at admission: no job, nothing changes.
+    let (running, _, _) = open(&f, true);
+    let request = JobKind::RestoreInPlace {
+        snapshot: snapshot.clone(),
+        paths: Vec::new(),
+    };
+    assert_eq!(
+        running.submit(
+            &owner(),
+            "stopped",
+            request.clone(),
+            Some("restore-key-0001")
+        ),
+        Err(BackupError::GameRunning)
+    );
+    assert!(
+        running
+            .jobs(None, 10)
+            .unwrap()
+            .iter()
+            .all(|j| j.kind != "restore_in_place")
+    );
+    drop(running);
+
+    let (backups, _, gate) = open(&f, false);
+    // Restoring needs backups.restore.
+    assert_eq!(
+        backups.submit(
+            &subject(VIEWER, VIEWER_DEVICE),
+            "stopped",
+            request.clone(),
+            Some("restore-key-0002"),
+        ),
+        Err(BackupError::Forbidden)
+    );
+    let id = backups
+        .submit(
+            &owner(),
+            "stopped",
+            request.clone(),
+            Some("restore-key-0003"),
+        )
+        .unwrap();
+    // The same key and request is the same job; another request is a conflict.
+    assert_eq!(
+        backups
+            .submit(&owner(), "stopped", request, Some("restore-key-0003"))
+            .unwrap(),
+        id
+    );
+    assert_eq!(
+        backups.submit(
+            &owner(),
+            "stopped",
+            JobKind::RestoreInPlace {
+                snapshot: snapshot.clone(),
+                paths: vec!["world/level.dat".into()],
+            },
+            Some("restore-key-0003"),
+        ),
+        Err(BackupError::IdempotencyConflict)
+    );
+    let job = wait(&backups, &id);
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error_code);
+    assert_eq!(job.target_snapshot.as_deref(), Some(snapshot.as_str()));
+    assert_eq!(tree(&f.game), original);
+    assert!(!gate.blocked());
+
+    // Undo: restore the safety snapshot the result names.
+    let safety = job.result.unwrap()["safety_snapshot_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let undo = restore_now(&backups, &safety, "restore-key-0004");
+    assert_eq!(undo.state, JobState::Succeeded, "{:?}", undo.error_code);
+    assert_eq!(tree(&f.game), changed);
+}
+
+#[test]
+fn safety_snapshots_backing_a_recovery_survive_retention_and_delete() {
+    let f = fixture();
+    let (backups, _, _) = open(&f, false);
+    backups.init_repository().unwrap();
+    let snapshot = backup_now(&backups, "stopped");
+    let first = restore_now(&backups, &snapshot, "pin-restore-0000");
+    let pinned = first.result.unwrap()["safety_snapshot_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(backups);
+    // An interrupted restore whose undo is that safety snapshot.
+    f.db.write(|c| {
+        c.execute(
+            "INSERT INTO backup_jobs (id,profile,kind,state,requested_by,requested_device,target,created_at,started_at,applying,safety_snapshot_id) VALUES ('interrupted-pin','stopped','restore_in_place','running',?,?,'{}',1,1,1,?)",
+            rusqlite::params![OWNER, OWNER_DEVICE, pinned],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let (backups, _, gate) = open(&f, false);
+    assert!(gate.blocked());
+    assert_eq!(
+        backups.pinned_safety_snapshots().unwrap(),
+        vec![pinned.clone()]
+    );
+    // Six partial restores (partial ones do not supersede the recovery) would
+    // prune the oldest safety snapshot; the pinned one stays.
+    for n in 0..6 {
+        let id = backups
+            .submit(
+                &owner(),
+                "stopped",
+                JobKind::RestoreInPlace {
+                    snapshot: snapshot.clone(),
+                    paths: vec!["world/level.dat".into()],
+                },
+                Some(&format!("pin-restore-{n:04}x")),
+            )
+            .unwrap();
+        // Starts stay blocked, but a restore is not a start.
+        let job = wait(&backups, &id);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error_code);
+    }
+    let safety: Vec<String> = backups
+        .safety_snapshots("stopped")
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(safety.len(), 6, "five newest plus the pinned one");
+    assert!(safety.contains(&pinned));
+
+    // Deleting it is refused while the recovery is unresolved; so is a kept
+    // point. Deleting needs backups.configure.
+    assert_eq!(
+        backups.delete_point(&owner(), &pinned),
+        Err(BackupError::RecoveryPinned)
+    );
+    let other = safety.iter().find(|id| **id != pinned).unwrap().clone();
+    assert_eq!(
+        backups.delete_point(&subject(VIEWER, VIEWER_DEVICE), &other),
+        Err(BackupError::Forbidden)
+    );
+    backups
+        .point_update(
+            &owner(),
+            &snapshot,
+            &vesta_control::backups::engine::PointUpdate {
+                label: None,
+                kept: Some(true),
+            },
+            "keep-restore-point",
+        )
+        .unwrap();
+    assert_eq!(
+        backups.delete_point(&owner(), &snapshot),
+        Err(BackupError::Kept)
+    );
+    backups.delete_point(&owner(), &other).unwrap();
+    assert!(
+        backups
+            .history()
+            .unwrap()
+            .points
+            .iter()
+            .all(|p| p.id != other)
+    );
+    assert_eq!(
+        backups.delete_point(&owner(), &other),
+        Err(BackupError::UnknownSnapshot)
+    );
+    // Once resolved, the pin is gone.
+    backups
+        .resolve_recovery(&owner(), "interrupted-pin")
+        .unwrap();
+    assert!(backups.pinned_safety_snapshots().unwrap().is_empty());
+    backups.delete_point(&owner(), &pinned).unwrap();
+}
+
+#[test]
+fn one_snapshot_verify_and_filtered_job_pages() {
+    let f = fixture();
+    let (backups, _, _) = open(&f, false);
+    backups.init_repository().unwrap();
+    let snapshot = backup_now(&backups, "stopped");
+    let id = backups
+        .submit(
+            &owner(),
+            "stopped",
+            JobKind::VerifySnapshot {
+                snapshot: snapshot.clone(),
+            },
+            Some("verify-one-snapshot"),
+        )
+        .unwrap();
+    let job = wait(&backups, &id);
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error_code);
+    assert_eq!(job.kind, "verify");
+    assert_eq!(job.snapshot_id.as_deref(), Some(snapshot.as_str()));
+
+    let all = backups.jobs_page(None, false, 10, &[], &[], None).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].kind, "backup");
+    let newest = backups.jobs_page(None, true, 1, &[], &[], None).unwrap();
+    assert_eq!(newest[0].id, id);
+    let next = backups
+        .jobs_page(
+            Some((newest[0].created_at, &newest[0].id)),
+            true,
+            1,
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+    assert_eq!(next[0].kind, "backup");
+    assert!(
+        backups
+            .jobs_page(None, false, 10, &["restore_in_place"], &[], None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        backups
+            .jobs_page(None, false, 10, &["verify"], &["succeeded"], Some(OWNER))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        backups
+            .jobs_page(None, false, 10, &[], &[], Some(VIEWER))
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -18,6 +18,55 @@ impl Backups {
             .map_err(|_| BackupError::Busy)?;
         self.inner.engine.history().map_err(engine_error)
     }
+    /// Delete one restore point or safety snapshot. Irreversible, so it needs
+    /// `backups.configure` and refuses a kept point, a safety snapshot that backs
+    /// an unresolved restore, and a point a waiting job will read.
+    pub fn delete_point(&self, subject: &Subject, id: &str) -> Result<()> {
+        if !engine::valid_snapshot_id(id) {
+            return Err(BackupError::UnknownSnapshot);
+        }
+        let inner = &self.inner;
+        let _guard = inner.repository.try_lock().map_err(|_| BackupError::Busy)?;
+        let point = inner
+            .engine
+            .history()
+            .map_err(engine_error)?
+            .points
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or(BackupError::UnknownSnapshot)?;
+        let db = &inner.db;
+        let audit = AuditLog::new(db.clone())?;
+        db.write(|c| {
+            if !allowed(c, db, subject, Capability::BackupsConfigure)? {
+                return Ok(Err(BackupError::Forbidden));
+            }
+            let pinned: i64 = c.query_row(
+                "SELECT count(*) FROM backup_jobs WHERE state='recovery_required' AND safety_snapshot_id=?",
+                [id],
+                |r| r.get(0),
+            )?;
+            if pinned > 0 {
+                return Ok(Err(BackupError::RecoveryPinned));
+            }
+            if point.kept {
+                return Ok(Err(BackupError::Kept));
+            }
+            let waiting: i64 = c.query_row(
+                "SELECT count(*) FROM backup_jobs WHERE state IN ('awaiting_confirmation','queued','running') AND json_valid(target) AND json_extract(target,'$.snapshot')=?",
+                [id],
+                |r| r.get(0),
+            )?;
+            if waiting > 0 {
+                return Ok(Err(BackupError::Busy));
+            }
+            if let Err(e) = inner.engine.remove_point(id) {
+                return Ok(Err(engine_error(e)));
+            }
+            audit.append(c, &AuditRecord::new(AuditActor::new(subject.principal.as_str().into(), subject.device.as_str().into(), "backups".into())?, "backups.point.delete".into(), id.into(), "accepted".into(), None, [])?)?;
+            Ok(Ok(()))
+        })?
+    }
     pub fn point_update(
         &self,
         subject: &Subject,

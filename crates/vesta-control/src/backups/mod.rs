@@ -94,6 +94,12 @@ pub enum BackupError {
     ConfirmationInvalid,
     /// The backup policy changed since the revision the caller edited.
     PolicyConflict,
+    /// An in-place restore needs the game stopped first.
+    GameRunning,
+    /// A backup the user chose to keep cannot be deleted until it is unkept.
+    Kept,
+    /// The safety snapshot backs an unresolved interrupted restore.
+    RecoveryPinned,
 }
 impl BackupError {
     pub const fn code(self) -> &'static str {
@@ -110,6 +116,9 @@ impl BackupError {
             Self::Forbidden => "backup_forbidden",
             Self::ConfirmationInvalid => "backup_confirmation_invalid",
             Self::PolicyConflict => "backup_policy_revision_conflict",
+            Self::GameRunning => "backup_requires_stopped_server",
+            Self::Kept => "backup_kept",
+            Self::RecoveryPinned => "backup_recovery_pinned",
         }
     }
 }
@@ -134,13 +143,25 @@ pub enum JobKind {
         snapshot: String,
         paths: Vec<String>,
     },
+    /// Check one snapshot: its manifest parses and every chunk is present.
+    VerifySnapshot {
+        snapshot: String,
+    },
+    /// Restore `snapshot` (optionally only `paths`) over the game directory after
+    /// a safety snapshot of the current files. One request: the game must be
+    /// stopped when it is admitted and again when it runs.
+    RestoreInPlace {
+        snapshot: String,
+        paths: Vec<String>,
+    },
 }
 impl JobKind {
     fn wire(&self) -> &'static str {
         match self {
             Self::Backup => "backup",
-            Self::Verify => "verify",
+            Self::Verify | Self::VerifySnapshot { .. } => "verify",
             Self::Restore { .. } => "restore",
+            Self::RestoreInPlace { .. } => "restore_in_place",
         }
     }
 }
@@ -213,6 +234,8 @@ pub struct Job {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    /// The snapshot a restore or a one-snapshot verify reads, from the request.
+    pub target_snapshot: Option<String>,
 }
 impl Job {
     pub fn state_wire(&self) -> &'static str {
@@ -531,29 +554,55 @@ impl Backups {
         if idempotency_key.is_some_and(|k| k.is_empty() || k.len() > 200) {
             return Err(BackupError::Invalid);
         }
+        let valid = |snapshot: &str, paths: &[String]| {
+            engine::valid_snapshot_id(snapshot)
+                && paths.len() <= 64
+                && paths.iter().all(|p| {
+                    crate::files::RelativePath::parse(p).is_ok() && engine::literal_path(p)
+                })
+        };
         let target = match &kind {
             JobKind::Backup | JobKind::Verify => None,
+            JobKind::VerifySnapshot { snapshot } => {
+                if !valid(snapshot, &[]) {
+                    return Err(BackupError::Invalid);
+                }
+                Some(serde_json::json!({"snapshot":snapshot}).to_string())
+            }
             JobKind::Restore { snapshot, paths } => {
                 if self.inner.settings.restore_root.is_none() {
                     return Err(BackupError::Disabled);
                 }
-                if !engine::valid_snapshot_id(snapshot)
-                    || paths.len() > 64
-                    || paths.iter().any(|p| {
-                        crate::files::RelativePath::parse(p).is_err() || !engine::literal_path(p)
-                    })
-                {
+                if !valid(snapshot, paths) {
                     return Err(BackupError::Invalid);
                 }
                 Some(serde_json::json!({"snapshot":snapshot,"paths":paths}).to_string())
             }
+            JobKind::RestoreInPlace { snapshot, paths } => {
+                if !valid(snapshot, paths) {
+                    return Err(BackupError::Invalid);
+                }
+                Some(
+                    serde_json::json!({"snapshot":snapshot,"paths":paths,"safety_snapshot":true})
+                        .to_string(),
+                )
+            }
         };
+        let in_place = matches!(kind, JobKind::RestoreInPlace { .. });
+        // Refused at once rather than reported as a failed job; the job checks
+        // again under the supervisor hold before it changes anything.
+        let running = in_place && matches!((self.inner.env.observe)(), Ok(Some(_)));
         let kind_text = kind.wire();
         let required = capability(kind_text).ok_or(BackupError::Invalid)?;
         let id = uuid::Uuid::new_v4().to_string();
         let now = self.inner.db.clock().millis();
         let principal = subject.principal.as_str();
         let device = subject.device.as_str();
+        let audit = if in_place {
+            Some(vesta_state::audit::AuditLog::new(self.inner.db.clone())?)
+        } else {
+            None
+        };
         let id = self.inner.db.write(|c| {
             if self.inner.stopping.load(Ordering::Acquire) { return Ok(Err(BackupError::Busy)); }
             if !allowed(c, &self.inner.db, subject, required)? {
@@ -574,6 +623,9 @@ impl Backups {
                     Err(BackupError::IdempotencyConflict)
                 });
             }
+            if running {
+                return Ok(Err(BackupError::GameRunning));
+            }
             let active: i64 = c.query_row(
                 "SELECT count(*) FROM backup_jobs WHERE state IN ('awaiting_confirmation','queued','running')",
                 [],
@@ -586,6 +638,12 @@ impl Backups {
                 "INSERT INTO backup_jobs (id,profile,kind,state,requested_by,requested_device,idempotency_key,target,created_at) VALUES (?,?,?,'queued',?,?,?,?,?)",
                 params![id, profile, kind_text, principal, device, idempotency_key, target, now],
             )?;
+            if let Some(audit) = &audit {
+                audit.append(
+                    c,
+                    &restore::record(subject, "backups.restore_in_place.request", &id, "accepted")?,
+                )?;
+            }
             Ok(Ok(id))
         })??;
         self.inner.notify();
@@ -611,6 +669,44 @@ impl Backups {
             s.query_map(params![at, id, limit], job_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(Into::into)
+        })?)
+    }
+
+    /// One page of jobs for the operations read model, filtered before the limit.
+    /// `after` is an exclusive `(created_at, id)` cursor in the page's order
+    /// (oldest first, or newest first with `newest`). `kinds` are stored kinds;
+    /// `states` are stored states; `requested_by` keeps one principal's jobs.
+    pub fn jobs_page(
+        &self,
+        after: Option<(i64, &str)>,
+        newest: bool,
+        limit: usize,
+        kinds: &[&str],
+        states: &[&str],
+        requested_by: Option<&str>,
+    ) -> Result<Vec<Job>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let (at, id) = after.unwrap_or(if newest {
+            (i64::MAX, "")
+        } else {
+            (i64::MIN, "")
+        });
+        let list = |values: &[&str]| serde_json::json!(values).to_string();
+        Ok(self.inner.db.read(|c| {
+            let order = if newest {
+                "(created_at < ?1 OR (created_at = ?1 AND ?2 <> '' AND id < ?2)) ORDER BY created_at DESC, id DESC"
+            } else {
+                "(created_at > ?1 OR (created_at = ?1 AND id > ?2)) ORDER BY created_at, id"
+            };
+            let mut s = c.prepare(&format!(
+                "{JOB_COLUMNS} WHERE (?4 = '[]' OR kind IN (SELECT value FROM json_each(?4))) AND (?5 = '[]' OR state IN (SELECT value FROM json_each(?5))) AND (?6 IS NULL OR requested_by = ?6) AND {order} LIMIT ?3"
+            ))?;
+            s.query_map(
+                params![at, id, limit, list(kinds), list(states), requested_by],
+                job_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
         })?)
     }
 
@@ -685,7 +781,7 @@ fn allowed(
     ))
 }
 
-const JOB_COLUMNS: &str = "SELECT id,profile,kind,state,requested_by,snapshot_id,result_json,error_code,created_at,started_at,finished_at FROM backup_jobs";
+const JOB_COLUMNS: &str = "SELECT id,profile,kind,state,requested_by,snapshot_id,result_json,error_code,created_at,started_at,finished_at,CASE WHEN json_valid(target) THEN json_extract(target,'$.snapshot') END FROM backup_jobs";
 
 fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     let state: String = r.get(3)?;
@@ -702,6 +798,11 @@ fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         created_at: r.get(8)?,
         started_at: r.get(9)?,
         finished_at: r.get(10)?,
+        target_snapshot: r
+            .get::<_, Option<String>>(11)
+            .ok()
+            .flatten()
+            .filter(|s| engine::valid_snapshot_id(s)),
     })
 }
 
@@ -1029,15 +1130,33 @@ impl Inner {
         }
         match job.kind.as_str() {
             "backup" => self.backup(&profile),
-            "verify" => match self.engine.check(None) {
-                Ok(()) => Outcome {
-                    state: JobState::Succeeded,
-                    snapshot: None,
-                    result: serde_json::json!({"verified":true}),
-                    error: None,
-                },
-                Err(error) => Outcome::failed(error.code()),
-            },
+            "verify" => {
+                // With a target, one snapshot; otherwise the whole repository.
+                let snapshot = match job.target.as_deref() {
+                    None => None,
+                    Some(target) => match serde_json::from_str::<serde_json::Value>(target)
+                        .ok()
+                        .and_then(|t| t["snapshot"].as_str().map(str::to_owned))
+                        .filter(|s| engine::valid_snapshot_id(s))
+                    {
+                        Some(snapshot) => Some(snapshot),
+                        None => return Outcome::failed(BackupError::Invalid.code()),
+                    },
+                };
+                let checked = match &snapshot {
+                    Some(id) => self.engine.verify_snapshot(id),
+                    None => self.engine.check(None),
+                };
+                match checked {
+                    Ok(()) => Outcome {
+                        state: JobState::Succeeded,
+                        snapshot,
+                        result: serde_json::json!({"verified":true}),
+                        error: None,
+                    },
+                    Err(error) => Outcome::failed(error.code()),
+                }
+            }
             "restore" => self.restore(&job.id, job.target.as_deref()),
             "restore_in_place" => self.restore_in_place(job, &profile),
             _ => Outcome::failed(BackupError::Invalid.code()),
