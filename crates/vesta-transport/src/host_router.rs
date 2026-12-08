@@ -673,7 +673,6 @@ fn scope_allows(
     }
 }
 
-/// The resource a destructive call acts on, as the audit records it.
 fn conditional_read(
     route: &Route,
     method: &Method,
