@@ -3,7 +3,7 @@ use crate::{
     config::properties,
     identity::BuiltinRole,
     operations::RuntimeHandle,
-    world::{NewWorld, WorldStatus},
+    world::{MAX_LISTED_WORLDS, NewWorld, SelectWorld, WorldStatus, WorldSummary},
 };
 use serde_json::{Value, json};
 type WorldObservation = (WorldStatus, Vec<u8>, Option<String>, Option<String>);
@@ -189,6 +189,163 @@ impl FileBrowser {
         ))
     }
 
+    /// The active world, and every world folder kept beside it (a root folder
+    /// with `level.dat` that is not another world's split dimension). The
+    /// active world comes first, then the most recently played.
+    pub fn worlds(&self, subject: &Subject) -> Result<(WorldStatus, Vec<WorldSummary>)> {
+        let active = self.world(subject)?;
+        let listing = self.for_remote().list(subject, None)?;
+        let folders: std::collections::BTreeSet<String> = listing
+            .entries
+            .into_iter()
+            .filter(|e| e.kind == EntryKind::Directory)
+            .map(|e| e.name)
+            .collect();
+        let mut items = vec![WorldSummary {
+            world_id: active.name.clone(),
+            active: true,
+            exists: active.exists,
+            last_played_at_ms: active.details.last_played_at_ms,
+            minecraft_version: active.details.minecraft_version.clone(),
+        }];
+        for name in &folders {
+            if *name == active.name || split_dimension(name, &folders) {
+                continue;
+            }
+            let Ok(level) = RelativePath::parse(&format!("{name}/level.dat")) else {
+                continue;
+            };
+            // A folder that is not a readable world is simply not listed.
+            let Ok(read) = self
+                .for_remote()
+                .read(subject, &level, crate::world::MAX_LEVEL_BYTES)
+            else {
+                continue;
+            };
+            let Ok(details) = crate::world::details(read.bytes()) else {
+                continue;
+            };
+            items.push(WorldSummary {
+                world_id: name.clone(),
+                active: false,
+                exists: true,
+                last_played_at_ms: details.last_played_at_ms,
+                minecraft_version: details.minecraft_version,
+            });
+        }
+        items[1..].sort_by(|a, b| {
+            b.last_played_at_ms
+                .cmp(&a.last_played_at_ms)
+                .then_with(|| a.world_id.cmp(&b.world_id))
+        });
+        items.truncate(MAX_LISTED_WORLDS);
+        Ok((active, items))
+    }
+
+    /// Make a kept world active again (the undo of a new world). Same guard as
+    /// a new world: owner only, game stopped, and the active world's revision.
+    /// Only `level-name` changes; no world folder is touched.
+    pub fn select_world(
+        &self,
+        runtime: &RuntimeHandle,
+        subject: &Subject,
+        key: &str,
+        patch: SelectWorld,
+    ) -> Result<Value> {
+        if patch.expected_revision.len() != 64
+            || !patch
+                .expected_revision
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || patch.world_id.contains('/')
+        {
+            return Err(FileError::InvalidPath);
+        }
+        let target = RelativePath::parse(&patch.world_id)?;
+        // Already active: nothing to change and no receipt to keep.
+        let current = self.world(subject)?;
+        if current.name == patch.world_id && current.revision == patch.expected_revision {
+            return Ok(json!({
+                "world_id": patch.world_id,
+                "previous_world": null,
+                "outcome": "succeeded",
+            }));
+        }
+        let mut files = self.for_properties(None);
+        files.world_write = true;
+        let input = json!(["select-world", patch]);
+        files.execute_remote(
+            subject,
+            key,
+            input,
+            || {
+                Ok(vec![
+                    (Capability::ConfigEdit.id().into(), String::new()),
+                    (Capability::ConfigView.id().into(), String::new()),
+                    (
+                        Capability::FilesOverwrite.id().into(),
+                        "server.properties".into(),
+                    ),
+                    (
+                        Capability::FilesRead.id().into(),
+                        format!("{}/level.dat", target.as_str()),
+                    ),
+                ])
+            },
+            |files| {
+                let hold = StoppedGuard::acquire(runtime, files.db.directory())?;
+                let (current, original, original_hash, _) = files.world_observation(subject)?;
+                if current.revision != patch.expected_revision || current.name == patch.world_id {
+                    return Err(FileError::Conflict(Some(current.revision)));
+                }
+                // The target must be a world: a folder holding level.dat that is
+                // not the split nether or end of another world.
+                let siblings = [
+                    patch.world_id.strip_suffix("_nether"),
+                    patch.world_id.strip_suffix("_the_end"),
+                ];
+                for base in siblings.into_iter().flatten() {
+                    if let Ok(checked) = files.root.resolve(Some(&RelativePath::parse(base)?))
+                        && checked.metadata.is_dir()
+                    {
+                        return Err(FileError::InvalidPath);
+                    }
+                }
+                match files.root.resolve(Some(&target)) {
+                    Ok(checked) if checked.metadata.is_dir() => {}
+                    Ok(_) => return Err(FileError::NotDirectory),
+                    Err(e) => return Err(e),
+                }
+                let level = RelativePath::parse(&format!("{}/level.dat", target.as_str()))?;
+                match files.root.resolve(Some(&level)) {
+                    Ok(checked) if checked.metadata.is_file() => {}
+                    Ok(_) => return Err(FileError::NotRegular),
+                    Err(e) => return Err(e),
+                }
+                let original_hash = original_hash.ok_or(FileError::NotFound)?;
+                let path = RelativePath::parse("server.properties")?;
+                let edited = properties::select_world(&original, &patch.world_id)?;
+                hold.check()?;
+                let mut guarded = files.clone();
+                guarded.stopped_guard = Some(hold);
+                // The outcome is recorded with the write; replays return it.
+                let outcome = json!({
+                    "world_id": patch.world_id,
+                    "previous_world": current.name,
+                    "outcome": "succeeded",
+                });
+                guarded.remote_outcome = Some(outcome.clone());
+                guarded.write(
+                    subject,
+                    &path,
+                    &WritePrecondition::Matches(original_hash),
+                    &edited,
+                )?;
+                Ok(outcome)
+            },
+        )
+    }
+
     /// Select a fresh world, preserving every existing world/dimension in place.
     /// The single configuration replacement uses ordinary recoverable file admission.
     pub fn new_world(
@@ -301,4 +458,12 @@ impl FileBrowser {
             },
         )
     }
+}
+
+/// `world_nether` and `world_the_end` beside `world` are its split dimensions.
+fn split_dimension(name: &str, folders: &std::collections::BTreeSet<String>) -> bool {
+    ["_nether", "_the_end"]
+        .into_iter()
+        .filter_map(|suffix| name.strip_suffix(suffix))
+        .any(|base| folders.contains(base))
 }

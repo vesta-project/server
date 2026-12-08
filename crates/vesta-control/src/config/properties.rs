@@ -174,6 +174,10 @@ pub(crate) fn select_new_world(bytes: &[u8], name: &str, seed: &str) -> Result<V
         ("level-seed".into(), seed.into()),
     ]))
 }
+/// Point `level-name` at an existing world; the seed only shapes new worlds.
+pub(crate) fn select_world(bytes: &[u8], name: &str) -> Result<Vec<u8>, FileError> {
+    Document::parse(bytes)?.edited(&BTreeMap::from([("level-name".into(), name.into())]))
+}
 fn escape(value: &str) -> String {
     value
         .chars()

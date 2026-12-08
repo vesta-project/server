@@ -24,6 +24,26 @@ pub struct NewWorld {
     pub expected_revision: String,
     pub confirm_world: String,
 }
+/// Make an existing world in the server folder the active one again.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectWorld {
+    pub world_id: String,
+    pub expected_revision: String,
+}
+/// A world folder kept in the server folder: the active one, or one a new
+/// world left in place.
+#[derive(Clone, Debug, Serialize)]
+pub struct WorldSummary {
+    /// The folder name, as `level-name` names it.
+    pub world_id: String,
+    pub active: bool,
+    pub exists: bool,
+    pub last_played_at_ms: Option<i64>,
+    pub minecraft_version: Option<String>,
+}
+/// At most this many retained worlds are listed.
+pub const MAX_LISTED_WORLDS: usize = 64;
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfflineDatapackPatch {
