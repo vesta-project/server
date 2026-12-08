@@ -218,6 +218,30 @@ impl Operations {
         filter_state: Option<&str>,
         actor_me: bool,
     ) -> OperationsResult<Vec<(OperationSummary, OperationActivity)>> {
+        self.activity_page(
+            subject,
+            after,
+            false,
+            limit,
+            filter_kind,
+            filter_state,
+            actor_me,
+        )
+    }
+
+    /// As [`Self::activity_list_in_state`], newest first with `newest`: then
+    /// `after` is an exclusive upper sequence bound (0 starts at the newest).
+    #[allow(clippy::too_many_arguments)]
+    pub fn activity_page(
+        &self,
+        subject: &Subject,
+        after: i64,
+        newest: bool,
+        limit: usize,
+        filter_kind: Option<&str>,
+        filter_state: Option<&str>,
+        actor_me: bool,
+    ) -> OperationsResult<Vec<(OperationSummary, OperationActivity)>> {
         if after < 0
             || !(1..=MAX_PAGE).contains(&limit)
             || filter_kind.is_some_and(|k| !valid_activity_kind(k))
@@ -228,7 +252,8 @@ impl Operations {
         self.db.read_with(|snapshot| {
             let repo = Repository::new(snapshot.connection(), self.db.server_id(), self.db.clock().millis());
             let policy = self.activity_policy(&repo,subject)?;
-            let sql = format!("SELECT {} FROM operations WHERE server_id=?1 AND seq>?2 AND (?3 IS NULL OR {KIND_SQL}=?3) AND (?4=0 OR (actor_principal_id=?5 AND source<>?7)) AND (?8 IS NULL OR (?8='active' AND state NOT IN ('succeeded','failed','cancelled')) OR (?8='finished' AND state IN ('succeeded','failed','cancelled')) OR state=?8) ORDER BY seq LIMIT ?6",repository::bounded("id",64));
+            let order = if newest { "(?2=0 OR seq<?2) ORDER BY seq DESC" } else { "seq>?2 ORDER BY seq" };
+            let sql = format!("SELECT {} FROM operations WHERE server_id=?1 AND (?3 IS NULL OR {KIND_SQL}=?3) AND (?4=0 OR (actor_principal_id=?5 AND source<>?7)) AND (?8 IS NULL OR (?8='active' AND state NOT IN ('succeeded','failed','cancelled')) OR (?8='finished' AND state IN ('succeeded','failed','cancelled')) OR state=?8) AND {order} LIMIT ?6",repository::bounded("id",64));
             let mut statement = repo.connection().prepare(&sql)?;
             let ids = statement.query_map(params![repo.server,after,filter_kind,actor_me,subject.principal.as_str(),limit as i64,super::WHITELIST_SYNC_SOURCE,filter_state], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             ids.into_iter().map(|id| Self::activity_in(&repo,subject,&policy,repo.require(&OperationId::parse(&id)?)?)).collect()
