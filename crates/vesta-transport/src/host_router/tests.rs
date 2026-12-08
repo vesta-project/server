@@ -19,6 +19,7 @@ struct Wire(
     BufReader<StreamOwned<ClientConnection, TcpStream>>,
     Option<String>,
     Option<u64>,
+    http::HeaderMap,
 );
 impl Wire {
     fn connect(address: SocketAddr) -> Self {
@@ -50,7 +51,7 @@ impl Wire {
         while stream.conn.is_handshaking() {
             stream.conn.complete_io(&mut stream.sock).unwrap();
         }
-        Self(BufReader::new(stream), None, None)
+        Self(BufReader::new(stream), None, None, http::HeaderMap::new())
     }
     fn request(
         &mut self,
@@ -119,6 +120,7 @@ impl Wire {
         self.0.read_line(&mut line).unwrap();
         let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
         let (mut len, mut etag) = (0, None);
+        self.3.clear();
         self.2 = None;
         loop {
             line.clear();
@@ -127,6 +129,10 @@ impl Wire {
                 break;
             }
             if let Some((k, v)) = line.split_once(':') {
+                self.3.append(
+                    http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    http::HeaderValue::from_str(v.trim()).unwrap(),
+                );
                 if k.eq_ignore_ascii_case("etag") {
                     etag = Some(v.trim().to_owned());
                 }
@@ -318,6 +324,49 @@ fn host_default_access_discovery_and_pack_bans() {
             .unwrap()
             .contains(&json!("public-access"))
     );
+    let summary_path = format!("/v1/servers/{server}");
+    let auth = format!("Authorization: {owner}\r\n");
+    for path in ["/v1/servers", summary_path.as_str()] {
+        let (status, bytes, _) = wire.raw("POST", path, &auth, b"");
+        assert_eq!(status, 405);
+        assert_eq!(wire.3["allow"], "GET");
+        assert_eq!(wire.3["content-type"], "application/problem+json");
+        let problem: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(problem["code"], "method_not_allowed");
+        assert_eq!(problem["type"], "urn:vesta:problem:method_not_allowed");
+        assert_eq!(problem["status"], 405);
+        assert!(problem["title"].is_string());
+        assert!(Uuid::parse_str(problem["requestId"].as_str().unwrap()).is_ok());
+        let (status, _, _) = wire.raw("GET", path, "", b"");
+        assert_eq!(status, 401);
+        assert_eq!(wire.3["content-type"], "application/problem+json");
+        let (status, _, etag) = wire.raw("GET", path, &auth, b"");
+        assert_eq!(status, 200);
+        let etag = etag.unwrap();
+        assert!(etag.starts_with('"'));
+        let (status, bytes, _) = wire.raw(
+            "GET",
+            path,
+            &format!("{auth}If-None-Match: {etag}\r\n"),
+            b"",
+        );
+        assert_eq!(status, 304);
+        assert!(bytes.is_empty());
+    }
+    let (_, list) = wire.request("GET", "/v1/servers", Value::Null, Some(&stranger_token));
+    assert_eq!(list, json!({"items":[],"next":null}));
+    let (status, problem) = wire.request("GET", &summary_path, Value::Null, Some(&stranger_token));
+    assert_eq!(status, 404);
+    assert_eq!(problem["code"], "server_not_found");
+    let (_, list) = wire.request("GET", "/v1/servers", Value::Null, Some(&owner));
+    assert_eq!(
+        list["items"][0]["players"],
+        json!({"online":null,"max":null})
+    );
+    assert_eq!(list["items"][0]["lifecycle"], "offline");
+    let (_, discovery) = wire.request("GET", "/v1/host/discovery", Value::Null, None);
+    assert_eq!(discovery["contractId"], "vesta-api-v1");
+
     let access_path = format!("/v1/servers/{server}/manage/default-access");
     let (status, access) = wire.request("GET", &access_path, Value::Null, Some(&owner));
     assert_eq!(status, 200);

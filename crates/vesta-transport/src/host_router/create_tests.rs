@@ -2062,6 +2062,31 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
         assert_eq!(caps, expected(role), "{view}");
     };
     check(&host.owner, BuiltinRole::Owner);
+    let summary_path = format!("/v1/servers/{server}");
+    let check_summary = |auth: &str, role: BuiltinRole| {
+        let (status, summary) = host.call("GET", &summary_path, Value::Null, auth);
+        assert_eq!(status, 200, "{summary}");
+        assert_eq!(summary["serverId"], json!(server));
+        let mut caps =
+            serde_json::from_value::<Vec<String>>(summary["capabilities"].clone()).unwrap();
+        caps.sort();
+        assert_eq!(caps, expected(role));
+        assert!(summary["status"]["readiness"].is_string());
+        assert_eq!(
+            summary["gamePort"],
+            host.state.server(server).unwrap().unwrap().game_port
+        );
+        assert_eq!(summary["players"], json!({"online":null,"max":null}));
+        assert_eq!(summary["pack"]["available"], false);
+        if role == BuiltinRole::PackUser {
+            assert!(summary.get("backupsConfigured").is_none());
+            assert!(summary["pack"].get("mode").is_none());
+        } else {
+            assert!(summary["backupsConfigured"].is_boolean());
+            assert_eq!(summary["pack"]["mode"], "none");
+        }
+    };
+    check_summary(&host.owner, BuiltinRole::Owner);
     let storage_path = format!("/v1/servers/{server}/manage/storage");
     let root = host
         .router
@@ -2113,6 +2138,7 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
             .set_server_role(Actor::LocalRecovery, server, stranger, Some(role), revision)
             .unwrap();
         check(&host.stranger, builtin);
+        check_summary(&host.stranger, builtin);
         let (status, reply) = host.call("GET", &storage_path, Value::Null, &host.stranger);
         assert_eq!(
             status,
@@ -2124,6 +2150,35 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
             "{reply}"
         );
     }
+    use vesta_control::machine::roles::{Effect, Override};
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_capability_overrides(
+            Actor::LocalRecovery,
+            server,
+            stranger,
+            revision,
+            &[
+                Override {
+                    capability: "status.view".into(),
+                    effect: Effect::Deny,
+                },
+                Override {
+                    capability: "public.info".into(),
+                    effect: Effect::Deny,
+                },
+            ],
+        )
+        .unwrap();
+    let (status, restricted) = host.call("GET", &summary_path, Value::Null, &host.stranger);
+    assert_eq!(status, 200, "{restricted}");
+    assert!(restricted.get("status").is_none());
+    assert!(restricted.get("minecraftVersion").is_none());
+    assert_eq!(restricted["players"], json!({"online":null,"max":null}));
+    assert!(restricted["gamePort"].is_null());
+    assert!(restricted["joinAddress"].is_null());
+    assert!(restricted["pack"]["available"].is_boolean());
+
     let previous = host.state.snapshot().unwrap();
     let device = host.state.device(host.devices.1).unwrap().unwrap();
     let stale = vesta_control::worker::ServerSubject {
@@ -2158,6 +2213,13 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
     assert_eq!(status, 200, "{revoked}");
     assert!(host.state.snapshot().unwrap().auth_generation > previous.auth_generation);
     assert_eq!(host.call("GET", &path, Value::Null, &host.stranger).0, 404);
+    assert_eq!(
+        host.call("GET", &summary_path, Value::Null, &host.stranger)
+            .0,
+        404
+    );
+    let (_, cards) = host.call("GET", "/v1/servers", Value::Null, &host.stranger);
+    assert_eq!(cards["items"], json!([]));
     assert!(
         host.router
             .owned_handle(server)

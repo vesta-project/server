@@ -93,6 +93,9 @@ pub(super) enum Handler {
     Realtime,
     Logout,
     ServerList,
+    Cards,
+    ServerSummary,
+    ServerReadMethod,
     RemovedServers,
     RemoveServer,
     ServerEnablement,
@@ -131,7 +134,7 @@ pub(super) struct Route {
     pub handler: Handler,
     /// The request may carry a query string.
     pub query: bool,
-    /// A GET reply carries a weak ETag over its data and honours If-None-Match.
+    /// A GET reply carries an ETag and honours If-None-Match.
     pub etag: bool,
     /// A pack ticket stands in for its session here.
     pub ticket: bool,
@@ -157,6 +160,13 @@ impl Route {
             }
         }
         given.next().is_none()
+    }
+    /// Native v1 reads: problem+json errors and a strong ETag over the body.
+    pub fn native_read(&self) -> bool {
+        matches!(
+            self.handler,
+            Handler::Cards | Handler::ServerSummary | Handler::ServerReadMethod
+        )
     }
     /// Per-server routes: 4 MiB bodies and their own body budget.
     pub fn server(&self) -> bool {
@@ -284,6 +294,20 @@ pub(super) static ROUTES: &[Route] = &[
         pool: Pool::Read,
         ..row(V::Get, "/v1/host/servers", H::ServerList)
     },
+    Route {
+        pool: Pool::Read,
+        fence: Fence::Exempt,
+        etag: true,
+        ..row(V::Get, "/v1/servers", H::Cards)
+    },
+    Route {
+        pool: Pool::Read,
+        fence: Fence::Exempt,
+        etag: true,
+        ..row(V::Get, "/v1/servers/{id}", H::ServerSummary)
+    },
+    row(V::Any, "/v1/servers", H::ServerReadMethod),
+    row(V::Any, "/v1/servers/{id}", H::ServerReadMethod),
     Route {
         query: true,
         fence: Fence::Preparing,

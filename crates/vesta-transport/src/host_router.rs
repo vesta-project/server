@@ -27,9 +27,11 @@ mod enablement;
 mod host_access;
 mod imports;
 mod owners;
+mod problem;
 mod public_access;
 mod removed;
 mod route_table;
+mod server_reads;
 mod startup;
 mod storage;
 pub mod updates;
@@ -61,6 +63,7 @@ pub struct HostRouter {
     creator: Option<Arc<dyn vesta_control::machine::creates::CreateInstaller>>,
     removal_lock: Arc<Mutex<()>>,
     storage: Arc<storage::Measurements>,
+    card_icons: Arc<Mutex<std::collections::HashMap<Uuid, server_reads::CardIcons>>>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     update_barrier: Arc<vesta_control::machine::UpdateBarrier>,
     updates: Arc<updates::HostUpdateController>,
@@ -81,6 +84,7 @@ impl HostRouter {
             creator: None,
             removal_lock: Default::default(),
             storage: Default::default(),
+            card_icons: Default::default(),
             stopping: Default::default(),
             update_barrier,
             updates,
@@ -529,13 +533,21 @@ impl Transport {
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(2));
                 let mut projected_generation = None;
+                let mut next_icons = std::time::Instant::now();
                 loop {
                     tick.tick().await;
                     let Some(router) = weak.upgrade().map(|a| a.router.clone()) else {
                         break;
                     };
+                    let sample_icons = std::time::Instant::now() >= next_icons;
+                    if sample_icons {
+                        next_icons = std::time::Instant::now() + Duration::from_secs(10);
+                    }
                     if let Ok(generation) = tokio::task::spawn_blocking(move || {
                         router.refresh_server_states();
+                        if sample_icons {
+                            router.refresh_card_icons();
+                        }
                         let Ok(snapshot) = router.identity.state.snapshot() else {
                             return projected_generation;
                         };
@@ -699,13 +711,17 @@ fn conditional_read(
     let ReplyBody::Bytes(bytes) = reply.body() else {
         return reply;
     };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return reply;
+    let digest = if route.native_read() {
+        Sha256::digest(bytes)
+    } else {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return reply;
+        };
+        let Some(data) = value.get("data") else {
+            return reply;
+        };
+        Sha256::digest(serde_json::to_vec(data).expect("JSON value"))
     };
-    let Some(data) = value.get("data") else {
-        return reply;
-    };
-    let digest = Sha256::digest(serde_json::to_vec(data).expect("JSON value"));
     let tag = format!("\"{digest:x}\"");
     if headers
         .get_all(IF_NONE_MATCH)
@@ -723,9 +739,14 @@ fn conditional_read(
         *reply.body_mut() = ReplyBody::Bytes(Bytes::new());
         reply.headers_mut().remove(CONTENT_LENGTH);
     }
+    let tag = if route.native_read() {
+        tag
+    } else {
+        format!("W/{tag}")
+    };
     reply
         .headers_mut()
-        .insert(ETAG, format!("W/{tag}").parse().expect("SHA-256 validator"));
+        .insert(ETAG, tag.parse().expect("SHA-256 validator"));
     reply
 }
 /// Build the complete snapshot, including every active device, in stable order.
@@ -842,6 +863,21 @@ impl Application {
     }
 
     async fn route(self: &Arc<Self>, request: Request<Incoming>, peer: SocketAddr) -> Reply {
+        let route = route_table::lookup(request.method(), request.uri().path());
+        let reply = self.route_request(route, request, peer).await;
+        if route.native_read() {
+            problem::normalize(reply)
+        } else {
+            reply
+        }
+    }
+
+    async fn route_request(
+        self: &Arc<Self>,
+        route: &'static Route,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Reply {
         if self.router.is_stopping() {
             return failure(StatusCode::SERVICE_UNAVAILABLE, "host_stopping");
         }
@@ -857,8 +893,15 @@ impl Application {
         if request.headers().contains_key("cookie") {
             return failure(StatusCode::BAD_REQUEST, "invalid_request");
         }
-        let route = route_table::lookup(request.method(), request.uri().path());
         match route.handler {
+            Handler::ServerReadMethod => {
+                let mut reply =
+                    problem::reply(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+                reply
+                    .headers_mut()
+                    .insert(http::header::ALLOW, http::HeaderValue::from_static("GET"));
+                return reply;
+            }
             // Server pack uploads stream to a host-private file (up to 2 GiB)
             // instead of the bounded in-memory request body.
             Handler::CreateUpload if request.uri().query().is_none() => {
@@ -1139,7 +1182,7 @@ impl Application {
                 let Ok(s) = state.snapshot() else {
                     return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable");
                 };
-                let mut value = json!({"hostId":s.host_id,"fingerprint":self.tls.fingerprint().unwrap_or_default(),"protocol":"host-v1"});
+                let mut value = json!({"hostId":s.host_id,"fingerprint":self.tls.fingerprint().unwrap_or_default(),"protocol":"host-v1","contractId":"vesta-api-v1"});
                 if lan(peer.ip()) {
                     value["name"] = json!(self.router.display_name());
                     value["claimState"] = json!(if s.primary_account_id.is_none() {
@@ -1360,6 +1403,8 @@ impl Application {
                     Err(e) => failure(StatusCode::UNAUTHORIZED, e.0),
                 };
             }
+            Handler::Cards => return self.router.cards(device),
+            Handler::ServerSummary => return self.router.server_summary(device, path),
             Handler::ServerList => {
                 self.router.refresh_server_states();
                 return match state.visible_servers(device.account_id) {
@@ -1429,6 +1474,7 @@ impl Application {
                     return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable");
                 };
                 let mut capabilities = vec![
+                    "server-reads-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
