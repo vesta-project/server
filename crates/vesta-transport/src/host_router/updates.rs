@@ -11,6 +11,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::broadcast;
+
+/// Like the per-server streams, the update event stream outlives neither the
+/// session checks nor revocation for long: it ends and the client reconnects,
+/// receiving the full status again as its first event.
+const EVENTS_LIFETIME: Duration = Duration::from_secs(29);
 use vesta_control::{
     identity::Capability,
     machine::{
@@ -658,9 +663,12 @@ impl HostUpdateController {
             let mut keepalive = tokio::time::interval(Duration::from_secs(15));
             keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             keepalive.tick().await;
+            let deadline = tokio::time::sleep(EVENTS_LIFETIME);
+            tokio::pin!(deadline);
             loop {
                 tokio::select! {
                     biased;
+                    () = &mut deadline => break,
                     msg = rx.recv() => match msg {
                         Ok(event) => {
                             if tx.send(event.sse_frame()).await.is_err() {
