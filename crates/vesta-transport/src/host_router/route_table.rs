@@ -95,7 +95,11 @@ pub(super) enum Handler {
     ServerList,
     Cards,
     ServerSummary,
-    ServerReadMethod,
+    /// 405 with this `Allow` value on a native v1 resource.
+    NativeMethod(&'static str),
+    ServerSettings,
+    ServerPower,
+    ServerOperations,
     RemovedServers,
     RemoveServer,
     ServerEnablement,
@@ -161,12 +165,28 @@ impl Route {
         }
         given.next().is_none()
     }
-    /// Native v1 reads: problem+json errors and a strong ETag over the body.
-    pub fn native_read(&self) -> bool {
+    /// Native v1 routes: problem+json errors, and a strong ETag over the body
+    /// where the row has `etag`.
+    pub fn native(&self) -> bool {
         matches!(
             self.handler,
-            Handler::Cards | Handler::ServerSummary | Handler::ServerReadMethod
+            Handler::Cards
+                | Handler::ServerSummary
+                | Handler::NativeMethod(_)
+                | Handler::ServerSettings
+                | Handler::ServerPower
+                | Handler::ServerOperations
         )
+    }
+    /// The audit action for this call. A power request is destructive only
+    /// when it force stops the game, so that row decides from the body.
+    pub fn destructive_for(&self, body: &[u8]) -> Option<&'static str> {
+        if self.handler == Handler::ServerPower {
+            let action = serde_json::from_slice::<serde_json::Value>(body).ok();
+            let action = action.as_ref().and_then(|v| v.get("action")?.as_str());
+            return (action == Some("forceStop")).then_some("lifecycle.kill");
+        }
+        self.destructive
     }
     /// Per-server routes: 4 MiB bodies and their own body budget.
     pub fn server(&self) -> bool {
@@ -306,8 +326,54 @@ pub(super) static ROUTES: &[Route] = &[
         etag: true,
         ..row(V::Get, "/v1/servers/{id}", H::ServerSummary)
     },
-    row(V::Any, "/v1/servers", H::ServerReadMethod),
-    row(V::Any, "/v1/servers/{id}", H::ServerReadMethod),
+    // Host-held settings. `enabled` is also refused while an update prepares;
+    // the handler applies that fence (`ENABLEMENT_FENCE`) when the body sets it.
+    row(V::Patch, "/v1/servers/{id}", H::ServerSettings),
+    row(V::Any, "/v1/servers", H::NativeMethod("GET")),
+    row(V::Any, "/v1/servers/{id}", H::NativeMethod("GET, PATCH")),
+    // Power: one closed action per request. `forceStop` is audited as
+    // `lifecycle.kill` (see `Route::destructive_for`).
+    Route {
+        fence: Fence::Preparing,
+        ..row(V::Post, "/v1/servers/{id}/power", H::ServerPower)
+    },
+    row(V::Any, "/v1/servers/{id}/power", H::NativeMethod("POST")),
+    // One read model over the server's operations journal. Operation progress
+    // changes on every read, so these carry no ETag. Cancelling is allowed
+    // while an update prepares: it helps work drain.
+    Route {
+        pool: Pool::Read,
+        query: true,
+        ..row(V::Get, "/v1/servers/{id}/operations", H::ServerOperations)
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/operations",
+        H::NativeMethod("GET"),
+    ),
+    Route {
+        pool: Pool::Read,
+        ..row(
+            V::Get,
+            "/v1/servers/{id}/operations/{id}",
+            H::ServerOperations,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/operations/{id}",
+        H::NativeMethod("GET"),
+    ),
+    row(
+        V::Post,
+        "/v1/servers/{id}/operations/{id}/cancel",
+        H::ServerOperations,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/operations/{id}/cancel",
+        H::NativeMethod("POST"),
+    ),
     Route {
         query: true,
         fence: Fence::Preparing,
@@ -560,3 +626,10 @@ pub(super) static ROUTES: &[Route] = &[
     // Anything else: owners get 404, everyone else 403.
     owner(V::Any, "/*", H::NotFound),
 ];
+
+/// The update fence for a settings PATCH that turns a server on or off: as the
+/// old `enabled` route, refused while an update prepares.
+pub(super) static ENABLEMENT_FENCE: Route = Route {
+    fence: Fence::Preparing,
+    ..row(V::Patch, "/v1/servers/{id}", H::ServerSettings)
+};

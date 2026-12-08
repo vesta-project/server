@@ -32,6 +32,7 @@ mod public_access;
 mod removed;
 mod route_table;
 mod server_reads;
+mod server_settings;
 mod startup;
 mod storage;
 pub mod updates;
@@ -711,7 +712,7 @@ fn conditional_read(
     let ReplyBody::Bytes(bytes) = reply.body() else {
         return reply;
     };
-    let digest = if route.native_read() {
+    let digest = if route.native() {
         Sha256::digest(bytes)
     } else {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
@@ -739,7 +740,7 @@ fn conditional_read(
         *reply.body_mut() = ReplyBody::Bytes(Bytes::new());
         reply.headers_mut().remove(CONTENT_LENGTH);
     }
-    let tag = if route.native_read() {
+    let tag = if route.native() {
         tag
     } else {
         format!("W/{tag}")
@@ -865,7 +866,7 @@ impl Application {
     async fn route(self: &Arc<Self>, request: Request<Incoming>, peer: SocketAddr) -> Reply {
         let route = route_table::lookup(request.method(), request.uri().path());
         let reply = self.route_request(route, request, peer).await;
-        if route.native_read() {
+        if route.native() {
             problem::normalize(reply)
         } else {
             reply
@@ -894,12 +895,12 @@ impl Application {
             return failure(StatusCode::BAD_REQUEST, "invalid_request");
         }
         match route.handler {
-            Handler::ServerReadMethod => {
+            Handler::NativeMethod(allow) => {
                 let mut reply =
                     problem::reply(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
                 reply
                     .headers_mut()
-                    .insert(http::header::ALLOW, http::HeaderValue::from_static("GET"));
+                    .insert(http::header::ALLOW, http::HeaderValue::from_static(allow));
                 return reply;
             }
             // Server pack uploads stream to a host-private file (up to 2 GiB)
@@ -1349,7 +1350,7 @@ impl Application {
             return reply;
         }
         // Destructive calls are recorded before they run; without the record they do not run.
-        let audit = match route.destructive {
+        let audit = match route.destructive_for(bytes) {
             Some(action) => match state.begin_destructive_call(
                 action,
                 device.account_id,
@@ -1426,12 +1427,17 @@ impl Application {
                 );
             }
             Handler::RemoveServer => return removed::dispatch(&self.router, device, path, bytes),
+            Handler::ServerSettings => {
+                return server_settings::patch(self, device, path, headers, bytes);
+            }
             Handler::ServerEnablement
             | Handler::ServerDefaultAccess
             | Handler::ServerAccess
             | Handler::ServerStartup
             | Handler::ServerStorage
             | Handler::PackTicket
+            | Handler::ServerPower
+            | Handler::ServerOperations
             | Handler::Worker => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
@@ -1475,6 +1481,9 @@ impl Application {
                 };
                 let mut capabilities = vec![
                     "server-reads-v1",
+                    "server-power-v1",
+                    "server-operations-v1",
+                    "server-settings-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1619,17 +1628,26 @@ impl Application {
                 Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             }
         };
+        // Native routes name the missing thing, so a client can tell an
+        // unknown server from a route an older Host does not have.
+        let not_found = || {
+            if route.native() {
+                problem::reply(StatusCode::NOT_FOUND, "server_not_found")
+            } else {
+                failure(StatusCode::NOT_FOUND, "not_found")
+            }
+        };
         let Some((id, suffix)) = rest.split_once('/') else {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+            return not_found();
         };
         let Ok(id) = Uuid::parse_str(id) else {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+            return not_found();
         };
         if !state
             .effective_role(device.account_id, id)
             .is_ok_and(|r| r.is_some())
         {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+            return not_found();
         }
         match route.handler {
             Handler::ServerEnablement => {
@@ -1683,6 +1701,26 @@ impl Application {
             Ok(s) => s,
             Err(e) => return e,
         };
+        if matches!(
+            route.handler,
+            Handler::ServerPower | Handler::ServerOperations
+        ) {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::v1::dispatch(
+                &host,
+                crate::manage::v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    idempotency_key: h("idempotency-key"),
+                    body: bytes,
+                },
+            );
+        }
         if route.handler == Handler::ServerStorage && self.router.imports().is_some() {
             use vesta_control::identity::Capability;
             if method != Method::GET || query.is_some() || !bytes.is_empty() {

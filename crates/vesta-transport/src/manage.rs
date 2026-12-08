@@ -41,6 +41,8 @@ pub(super) mod presentation;
 pub(super) mod resource_packs;
 #[path = "manage_status.rs"]
 pub(super) mod status;
+#[path = "manage_v1.rs"]
+pub(super) mod v1;
 
 static REQUEST: AtomicU64 = AtomicU64::new(1);
 pub(super) fn permission_endpoint(path: &str) -> bool {

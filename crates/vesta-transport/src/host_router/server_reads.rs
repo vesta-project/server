@@ -245,6 +245,8 @@ impl HostRouter {
                 })
                 .unwrap_or(serde_json::Value::Null);
         }
+        // Host-held settings and their `If-Match` validator for `PATCH /v1/servers/{id}`.
+        summary["settings"] = json!(super::server_settings::view(self, device, id));
         routes::json(summary)
     }
 }

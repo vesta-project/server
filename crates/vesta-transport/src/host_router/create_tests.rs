@@ -3160,3 +3160,193 @@ mod removal_tests;
 
 #[path = "storage_tests.rs"]
 mod storage_tests;
+
+/// The running game's generation from the v1 summary, once it is running.
+fn running_generation(host: &Host, server: &str) -> Option<String> {
+    let (status, summary) = host.call(
+        "GET",
+        &format!("/v1/servers/{server}"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{summary}");
+    (summary["status"]["state"] == "running")
+        .then(|| summary["status"]["generation"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+fn wait_generation(host: &Host, server: &str, not: Option<&str>) -> String {
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(generation) = running_generation(host, server)
+            && Some(generation.as_str()) != not
+        {
+            return generation;
+        }
+        assert!(std::time::Instant::now() < until, "game did not start");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// v1 power: one request per action. A force stop names the game generation
+/// the caller saw; after a restart that generation is refused with 412 and the
+/// game keeps running. The current one stops it in one request, without any
+/// confirmation token, and is audited and tracked as an operation.
+#[test]
+fn v1_force_stop_is_one_request_bound_to_the_running_generation() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Power", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "power-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let power = format!("/v1/servers/{server}/power");
+    let send = |key: &str, body: Value| {
+        host.call(
+            "POST",
+            &power,
+            body,
+            &format!("{}\r\nIdempotency-Key: {key}", host.owner),
+        )
+    };
+
+    let (status, started) = send("v1-power-start-0001", json!({"action":"start"}));
+    assert_eq!(status, 202, "{started}");
+    assert_eq!(started["kind"], "lifecycle.start");
+    assert_eq!(
+        started["links"]["self"],
+        format!(
+            "/v1/servers/{server}/operations/{}",
+            started["operationId"].as_str().unwrap()
+        )
+    );
+    let first = wait_generation(&host, &server, None);
+    // Starting a running game names no generation, so the live one refuses it.
+    let (status, problem) = send("v1-power-start-0002", json!({"action":"start"}));
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+
+    let (status, restarted) = send(
+        "v1-power-restart-01",
+        json!({"action":"restart","expectedGeneration":first}),
+    );
+    assert_eq!(status, 202, "{restarted}");
+    let second = wait_generation(&host, &server, Some(&first));
+
+    // The generation from before the restart no longer names the running game.
+    let (status, problem) = send(
+        "v1-power-kill-stale1",
+        json!({"action":"forceStop","expectedGeneration":first}),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed")),
+        "{problem}"
+    );
+    assert_eq!(
+        running_generation(&host, &server).as_deref(),
+        Some(second.as_str())
+    );
+
+    let body = json!({"action":"forceStop","expectedGeneration":second});
+    let (status, killed) = send("v1-power-kill-00001", body.clone());
+    assert_eq!(status, 202, "{killed}");
+    assert_eq!(killed["kind"], "lifecycle.kill");
+    assert_ne!(killed["state"], "awaiting_confirmation");
+    let operation = killed["operationId"].as_str().unwrap().to_owned();
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while card_state(&host, &server) != "stopped" {
+        assert!(std::time::Instant::now() < until, "not stopped");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // A lost reply is retried with the same key and body: same operation.
+    let (status, replay) = send("v1-power-kill-00001", body);
+    assert_eq!((status, &replay["operationId"]), (202, &json!(operation)));
+    let (status, problem) = send(
+        "v1-power-kill-00001",
+        json!({"action":"forceStop","expectedGeneration":first}),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("idempotency_conflict"))
+    );
+
+    let calls = host.state.destructive_calls(10).unwrap();
+    let kills = calls
+        .iter()
+        .filter(|call| call.action == "lifecycle.kill")
+        .map(|call| call.status)
+        .collect::<Vec<_>>();
+    assert_eq!(kills.len(), 4, "{kills:?}");
+    assert!(kills.contains(&Some(412)) && kills.contains(&Some(202)));
+
+    // The operations collection tracks it.
+    let operations = format!("/v1/servers/{server}/operations");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let tracked = loop {
+        let (status, tracked) = host.call(
+            "GET",
+            &format!("{operations}/{operation}"),
+            Value::Null,
+            &host.owner,
+        );
+        assert_eq!(status, 200, "{tracked}");
+        if tracked["state"] == "succeeded" {
+            break tracked;
+        }
+        assert!(std::time::Instant::now() < until, "{tracked}");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(tracked["kind"], "lifecycle.kill");
+    assert_eq!(tracked["cancellable"], false);
+    assert_eq!(tracked["summary"]["targetGeneration"], second);
+    let (status, list) = host.call(
+        "GET",
+        &format!("{operations}?kind=lifecycle.restart&state=finished"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["items"][0]["operationId"], restarted["operationId"]);
+    let (status, list) = host.call(
+        "GET",
+        &format!("{operations}?state=active"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!((status, &list["items"]), (200, &json!([])), "{list}");
+    let (status, page) = host.call(
+        "GET",
+        &format!("{operations}?limit=1"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["items"][0]["operationId"], started["operationId"]);
+    let (status, next) = host.call(
+        "GET",
+        &format!(
+            "{operations}?limit=1&cursor={}",
+            page["next"].as_str().unwrap()
+        ),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{next}");
+    assert_eq!(next["items"][0]["operationId"], restarted["operationId"]);
+    // Cancelling finished work changes nothing.
+    let (status, cancelled) = host.call(
+        "POST",
+        &format!("{operations}/{operation}/cancel"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!((status, &cancelled["state"]), (200, &json!("succeeded")));
+}

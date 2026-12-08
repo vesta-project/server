@@ -329,7 +329,12 @@ fn host_default_access_discovery_and_pack_bans() {
     for path in ["/v1/servers", summary_path.as_str()] {
         let (status, bytes, _) = wire.raw("POST", path, &auth, b"");
         assert_eq!(status, 405);
-        assert_eq!(wire.3["allow"], "GET");
+        let allow = if path == "/v1/servers" {
+            "GET"
+        } else {
+            "GET, PATCH"
+        };
+        assert_eq!(wire.3["allow"], allow);
         assert_eq!(wire.3["content-type"], "application/problem+json");
         let problem: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(problem["code"], "method_not_allowed");
@@ -505,6 +510,230 @@ fn host_default_access_discovery_and_pack_bans() {
         wire.request("GET", &status_path, Value::Null, Some(&stranger_token))
             .0,
         404
+    );
+    v1_settings_power_and_operations(
+        transport.local_addr(),
+        &state,
+        server,
+        &owner,
+        &stranger_token,
+    );
+}
+
+/// `PATCH /v1/servers/{id}`, power and operations on a stopped fixture server.
+fn v1_settings_power_and_operations(
+    address: std::net::SocketAddr,
+    state: &HostState,
+    server: Uuid,
+    owner: &str,
+    stranger: &str,
+) {
+    // Each connection serves a bounded number of requests.
+    let wire = &mut Wire::connect(address);
+    let (_, info) = wire.request("GET", "/v1/host", Value::Null, Some(owner));
+    for capability in [
+        "server-power-v1",
+        "server-operations-v1",
+        "server-settings-v1",
+    ] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability))
+        );
+    }
+    let path = format!("/v1/servers/{server}");
+    let read = |wire: &mut Wire, token: &str| {
+        let (status, summary) = wire.request("GET", &path, Value::Null, Some(token));
+        assert_eq!(status, 200, "{summary}");
+        summary["settings"].clone()
+    };
+    let patch = |wire: &mut Wire, token: &str, if_match: Option<&str>, body: Value| {
+        let precondition = if_match.map_or(String::new(), |tag| format!("If-Match: {tag}\r\n"));
+        let (status, bytes, _) = wire.raw(
+            "PATCH",
+            &path,
+            &format!("Authorization: {token}\r\n{precondition}"),
+            &serde_json::to_vec(&body).unwrap(),
+        );
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let settings = read(wire, owner);
+    assert_eq!(settings["enabled"], true);
+    assert_eq!(
+        settings["defaultAccess"],
+        json!({"defaultRoleId":null,"visibility":"private"})
+    );
+    assert!(settings["startup"]["onAgentStart"].is_string());
+    let revision = settings["revision"].as_str().unwrap().to_owned();
+    let delay = |delay: u32| json!({"startup":{"startDelaySeconds":delay}});
+
+    // Preconditions and PATCH semantics are checked before anything applies.
+    let (status, problem) = patch(wire, owner, None, delay(7));
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    for body in [
+        json!({}),
+        json!({"name":"Other"}),
+        json!({"startup":{"startDelaySeconds":null}}),
+        json!({"startup":{}}),
+        json!({"enabled":null}),
+        json!({"defaultAccess":{"visibility":"everyone"}}),
+    ] {
+        let (status, problem) = patch(wire, owner, Some(&revision), body.clone());
+        assert_eq!(
+            (status, &problem["code"]),
+            (400, &json!("invalid_request")),
+            "{body}"
+        );
+    }
+    let (status, problem) = patch(
+        wire,
+        owner,
+        Some(&revision),
+        json!({"enabled":false,"startup":{"startDelaySeconds":7}}),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("settings_not_atomic"))
+    );
+    let (status, problem) = patch(wire, owner, Some("\"stale\""), delay(7));
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(read(wire, owner), settings);
+
+    // Startup and default access change together, under the new validator.
+    let (status, edited) = patch(
+        wire,
+        owner,
+        Some(&revision),
+        json!({"startup":{"startDelaySeconds":7},"defaultAccess":{"defaultRoleId":"pack-user","visibility":"public"}}),
+    );
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(wire.3["etag"], edited["revision"].as_str().unwrap());
+    assert_ne!(edited["revision"], json!(revision));
+    assert_eq!(edited["startup"]["startDelaySeconds"], 7);
+    assert_eq!(
+        edited["defaultAccess"],
+        json!({"defaultRoleId":"pack-user","visibility":"public"})
+    );
+    assert_eq!(patch(wire, owner, Some(&revision), delay(8)).0, 412);
+    let revision = edited["revision"].as_str().unwrap().to_owned();
+    // A refused default access edit leaves the startup edit unapplied.
+    let (status, _) = patch(
+        wire,
+        owner,
+        Some(&revision),
+        json!({"startup":{"startDelaySeconds":9},"defaultAccess":{"defaultRoleId":null}}),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(read(wire, owner)["startup"]["startDelaySeconds"], 7);
+    // Field authorization: a pack user cannot edit startup.
+    let stranger_view = read(wire, stranger);
+    let (status, _) = patch(wire, stranger, stranger_view["revision"].as_str(), delay(1));
+    assert_eq!(status, 403);
+    let (status, cleared) = patch(
+        wire,
+        owner,
+        Some(&revision),
+        json!({"defaultAccess":{"defaultRoleId":null,"visibility":"private"}}),
+    );
+    assert_eq!(status, 200, "{cleared}");
+    let access_path = format!("/v1/servers/{server}/manage/default-access");
+    let (_, legacy) = wire.request("GET", &access_path, Value::Null, Some(owner));
+    assert_eq!(legacy["data"]["visibility"], "private");
+    assert_eq!(read(wire, owner)["startup"]["startDelaySeconds"], 7);
+
+    // Power and operations: closed inputs, problem details, 405 with Allow.
+    let wire = &mut Wire::connect(address);
+    let power = format!("{path}/power");
+    let operations = format!("{path}/operations");
+    let auth = format!("Authorization: {owner}\r\n");
+    for (method, route, allow) in [
+        ("GET", power.as_str(), "POST"),
+        ("POST", operations.as_str(), "GET"),
+        ("POST", path.as_str(), "GET, PATCH"),
+    ] {
+        let (status, _, _) = wire.raw(method, route, &auth, b"");
+        assert_eq!(
+            (status, &wire.3["allow"]),
+            (405, &http::HeaderValue::from_static(allow))
+        );
+    }
+    let send = |wire: &mut Wire, key: &str, body: Value| {
+        let (status, bytes, _) = wire.raw(
+            "POST",
+            &power,
+            &format!("{auth}{key}"),
+            &serde_json::to_vec(&body).unwrap(),
+        );
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let (status, problem) = send(wire, "", json!({"action":"start"}));
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("idempotency_key_required"))
+    );
+    assert_eq!(wire.3["content-type"], "application/problem+json");
+    let key = "Idempotency-Key: v1-power-route-0001\r\n";
+    for body in [
+        json!({"action":"kill"}),
+        json!({"action":"start","acknowledgement":"kill game"}),
+        json!({"action":"restart"}),
+        json!({"action":"start","expectedGeneration":"00"}),
+    ] {
+        assert_eq!(send(wire, key, body.clone()).0, 400, "{body}");
+    }
+    let calls = state.destructive_calls(10).unwrap();
+    assert!(calls.is_empty(), "only force stops are audited");
+    // A force stop is audited before it runs, even when refused.
+    assert_eq!(send(wire, key, json!({"action":"forceStop"})).0, 400);
+    let calls = state.destructive_calls(10).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].action, "lifecycle.kill");
+    assert_eq!(calls[0].target, power);
+
+    let (status, list) = wire.request("GET", &operations, Value::Null, Some(owner));
+    assert_eq!(status, 200, "{list}");
+    assert!(list["items"].is_array() && list["next"].is_null());
+    for query in [
+        "state=bogus",
+        "limit=0",
+        "kind=lifecycle.start&kind=other",
+        "cursor=1",
+    ] {
+        let (status, problem) = wire.request(
+            "GET",
+            &format!("{operations}?{query}"),
+            Value::Null,
+            Some(owner),
+        );
+        assert_eq!(
+            (status, &problem["code"]),
+            (400, &json!("invalid_request")),
+            "{query}"
+        );
+    }
+    let (status, problem) = wire.request(
+        "GET",
+        &format!("{operations}/{}", Uuid::new_v4()),
+        Value::Null,
+        Some(owner),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("operation_not_found"))
+    );
+    // Without access the server does not exist for the caller.
+    let (status, problem) = wire.request("GET", &operations, Value::Null, Some(stranger));
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("server_not_found"))
     );
 }
 
