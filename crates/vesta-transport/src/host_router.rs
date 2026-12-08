@@ -674,13 +674,6 @@ fn scope_allows(
 }
 
 /// The resource a destructive call acts on, as the audit records it.
-fn audit_target(path: &str, query: Option<&str>) -> String {
-    match query {
-        Some(query) => format!("{path}?{query}"),
-        None => path.to_owned(),
-    }
-}
-
 fn conditional_read(
     route: &Route,
     method: &Method,
@@ -1310,12 +1303,13 @@ impl Application {
             return reply;
         }
         // Destructive calls are recorded before they run; without the record they do not run.
+        // The target is the route path only: query text is caller-supplied and never kept.
         let audit = match route.destructive {
             Some(action) => match state.begin_destructive_call(
                 action,
                 device.account_id,
                 device.device_id,
-                &audit_target(path, query),
+                path,
             ) {
                 Ok(sequence) => Some(sequence),
                 Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
