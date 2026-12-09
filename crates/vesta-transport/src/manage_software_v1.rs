@@ -419,7 +419,7 @@ fn apply(
         }
     };
     match software.apply_v1(subject, &plan, given, commit) {
-        Ok(job) => accepted(server, &job, subject),
+        Ok(job) => accepted(server, &job, subject.principal.as_str()),
         Err(PlanApplyError::NotFound) => error(StatusCode::NOT_FOUND, "plan_not_found"),
         Err(PlanApplyError::Expired) => error(StatusCode::GONE, "plan_expired"),
         Err(PlanApplyError::PreconditionFailed) => {
@@ -434,8 +434,8 @@ fn apply(
     }
 }
 
-fn accepted(server: Uuid, job: &Job, subject: &Subject) -> Reply {
-    let value = operation(server, job, subject.principal.as_str());
+pub(super) fn accepted(server: Uuid, job: &Job, principal: &str) -> Reply {
+    let value = operation(server, job, principal);
     let link = operation_link(server, &job.id);
     let mut reply = native(StatusCode::ACCEPTED, value);
     if let Ok(value) = http::HeaderValue::from_str(&link) {

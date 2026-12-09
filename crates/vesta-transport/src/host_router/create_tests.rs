@@ -3661,3 +3661,410 @@ fn v1_software_plans_apply_once_with_their_digest() {
         (403, &json!("management_forbidden"))
     );
 }
+
+/// The client pack on `/v1`: the draft edited with its revision as the
+/// validator, a draft file staged through the shared uploads, an install
+/// planned, reviewed and applied exactly once, and a release published. The
+/// created fixture server is never started.
+#[test]
+fn v1_pack_draft_uploads_plans_and_releases() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Pack", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "pack-create-key-0001", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("server-pack-v1"))
+    );
+    let root = format!("/v1/servers/{server}");
+    let base = format!("{root}/pack");
+    // Many requests from one peer: back off when the listener limits us.
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone());
+        }
+    };
+    let audited = |action: &str| {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.action == action)
+            .count()
+    };
+    let if_match = |tag: &str| format!("If-Match: \"{tag}\"\r\n");
+
+    // The summary, with a strong ETag over its body.
+    let (status, summary, headers) = send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200, "{summary}");
+    assert_eq!(
+        (&summary["status"], &summary["release"]),
+        (&json!("unpublished"), &json!("0")),
+        "{summary}"
+    );
+    assert!(summary["clientMode"].is_object(), "{summary}");
+    let summary_tag = headers["etag"]
+        .to_str()
+        .unwrap()
+        .trim_matches('"')
+        .to_owned();
+    let (status, _, headers) = send(&host.owner, "PUT", &base, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("GET, PATCH"))
+    );
+
+    // Draft edits name the revision they change.
+    let draft_path = format!("{base}/draft");
+    let (status, view, _) = send(&host.owner, "GET", &draft_path, "", b"");
+    assert_eq!(status, 200, "{view}");
+    let r0 = view["draft"]["revision"].as_str().unwrap().to_owned();
+    assert!(
+        view["draft"]["manifest"]["minecraftVersion"].is_string(),
+        "{view}"
+    );
+    let rename = br#"{"name":"Wire pack"}"#;
+    let (status, problem, headers) = send(&host.owner, "PATCH", &draft_path, "", rename);
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    assert_eq!(headers["content-type"], "application/problem+json");
+    let (status, problem, _) = send(&host.owner, "PATCH", &draft_path, &if_match("99"), rename);
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    let (status, _, _) = send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        br#"{"bogus":1}"#,
+    );
+    assert_eq!(status, 400);
+    let (status, draft, headers) = send(&host.owner, "PATCH", &draft_path, &if_match(&r0), rename);
+    assert_eq!(status, 200, "{draft}");
+    assert_eq!(draft["manifest"]["name"], "Wire pack");
+    let r1 = draft["revision"].as_str().unwrap().to_owned();
+    assert_ne!(r1, r0);
+    assert_eq!(headers["etag"], format!("\"{r1}\""));
+    // The same change retried returns the first result; another change
+    // against the old revision is refused.
+    let (status, again, _) = send(&host.owner, "PATCH", &draft_path, &if_match(&r0), rename);
+    assert_eq!((status, &again["revision"]), (200, &json!(r1)), "{again}");
+    let (status, problem, _) = send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        br#"{"name":"Other"}"#,
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+
+    // A draft file through the shared uploads.
+    let bytes = br#"{"wire":true}"#;
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    let begin = json!({"purpose":"packDraftFile","size":bytes.len(),"sha256":sha}).to_string();
+    let uploads = format!("{root}/uploads");
+    let (status, problem, _) = send(&host.owner, "POST", &uploads, "", begin.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("idempotency_key_required"))
+    );
+    let keyed = "Idempotency-Key: pack-upload-key-0001\r\n";
+    let (status, upload, headers) = send(&host.owner, "POST", &uploads, keyed, begin.as_bytes());
+    assert_eq!(status, 201, "{upload}");
+    let upload_id = upload["uploadId"].as_str().unwrap().to_owned();
+    assert!(upload_id.starts_with("pack-"), "{upload}");
+    assert_eq!(upload["purpose"], "packDraftFile");
+    assert_eq!(upload["received"], 0);
+    assert_eq!(headers["location"], format!("{uploads}/{upload_id}"));
+    let (status, same, _) = send(&host.owner, "POST", &uploads, keyed, begin.as_bytes());
+    assert_eq!((status, &same["uploadId"]), (201, &json!(upload_id)));
+    let staged = format!("{uploads}/{upload_id}");
+    let range = format!(
+        "Content-Range: bytes 0-{}/{}\r\n",
+        bytes.len() - 1,
+        bytes.len()
+    );
+    let (status, progress, _) = send(&host.owner, "PUT", &staged, &range, bytes);
+    assert_eq!(status, 200, "{progress}");
+    assert_eq!(progress["received"], bytes.len());
+    let (status, progress, _) = send(&host.owner, "GET", &staged, "", b"");
+    assert_eq!((status, &progress["received"]), (200, &json!(bytes.len())));
+    let file = format!("{draft_path}/files?root=overrides&path=config%2Fwire.json");
+    let attach = json!({"uploadId": upload_id}).to_string();
+    let (status, problem, _) = send(&host.owner, "PUT", &file, "", attach.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let (status, draft, _) = send(&host.owner, "PUT", &file, &if_match(&r1), attach.as_bytes());
+    assert_eq!(status, 200, "{draft}");
+    let r2 = draft["revision"].as_str().unwrap().to_owned();
+    // The upload is used up by the write that consumed it.
+    let (status, problem, _) = send(&host.owner, "GET", &staged, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("upload_not_found"))
+    );
+    let (status, read, _) = send(&host.owner, "GET", &file, "", b"");
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["sha256"], sha);
+    assert_eq!(read["contentBase64"], STANDARD.encode(bytes));
+
+    // Plan an install of the draft; nothing changes yet.
+    let plans = format!("{base}/plans");
+    let body = json!({"source":"draft","revision":r2}).to_string();
+    for bad in [
+        &br#"{"source":"draft"}"#[..],
+        br#"{"source":"bogus"}"#,
+        br#"{"revision":"1"}"#,
+    ] {
+        let (status, problem, _) = send(&host.owner, "POST", &plans, "", bad);
+        assert_eq!(status, 400, "{problem} {}", String::from_utf8_lossy(bad));
+    }
+    let (status, plan, headers) = send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{plan}");
+    assert_eq!(plan["applicable"], true, "{plan}");
+    assert_eq!(plan["source"]["source"], "draft", "{plan}");
+    assert_eq!(plan["runtime"]["software"], "vanilla", "{plan}");
+    // The review says what it touches: no software switch, no fresh world.
+    assert!(plan["changes"]["software"].is_null(), "{plan}");
+    assert_eq!(plan["changes"]["world"], "keep", "{plan}");
+    assert_eq!(plan["changes"]["worldsMovedAside"], json!([]), "{plan}");
+    assert_eq!(
+        plan["changes"]["files"][0]["path"], "config/wire.json",
+        "{plan}"
+    );
+    assert_eq!(plan["changes"]["files"][0]["operation"], "added", "{plan}");
+    assert_eq!(plan["choicesRequired"], json!([]), "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{digest}\""));
+    assert!(
+        !plan.to_string().to_lowercase().contains("confirmation"),
+        "{plan}"
+    );
+    assert!(plan["expiresAt"].as_i64().is_some(), "{plan}");
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let matching = if_match(&digest);
+
+    let before = audited("pack.install");
+    let (status, problem, _) = send(&host.owner, "POST", &apply, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let (status, problem, _) = send(&host.owner, "POST", &apply, &if_match(&"0".repeat(64)), b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(audited("pack.install"), before + 2);
+    let (status, _, headers) = send(&host.owner, "GET", &apply, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("POST"))
+    );
+    let unknown = format!("{plans}/{}/apply", Uuid::new_v4());
+    let (status, problem, _) = send(&host.owner, "POST", &unknown, &matching, b"");
+    assert_eq!((status, &problem["code"]), (404, &json!("plan_not_found")));
+    let (status, _, _) = send(
+        &host.owner,
+        "POST",
+        &apply,
+        &matching,
+        br#"{"confirm":true}"#,
+    );
+    assert_eq!(status, 400);
+
+    // A stranger has no such server; a viewer may not change the pack.
+    let (status, problem, _) = send(&host.stranger, "POST", &apply, &matching, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("server_not_found"))
+    );
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            stranger,
+            Some(HostServerRole::Viewer),
+            revision,
+        )
+        .unwrap();
+    for (method, path, headers, body) in [
+        ("GET", draft_path.as_str(), "", &b""[..]),
+        (
+            "PATCH",
+            draft_path.as_str(),
+            if_match(&r2).as_str(),
+            &rename[..],
+        ),
+        ("POST", plans.as_str(), "", body.as_bytes()),
+        ("POST", apply.as_str(), matching.as_str(), b""),
+    ] {
+        let (status, problem, _) = send(&host.stranger, method, path, headers, body);
+        assert_eq!(
+            (status, &problem["code"]),
+            (403, &json!("management_forbidden")),
+            "{method} {path}"
+        );
+    }
+
+    // A second plan made now, then the reviewed plan runs once.
+    let (status, second, _) = send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{second}");
+    let (status, op, headers) = send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!(status, 202, "{op}");
+    let op_id = op["operationId"].as_str().unwrap().to_owned();
+    assert!(op_id.starts_with("software-"), "{op}");
+    assert_eq!(op["kind"], "software.apply");
+    assert_eq!(
+        headers["location"],
+        format!("/v1/servers/{server}/operations/{op_id}")
+    );
+    let (status, again, _) = send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!((status, &again["operationId"]), (202, &json!(op_id)));
+    let operation = format!("/v1/servers/{server}/operations/{op_id}");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let (status, value, _) = send(&host.owner, "GET", &operation, "", b"");
+        assert_eq!(status, 200, "{value}");
+        if !matches!(value["state"].as_str(), Some("queued" | "running")) {
+            break value;
+        }
+        assert!(std::time::Instant::now() < until, "{value}");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["kind"], "software.apply");
+    let game = host
+        .router
+        .imports()
+        .unwrap()
+        .servers_root()
+        .join(&server)
+        .join("game");
+    assert_eq!(
+        std::fs::read(game.join("config").join("wire.json")).unwrap(),
+        bytes
+    );
+    // The plan made before the install no longer matches the server.
+    let second_apply = format!("{plans}/{}/apply", second["planId"].as_str().unwrap());
+    let (status, outcome, _) = send(
+        &host.owner,
+        "POST",
+        &second_apply,
+        &if_match(second["digest"].as_str().unwrap()),
+        b"",
+    );
+    assert_eq!((status, &outcome["code"]), (412, &json!("plan_stale")));
+
+    // Publish the reviewed draft.
+    let (status, preview, _) = send(
+        &host.owner,
+        "POST",
+        &format!("{base}/preview"),
+        "",
+        json!({"draftRevision": r2}).to_string().as_bytes(),
+    );
+    assert_eq!(status, 200, "{preview}");
+    let publish = json!({
+        "draftRevision": r2,
+        "reviewSha256": preview["reviewSha256"],
+        "requiredUpdate": false,
+    })
+    .to_string();
+    let releases = format!("{base}/releases");
+    let (status, problem, _) = send(&host.owner, "POST", &releases, "", publish.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let published_before = audited("pack.publish");
+    let (status, release, _) = send(
+        &host.owner,
+        "POST",
+        &releases,
+        &if_match("0"),
+        publish.as_bytes(),
+    );
+    assert_eq!(status, 201, "{release}");
+    assert_eq!(release["release"], "1", "{release}");
+    assert_eq!(audited("pack.publish"), published_before + 1);
+    let (status, history, _) = send(&host.owner, "GET", &releases, "", b"");
+    assert_eq!(status, 200, "{history}");
+    assert!(
+        history["items"].as_array().is_some_and(|i| !i.is_empty()),
+        "{history}"
+    );
+    let (status, summary, headers) = send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200);
+    assert_eq!(
+        (&summary["status"], &summary["release"]),
+        (&json!("published"), &json!("1")),
+        "{summary}"
+    );
+    // The client pack is off, so players are offered nothing yet.
+    assert!(summary["offeredRelease"].is_null(), "{summary}");
+    // The summary changed, so its old ETag no longer matches.
+    let minimum = br#"{"minimumRelease":"1"}"#;
+    let (status, problem, _) = send(
+        &host.owner,
+        "PATCH",
+        &base,
+        &if_match(&summary_tag),
+        minimum,
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    let tag = headers["etag"]
+        .to_str()
+        .unwrap()
+        .trim_matches('"')
+        .to_owned();
+    let (status, summary, _) = send(&host.owner, "PATCH", &base, &if_match(&tag), minimum);
+    assert_eq!(status, 200, "{summary}");
+    assert_eq!(summary["minimumRelease"], "1", "{summary}");
+}

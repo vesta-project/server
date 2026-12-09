@@ -267,10 +267,11 @@ There is no folder download (`files/archive`): the old API has none.
 
 ### Uploads
 
-One mechanism stages large bodies in a Host-private file. Today it
-serves file writes. Its limits are those of the old file uploads: 1 MiB
-chunks, 256 MiB per file, the per-device, global and staged-byte
-reservations, and a fixed expiry that chunks do not extend.
+One mechanism stages large bodies in a Host-private file. It serves file
+writes (`purpose: "file"`, below) and the pack draft (`packDraftFile` and
+`packArchive`, see Pack uploads). File uploads keep the limits of the old
+file uploads: 1 MiB chunks, 256 MiB per file, the per-device, global and
+staged-byte reservations, and a fixed expiry that chunks do not extend.
 
 - `POST uploads` `{purpose:"file", path, size, sha256, expectedSha256?}`
   reserves an upload for the file it will write. Without `expectedSha256`
@@ -290,12 +291,9 @@ reservations, and a fixed expiry that chunks do not extend.
 - Uploads belong to the caller's device. Another caller's id is
   `404 upload_not_found`.
 
-Later slices move the other upload paths onto this one. They add a
-`purpose` and keep their own staging and checks behind it:
+Later slices move the remaining upload paths onto this one. Each adds a
+`purpose` and keeps its own staging and checks behind it:
 
-- `packDraftFile` for `pack/draft/uploads/{begin,chunk,finish,cancel}`:
-  `POST uploads` carries the draft path; the pack draft file write takes
-  `uploadId`.
 - `resourcePack` for `resource-packs/uploads/*`: the build request takes
   `uploadId`.
 - `serverCreate` on `POST /v1/host/uploads` (before a server exists),
@@ -303,9 +301,10 @@ Later slices move the other upload paths onto this one. They add a
   2 GiB, owner only). Chunks keep that cap and stream to the same private
   file. `POST /v1/servers` with `source: upload` takes `uploadId`.
 
-`POST uploads` dispatches on `purpose` to that consumer's reservation,
-`PUT` and `DELETE` to its chunk and cancel, and the consumer's commit
-names `uploadId`. The wire shape above does not change.
+`POST uploads` dispatches on `purpose` to that consumer's reservation, and
+`PUT`, `GET` and `DELETE` dispatch on the id to its chunk, status and
+cancel. The consumer's commit names `uploadId`. The pack draft does this
+already (`pack-` ids); the wire shape above does not change.
 
 ## Server backups
 
@@ -541,6 +540,219 @@ The old routes map as follows: `software/plan` + `software/apply` →
 `software/jobs` → `operations?kind=software`. The old `apply`, `rollback`
 and `custom-jar/apply` are now audited too (`software.apply`,
 `software.rollback`, `software.custom_jar`).
+
+## Server pack
+
+The Host advertises `server-pack-v1` in `GET /v1/host`. The routes live
+under `/v1/servers/{id}/pack`. The old `manage/pack*` routes and their
+confirmation tokens stay until older launchers are retired. The public pack
+paths are unchanged: `/v1/servers/{id}/resource-packs/*`,
+`POST /v1/servers/{id}/pack/ticket` and the ticketed
+`GET /v1/servers/{id}/pack/artifact`.
+
+Capabilities are the old ones. The summary needs `status.view`, and its
+`clientMode` member also needs `pack.edit` (null without it). Every draft,
+link, plan and upload route needs `pack.edit`. A preview also needs
+`pack.build`, a publish needs `pack.build` and `pack.publish`, and
+`minimumRelease` needs `pack.force_update`. Installing needs the owner or
+admin role, or `content.install`. A missing capability is
+`403 management_forbidden`. Every change is refused with
+`409 host_update_preparing` while an update prepares. Plans, applies and
+`DELETE pack/link` need the server stopped
+(`409 modpack_requires_stopped`).
+
+Revisions and releases are decimal strings.
+
+### Summary
+
+- `GET pack` returns `{status, release, minimumRelease, offeredRelease,
+  clientMode}` with a strong `ETag`. `release` is the latest published
+  release (`"0"` before the first), `status` is `published` or
+  `unpublished`, and `offeredRelease` is the release players are offered
+  now (null when the client pack is off).
+- `PATCH pack` with `If-Match: "<ETag>"` and exactly one member:
+  `{clientMode: {mode, requireUpdate, allowCustomContent}}` or
+  `{minimumRelease}`. Returns the summary. Each member is a separate write,
+  so send one per request.
+
+### Draft
+
+The draft's `revision` is its validator. Every change takes
+`If-Match: "<revision>"`. Without it the answer is `428 precondition_required`;
+with another revision it is `412 precondition_failed`. Draft writes answer
+the new draft `{revision, manifest}` with `ETag: "<revision>"`. The same
+request sent again with the same `If-Match` returns the first result, so a
+lost reply can be retried; a different change against an old revision is
+`412`.
+
+- `GET pack/draft` returns the workspace: `{draft, clientPack,
+  serverModpack, installProgress, installJob, publishedRevision, ...}`.
+- `PATCH pack/draft` replaces the named manifest members: `name`,
+  `summary`, `icon` (null clears it), `displayVersion`, `minecraftVersion`,
+  `loader`, `loaderVersion`, `entries`, `overrideFiles`, `modpackLink`.
+  Any other member is `400`.
+- `GET pack/draft/files?root=&path=` returns `{revision, sha256,
+  contentBase64}`. `root` is `overrides`, `client-overrides` or
+  `server-overrides`.
+- `PUT pack/draft/files?root=&path=` takes exactly one of these:
+  `{contentBase64}` (small files), `{uploadId}` (a complete
+  `packDraftFile` upload), `{sha256}` (bytes already in the draft),
+  `{type:"folder"}`, or `{from}` (move the file at `from` here).
+- `DELETE pack/draft/files?root=&path=` moves the file to the draft's trash.
+- `GET pack/draft/icon` returns `{mimeType, contentBase64}`, or
+  `404 pack_icon_not_found`. `PUT pack/draft/icon` takes `{contentBase64}`
+  or `{uploadId}`.
+- `POST pack/draft/imports` adds content to the draft. Its body is
+  `{source, ...}`:
+  - `provider`: `{provider, projectId, versionId}`
+  - `published`: `{expectedPublishedRevision}`, the published release
+  - `unlink`: `{choice}` (`keep_everything`, `keep_resources` or
+    `remove_everything`): the draft stops following its client modpack
+  - `upload`: `{uploadId}`, a complete `packArchive` upload
+  - `content`: one provider project (`ProviderAdd`, as the old `draft/add`)
+  - `entries`: entries (`DraftAdd`, as the old `draft/add`)
+
+### Releases
+
+- `POST pack/preview` with `{draftRevision, resolvedEntries?}` returns the
+  review `{reviewSha256, valid, issues, diff, suggestions, ...}`. Nothing
+  changes.
+- `POST pack/releases` with `If-Match: "<release>"` (the summary's
+  `release`) and `{draftRevision, resolvedEntries?, reviewSha256,
+  requiredUpdate, acknowledgeLowerVersion?}` publishes the reviewed draft.
+  It returns `201 {release, minimumRelease}`. Publishing is synchronous and
+  is audited as `pack.publish`.
+- `POST pack/releases/provider` works the same way, with `{draftRevision,
+  provider, projectId, versionId, requiredUpdate,
+  acknowledgeLowerVersion}`. It publishes a pointer to a provider's pack
+  and is also audited as `pack.publish`.
+- `GET pack/releases` returns `{items, next}`.
+
+### Server modpack link
+
+- `GET pack/link` returns the modpack the server follows, or
+  `404 pack_link_not_found`.
+- `GET pack/link/updates` asks the provider whether a newer version exists.
+- `DELETE pack/link?removeOwnedFiles=true|false` stops following the
+  modpack. Returns `{state, pendingIds}`. With `true`, the files the modpack
+  installed are removed when the server next restarts. Audited as
+  `pack.unlink`.
+
+There is no `PUT pack/link`. A server starts following a modpack when an
+install plan from that modpack is applied.
+
+### Install: POST pack/plans, then POST pack/plans/{planId}/apply
+
+`POST pack/plans` with `{source, ..., analyze?}` plans an install. Nothing
+on the server changes. `source` is one of:
+
+- `provider`: `{provider, projectId, versionId}`
+- `draft`: `{revision}`
+- `published`: `{revision}`
+- `upload`: `{uploadId}`, a complete `packArchive` upload
+
+`analyze: true` reads a provider pack's files now. Without it, a provider
+plan is `deferred`: its files are read when it is applied.
+
+Returns `201` with `ETag: "<digest>"`:
+`{planId, digest, expiresAt, source, deferred, applicable, runtime,
+changes, choicesRequired, warnings, backupRecommended}`.
+
+- `runtime`: `{software, minecraftVersion, loaderVersion}` the pack needs.
+- `changes.software`: null, or `{from, to}` when applying switches the
+  server's software.
+- `changes.world`: what happens to the world:
+  - `keep`: the world is not touched.
+  - `write`: the pack writes files into the world.
+  - `replace`: the pack brings its own world. The world being played is
+    moved aside (`worldsMovedAside: [{folder, movedTo}]`), never deleted.
+  - `unknown`: a deferred plan; its files are not read yet.
+- `changes.files` lists each file as `{path, sha256, expectedSha256,
+  conflict, operation}`. `changes.removed` lists `{path, sha256}`.
+  `changes.skipped` lists paths left out.
+- `choicesRequired` lists the paths whose current file differs from the
+  pack's. The apply answers each with `keep` or `replace`.
+- `applicable: false` is shown for review. Applying it is
+  `409 pack_install_invalid`.
+- A plan lasts 15 minutes. Plans are kept in the server's memory (lost on
+  restart): at most 4 per caller and 32 in all.
+
+`POST pack/plans/{planId}/apply` takes `If-Match: "<digest>"` and an
+optional body `{choices: [{path, choice}]}`. There is no confirmation token
+and nothing to acknowledge: the reviewed plan is the confirmation, and the
+digest covers its warnings and any software switch.
+
+- No `If-Match` is `428 precondition_required`. Another digest is
+  `412 precondition_failed`.
+- If the server changed since planning, the answer is `412 plan_stale`.
+  That covers another install, a different link, Minecraft version or
+  software, or files that moved under the plan. Make a new plan.
+- For 30 minutes after a plan expires, applying it is `410 plan_expired`.
+  After that, and for an unknown plan or another caller's or device's, it
+  is `404 plan_not_found`.
+- Every apply call is audited as `pack.install` before it runs, even when
+  it is refused.
+
+Returns `202` with the operation and `Location`. Applying the same plan
+again returns the same operation. An install is a software job, so its
+operation is `software-<jobId>` of kind `software.apply` (see Software
+operations). It never starts or stops Minecraft.
+
+### Suggestions and archives
+
+- `GET pack/suggestions` lists content on the server that the draft could
+  include. It asks providers, so it can be slow.
+- `POST uploads/{uploadId}/inspect` describes a complete `packArchive`
+  upload, as the old `pack/archive/inspect` did. Nothing changes.
+
+### Pack uploads
+
+`POST uploads` with `{purpose: "packDraftFile" | "packArchive", size,
+sha256}` and `Idempotency-Key` reserves a pack upload. It returns
+`201 {uploadId, purpose, size, received, sha256, chunkSize, expiresAt:
+null}`. Pack upload ids start with `pack-`. `PUT`, `GET` and `DELETE
+uploads/{uploadId}` work as they do for files, with 512 KiB chunks.
+Chunks must arrive in order: an offset other than `received` is
+`409 upload_offset_conflict`. A draft file is at most 16 MiB.
+
+The upload is used by the request that names its `uploadId`. A
+`packDraftFile` upload becomes a draft blob when a draft file or icon write
+consumes it, and its id is then gone. A `packArchive` upload stays for
+imports, inspection and install plans. Naming an upload of the wrong
+purpose is `409 upload_mismatch`. Naming an incomplete one is
+`409 upload_incomplete`.
+
+### Old routes
+
+| old `manage/` route | v1 |
+|---|---|
+| `GET pack` | `GET pack` |
+| `pack/client-mode` | `PATCH pack {clientMode}` |
+| `pack/minimum` | `PATCH pack {minimumRelease}` |
+| `GET pack/draft` | `GET pack/draft` |
+| `POST pack/draft` | `PATCH pack/draft` |
+| `pack/draft/add` | `POST pack/draft/imports {source:"entries"}` (entries) or `{source:"content"}` (a provider project) |
+| `pack/draft/import` | `POST pack/draft/imports {source:"provider"\|"published"\|"unlink"\|"upload"}` |
+| `pack/draft/delete` | `PATCH pack/draft {entries:[], minecraftVersion, loader:"none", loaderVersion:null}` |
+| `pack/draft/icon` | `GET`/`PUT pack/draft/icon` |
+| `pack/draft/upload` | `PUT pack/draft/files {contentBase64}` |
+| `pack/draft/uploads/{begin,chunk,finish,cancel}` | `POST`/`PUT`/`DELETE uploads` with a pack `purpose` |
+| `pack/files/read` | `GET pack/draft/files` |
+| `pack/files/mutate` | `PUT`/`DELETE pack/draft/files` |
+| `pack/preview` | `POST pack/preview` |
+| `pack/publish` | `POST pack/releases` |
+| `pack/provider/publish` | `POST pack/releases/provider` |
+| `pack/history` | `GET pack/releases` |
+| `pack/server-link` | `GET pack/link` |
+| `pack/server-link/update` | `GET pack/link/updates` |
+| `pack/server-link/unlink` | `DELETE pack/link` |
+| `pack/install/plan` + `pack/install/apply` | `POST pack/plans` + `POST pack/plans/{planId}/apply` |
+| `pack/suggestions` | `GET pack/suggestions` |
+| `pack/archive/inspect` | `POST uploads/{uploadId}/inspect` |
+
+The old `pack/install/apply`, `pack/publish`, `pack/provider/publish` and
+`pack/server-link/unlink` are now audited too (`pack.install`,
+`pack.publish`, `pack.unlink`).
 
 ## Removed servers
 

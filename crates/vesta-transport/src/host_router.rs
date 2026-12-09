@@ -1441,6 +1441,7 @@ impl Application {
             | Handler::ServerBackups
             | Handler::ServerWorlds
             | Handler::ServerSoftware
+            | Handler::ServerPack
             | Handler::Worker => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
@@ -1491,6 +1492,7 @@ impl Application {
                     "server-backups-v1",
                     "server-worlds-v1",
                     "server-software-v1",
+                    "server-pack-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1770,6 +1772,28 @@ impl Application {
             return crate::manage::software_v1::dispatch(
                 &host,
                 crate::manage::software_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerPack {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            // An install runs on the host transport runtime, as the
+            // forwarded worker routes arrange (`worker.rs`).
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                host.sftp().set_owner_runtime(runtime);
+            }
+            return crate::manage::pack_v1::dispatch(
+                &host,
+                crate::manage::pack_v1::Request {
                     server: id,
                     method,
                     path: suffix,

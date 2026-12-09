@@ -1058,6 +1058,26 @@ impl Call<'_> {
         if self.request.query.is_some() || !self.no_conditions() {
             return invalid();
         }
+        // Pack purposes stage into the pack draft's own uploads.
+        if self.request.body.len() <= MAX_JSON_BYTES
+            && decode::<Value>(self.request.body).is_some_and(|v| {
+                v["purpose"]
+                    .as_str()
+                    .is_some_and(|p| super::pack_v1::PURPOSES.contains(&p))
+            })
+        {
+            let key = match self.key("upload") {
+                Ok(key) => key,
+                Err(reply) => return reply,
+            };
+            return super::pack_v1::begin_upload(
+                self.host,
+                self.subject,
+                self.request.server,
+                &key,
+                self.request.body,
+            );
+        }
         let input = match self.json::<Begin>() {
             Ok(input) => input,
             Err(reply) => return reply,
@@ -1122,6 +1142,9 @@ impl Call<'_> {
         if self.request.query.is_some() || !self.no_conditions() || !self.request.body.is_empty() {
             return invalid();
         }
+        if id.starts_with(super::pack_v1::UPLOAD_PREFIX) {
+            return super::pack_v1::upload_status(self.host, self.subject, id);
+        }
         if let Err(reply) = self.surface(&[Capability::FilesCreate, Capability::FilesOverwrite]) {
             return reply;
         }
@@ -1154,6 +1177,15 @@ impl Call<'_> {
         }
         if end - start + 1 != self.request.body.len() as u64 {
             return error(StatusCode::BAD_REQUEST, "content_range_invalid");
+        }
+        if id.starts_with(super::pack_v1::UPLOAD_PREFIX) {
+            return super::pack_v1::append(
+                self.host,
+                self.subject,
+                id,
+                (start, total),
+                self.request.body,
+            );
         }
         if let Err(reply) = self.surface(&[Capability::FilesCreate, Capability::FilesOverwrite]) {
             return reply;
@@ -1196,6 +1228,9 @@ impl Call<'_> {
     fn cancel_upload(&self, id: &str) -> Reply {
         if self.request.query.is_some() || !self.no_conditions() || !self.request.body.is_empty() {
             return invalid();
+        }
+        if id.starts_with(super::pack_v1::UPLOAD_PREFIX) {
+            return super::pack_v1::cancel_upload(self.host, self.subject, id);
         }
         if let Err(reply) = self.surface(&[Capability::FilesCreate, Capability::FilesOverwrite]) {
             return reply;

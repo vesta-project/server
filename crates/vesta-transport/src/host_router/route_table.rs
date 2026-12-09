@@ -110,6 +110,8 @@ pub(super) enum Handler {
     ServerWorlds,
     /// Software, its releases, and plan-then-apply changes (`server-software-v1`).
     ServerSoftware,
+    /// The client pack: draft, releases, server link, install plans (`server-pack-v1`).
+    ServerPack,
     RemovedServers,
     RemoveServer,
     /// `DELETE /v1/servers/{id}`: always soft (`removed-servers-v1`).
@@ -196,6 +198,7 @@ impl Route {
                 | Handler::ServerBackups
                 | Handler::ServerWorlds
                 | Handler::ServerSoftware
+                | Handler::ServerPack
                 | Handler::RemoveServerV1
                 | Handler::RemovedServersV1
                 | Handler::StoragePlans
@@ -318,6 +321,22 @@ const fn files_write(
         query,
         destructive,
         ..row(verb, path, Handler::ServerFiles)
+    }
+}
+
+/// Native pack change: refused while an update prepares, as the old
+/// `manage/pack` routes are.
+const fn pack_write(
+    verb: Verb,
+    path: &'static str,
+    query: bool,
+    destructive: Option<&'static str>,
+) -> Route {
+    Route {
+        fence: Fence::Preparing,
+        query,
+        destructive,
+        ..row(verb, path, Handler::ServerPack)
     }
 }
 
@@ -708,6 +727,143 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/servers/{id}/uploads/{id}",
         H::NativeMethod("GET, PUT, DELETE"),
     ),
+    // The client pack. Every change is refused while an update prepares, as
+    // the old `manage/pack` routes are. Reads that only touch the Host's
+    // state run in the read pool; reads that ask a provider (link updates,
+    // suggestions) run in the default pool. Publishing a release, applying
+    // an install (it overwrites the server's files) and leaving a modpack
+    // (it can remove the files the modpack installed) are audited.
+    v1_read("/v1/servers/{id}/pack", H::ServerPack, false, true),
+    pack_write(V::Patch, "/v1/servers/{id}/pack", false, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    v1_read("/v1/servers/{id}/pack/draft", H::ServerPack, false, false),
+    pack_write(V::Patch, "/v1/servers/{id}/pack/draft", false, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/draft",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/pack/draft/files",
+        H::ServerPack,
+        true,
+        false,
+    ),
+    pack_write(V::Put, "/v1/servers/{id}/pack/draft/files", true, None),
+    pack_write(V::Delete, "/v1/servers/{id}/pack/draft/files", true, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/draft/files",
+        H::NativeMethod("GET, PUT, DELETE"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/pack/draft/icon",
+        H::ServerPack,
+        false,
+        false,
+    ),
+    pack_write(V::Put, "/v1/servers/{id}/pack/draft/icon", false, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/draft/icon",
+        H::NativeMethod("GET, PUT"),
+    ),
+    pack_write(V::Post, "/v1/servers/{id}/pack/draft/imports", false, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/draft/imports",
+        H::NativeMethod("POST"),
+    ),
+    pack_write(V::Post, "/v1/servers/{id}/pack/preview", false, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/preview",
+        H::NativeMethod("POST"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/pack/releases",
+        H::ServerPack,
+        false,
+        false,
+    ),
+    pack_write(
+        V::Post,
+        "/v1/servers/{id}/pack/releases",
+        false,
+        Some("pack.publish"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/releases",
+        H::NativeMethod("GET, POST"),
+    ),
+    pack_write(
+        V::Post,
+        "/v1/servers/{id}/pack/releases/provider",
+        false,
+        Some("pack.publish"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/releases/provider",
+        H::NativeMethod("POST"),
+    ),
+    v1_read("/v1/servers/{id}/pack/link", H::ServerPack, false, false),
+    pack_write(
+        V::Delete,
+        "/v1/servers/{id}/pack/link",
+        true,
+        Some("pack.unlink"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/link",
+        H::NativeMethod("GET, DELETE"),
+    ),
+    row(V::Get, "/v1/servers/{id}/pack/link/updates", H::ServerPack),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/link/updates",
+        H::NativeMethod("GET"),
+    ),
+    pack_write(V::Post, "/v1/servers/{id}/pack/plans", false, None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/plans",
+        H::NativeMethod("POST"),
+    ),
+    pack_write(
+        V::Post,
+        "/v1/servers/{id}/pack/plans/{id}/apply",
+        false,
+        Some("pack.install"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/plans/{id}/apply",
+        H::NativeMethod("POST"),
+    ),
+    row(V::Get, "/v1/servers/{id}/pack/suggestions", H::ServerPack),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/suggestions",
+        H::NativeMethod("GET"),
+    ),
+    pack_write(
+        V::Post,
+        "/v1/servers/{id}/uploads/{id}/inspect",
+        false,
+        None,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/uploads/{id}/inspect",
+        H::NativeMethod("POST"),
+    ),
     // Removed servers. Listing and purging need `host.servers.purge` (owners
     // hold it); restoring stays with owners, since removal drops the server's
     // memberships. A purge names one removal with `If-Match` and is audited.
@@ -878,6 +1034,40 @@ pub(super) static ROUTES: &[Route] = &[
         ..server(
             V::Post,
             "/v1/servers/{id}/manage/software/custom-jar/apply",
+            H::Worker,
+        )
+    },
+    // The old pack changes that overwrite the server's files or publish a
+    // release: audited like their v1 routes.
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("pack.install"),
+        ..server(
+            V::Post,
+            "/v1/servers/{id}/manage/pack/install/apply",
+            H::Worker,
+        )
+    },
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("pack.publish"),
+        ..server(V::Post, "/v1/servers/{id}/manage/pack/publish", H::Worker)
+    },
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("pack.publish"),
+        ..server(
+            V::Post,
+            "/v1/servers/{id}/manage/pack/provider/publish",
+            H::Worker,
+        )
+    },
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("pack.unlink"),
+        ..server(
+            V::Post,
+            "/v1/servers/{id}/manage/pack/server-link/unlink",
             H::Worker,
         )
     },
@@ -1635,5 +1825,161 @@ mod tests {
         }
         let old = lookup(&Method::GET, &format!("{server}/manage/software"));
         assert_eq!((old.handler, old.destructive), (Handler::Worker, None));
+    }
+
+    #[test]
+    fn native_pack_rows_carry_pool_fence_and_audit() {
+        let server = "/v1/servers/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let plan = "5d0f7a3e-2c1b-4f8a-9e6d-1a2b3c4d5e6f";
+        let upload = "pack-0123456789abcdef0123456789abcdef";
+        let read = |path: &str, etag: bool, query: bool| {
+            (
+                Method::GET,
+                path.to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                etag,
+                query,
+                None,
+            )
+        };
+        let write = |method: Method, path: &str, query: bool, audit: Option<&'static str>| {
+            (
+                method,
+                path.to_owned(),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                query,
+                audit,
+            )
+        };
+        for (method, path, pool, fence, etag, query, destructive) in [
+            read("pack", true, false),
+            write(Method::PATCH, "pack", false, None),
+            read("pack/draft", false, false),
+            write(Method::PATCH, "pack/draft", false, None),
+            read("pack/draft/files", false, true),
+            write(Method::PUT, "pack/draft/files", true, None),
+            write(Method::DELETE, "pack/draft/files", true, None),
+            read("pack/draft/icon", false, false),
+            write(Method::PUT, "pack/draft/icon", false, None),
+            write(Method::POST, "pack/draft/imports", false, None),
+            write(Method::POST, "pack/preview", false, None),
+            read("pack/releases", false, false),
+            write(Method::POST, "pack/releases", false, Some("pack.publish")),
+            write(
+                Method::POST,
+                "pack/releases/provider",
+                false,
+                Some("pack.publish"),
+            ),
+            read("pack/link", false, false),
+            write(Method::DELETE, "pack/link", true, Some("pack.unlink")),
+            (
+                Method::GET,
+                "pack/link/updates".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            write(Method::POST, "pack/plans", false, None),
+            write(
+                Method::POST,
+                &format!("pack/plans/{plan}/apply"),
+                false,
+                Some("pack.install"),
+            ),
+            (
+                Method::GET,
+                "pack/suggestions".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            write(
+                Method::POST,
+                &format!("uploads/{upload}/inspect"),
+                false,
+                None,
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(route.handler, Handler::ServerPack, "{method} {path}");
+            assert!(route.native() && route.server() && route.auth == Auth::Session);
+            assert_eq!(
+                route.scope,
+                Scope::Handler,
+                "the worker checks capabilities"
+            );
+            assert_eq!(
+                (
+                    route.pool,
+                    route.fence,
+                    route.etag,
+                    route.query,
+                    route.destructive
+                ),
+                (pool, fence, etag, query, destructive),
+                "{method} {path}"
+            );
+            assert_eq!(route.destructive_for(b"{}"), destructive);
+        }
+        for (method, path, allow) in [
+            (Method::POST, "pack".to_owned(), "GET, PATCH"),
+            (Method::PUT, "pack/draft".to_owned(), "GET, PATCH"),
+            (
+                Method::POST,
+                "pack/draft/files".to_owned(),
+                "GET, PUT, DELETE",
+            ),
+            (Method::DELETE, "pack/draft/icon".to_owned(), "GET, PUT"),
+            (Method::GET, "pack/draft/imports".to_owned(), "POST"),
+            (Method::GET, "pack/preview".to_owned(), "POST"),
+            (Method::DELETE, "pack/releases".to_owned(), "GET, POST"),
+            (Method::GET, "pack/releases/provider".to_owned(), "POST"),
+            (Method::PUT, "pack/link".to_owned(), "GET, DELETE"),
+            (Method::POST, "pack/link/updates".to_owned(), "GET"),
+            (Method::GET, "pack/plans".to_owned(), "POST"),
+            (Method::GET, format!("pack/plans/{plan}/apply"), "POST"),
+            (Method::POST, "pack/suggestions".to_owned(), "GET"),
+            (Method::GET, format!("uploads/{upload}/inspect"), "POST"),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                route.handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+        }
+        // The pack ticket and artifact paths are unchanged.
+        assert_eq!(
+            lookup(&Method::POST, &format!("{server}/pack/ticket")).handler,
+            Handler::PackTicket
+        );
+        let artifact = lookup(&Method::GET, &format!("{server}/pack/artifact"));
+        assert!(artifact.handler == Handler::Worker && artifact.ticket);
+        // Old routes keep working, fenced as before; the ones that overwrite
+        // the server's files or publish are now audited too.
+        for (path, destructive) in [
+            ("manage/pack/install/apply", Some("pack.install")),
+            ("manage/pack/publish", Some("pack.publish")),
+            ("manage/pack/provider/publish", Some("pack.publish")),
+            ("manage/pack/server-link/unlink", Some("pack.unlink")),
+            ("manage/pack/install/plan", None),
+            ("manage/pack/draft", None),
+            ("manage/pack/minimum", None),
+        ] {
+            let route = lookup(&Method::POST, &format!("{server}/{path}"));
+            assert_eq!(
+                (route.handler, route.fence, route.destructive),
+                (Handler::Worker, Fence::Preparing, destructive),
+                "{path}"
+            );
+        }
     }
 }

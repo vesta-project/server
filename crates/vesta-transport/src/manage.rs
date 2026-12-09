@@ -35,6 +35,8 @@ pub(super) mod hosting;
 mod metrics;
 #[path = "manage_moderation.rs"]
 mod moderation;
+#[path = "manage_pack_v1.rs"]
+pub(super) mod pack_v1;
 #[path = "manage_pack_workspace.rs"]
 pub(super) mod pack_workspace;
 #[path = "manage_permissions.rs"]
