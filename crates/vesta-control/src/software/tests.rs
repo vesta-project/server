@@ -1441,3 +1441,57 @@ fn v1_custom_jar_from_a_path_or_an_upload_and_back_to_managed() {
     assert_eq!(job.kind, "restore_managed");
     assert!(h.status(&owner()).unwrap().current.custom_jar.is_none());
 }
+
+#[test]
+fn v1_java_selection_is_admitted_only_at_the_revision_read() {
+    let f = Fixture::new();
+    let service = f.open();
+    let h = service.handle();
+    let revision = h.status(&owner()).unwrap().revision;
+    let before = h.jobs(&owner()).unwrap().len();
+    let java = std::env::current_exe().unwrap();
+    assert!(matches!(
+        h.java_select_v1(
+            &owner(),
+            JavaTarget::Select(java.clone()),
+            revision + 1,
+            "v1-java-stale",
+        ),
+        Err(SoftwareError::RevisionConflict)
+    ));
+    assert_eq!(h.jobs(&owner()).unwrap().len(), before, "nothing admitted");
+    let job = h
+        .java_select_v1(
+            &owner(),
+            JavaTarget::Select(java.clone()),
+            revision,
+            "v1-java-current",
+        )
+        .unwrap();
+    // Sent again, the same job; a different revision under that key is a
+    // different request.
+    let again = h
+        .java_select_v1(
+            &owner(),
+            JavaTarget::Select(java.clone()),
+            revision,
+            "v1-java-current",
+        )
+        .unwrap();
+    assert_eq!(again.id, job.id);
+    assert!(matches!(
+        h.java_select_v1(
+            &owner(),
+            JavaTarget::Select(java),
+            revision + 1,
+            "v1-java-current",
+        ),
+        Err(SoftwareError::IdempotencyConflict)
+    ));
+    service.request_shutdown();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !service.is_shutdown_complete() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

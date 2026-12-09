@@ -102,8 +102,18 @@ async fn execute(inner: &Inner, work: &mut Work) -> Result<()> {
         )?;
         u64::try_from(expected).map_err(|_| SoftwareError::StateUnavailable)
     })?;
-    if let WorkKind::JavaDownload(config, major) = &work.kind {
-        crate::java::download(config, *major).await?;
+    let downloaded = if let WorkKind::JavaDownload(config, major, select) = &work.kind {
+        let runtime = crate::java::download(config, *major).await?;
+        select.then(|| std::path::PathBuf::from(runtime.path))
+    } else {
+        None
+    };
+    if let Some(path) = downloaded {
+        // Downloaded for a selection: continue as one, at the revision the
+        // job was admitted with.
+        work.kind = WorkKind::JavaSelect(path);
+    }
+    if let WorkKind::JavaDownload(..) = &work.kind {
         inner.db.write_with(|tx| -> Result<()> {
             let c = tx.connection();
             store::authorize(c, &inner.db, &work.actor)?;

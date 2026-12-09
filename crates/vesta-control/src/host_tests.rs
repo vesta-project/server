@@ -1253,6 +1253,47 @@ fn unfinished_properties_confirmation_is_invalidated_on_host_restart_without_eff
 }
 
 #[test]
+fn v1_properties_patch_applies_in_one_request_over_the_revision_read() {
+    let f = Fixture::new();
+    let initial = b"online-mode=true\nmotd=old\n";
+    std::fs::write(f.temp.path().join("game/server.properties"), initial).unwrap();
+    let host = f.open("minecraft").unwrap();
+    let owner = seed_owner(host.database());
+    let editor = crate::config::ServerPropertiesEditor::new(host.files());
+    let read = hex::encode(Sha256::digest(initial));
+    let change =
+        std::collections::BTreeMap::from([("online-mode".to_owned(), serde_json::json!(false))]);
+    assert!(matches!(
+        editor.patch_now(&owner, "v1-properties-stale1", change.clone(), "0".repeat(64)),
+        Err(crate::files::FileError::Conflict(Some(ref current))) if *current == read
+    ));
+    // A weakening change applies without a confirmation step.
+    editor
+        .patch_now(&owner, "v1-properties-key001", change.clone(), read.clone())
+        .unwrap();
+    let written = std::fs::read_to_string(f.temp.path().join("game/server.properties")).unwrap();
+    assert!(written.contains("online-mode=false"), "{written}");
+    assert!(written.contains("motd=old"), "{written}");
+    // Sent again, the first result stands and nothing changes.
+    editor
+        .patch_now(&owner, "v1-properties-key001", change.clone(), read.clone())
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.temp.path().join("game/server.properties")).unwrap(),
+        written
+    );
+    // A new request over the old revision is stale.
+    assert!(matches!(
+        editor.patch_now(&owner, "v1-properties-key002", change, read),
+        Err(crate::files::FileError::Conflict(Some(_)))
+    ));
+    assert!(matches!(
+        host.shutdown(Duration::from_secs(5)).unwrap(),
+        HostShutdown::Complete
+    ));
+}
+
+#[test]
 fn system_shutdown_retains_host_while_a_background_worker_has_not_returned() {
     let f = Fixture::new();
     let mut host = f.open("minecraft").unwrap();

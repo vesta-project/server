@@ -16,6 +16,7 @@ pub(crate) mod content;
 pub(crate) mod copied_export;
 mod custom_jar;
 mod eula;
+pub use eula::EULA_ABSENT;
 mod ignore;
 mod local_document;
 mod offline_whitelist;

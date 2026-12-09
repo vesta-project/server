@@ -472,6 +472,69 @@ impl<'a> ServerPropertiesEditor<'a> {
             .collect();
         Ok(json!({"values":values,"sha256":read.sha256()}))
     }
+    /// The v1 `PATCH properties`: one request guarded by the file's SHA-256.
+    /// Changes that weaken security (for example `online-mode=false`) apply
+    /// like any other: the launcher warns while editing, and the API does not
+    /// ask again. Validation, permissions, replay and the file journal are the
+    /// same as [`Self::patch`].
+    pub fn patch_now(
+        &self,
+        subject: &Subject,
+        key: &str,
+        changes: BTreeMap<String, Value>,
+        expected_sha256: String,
+    ) -> Result<Value, FileError> {
+        if changes.is_empty()
+            || changes.len() > 32
+            || expected_sha256.len() != 64
+            || !expected_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(FileError::InvalidPath);
+        }
+        let validated: BTreeMap<String, String> = changes
+            .iter()
+            .map(|(key, value)| validate(key, value).map(|value| (key.clone(), value)))
+            .collect::<Result<_, _>>()?;
+        self.files
+            .check_global_authority(subject, Capability::ConfigEdit)?;
+        let input = json!(["properties-v1", expected_sha256, changes]);
+        let files = self.files.for_properties(None);
+        files.execute_remote(
+            subject,
+            key,
+            input,
+            || {
+                Ok(vec![
+                    (Capability::ConfigEdit.id().into(), String::new()),
+                    (Capability::FilesRead.id().into(), "server.properties".into()),
+                    (
+                        Capability::FilesOverwrite.id().into(),
+                        "server.properties".into(),
+                    ),
+                ])
+            },
+            |files| {
+                let path = RelativePath::parse("server.properties")?;
+                let read = files.read(subject, &path, MAX_SERVER_PROPERTIES_BYTES)?;
+                if read.sha256() != expected_sha256 {
+                    return Err(FileError::Conflict(Some(read.sha256().into())));
+                }
+                let parsed = Document::parse(read.bytes())?;
+                let bytes = parsed.edited(&validated)?;
+                let change = files.write(
+                    subject,
+                    &path,
+                    &WritePrecondition::Matches(expected_sha256.clone()),
+                    &bytes,
+                )?;
+                Ok(
+                    json!({"outcome":"succeeded","sha256":change.sha256,"size":change.size.to_string(),"trash_id":change.trash,"restart_needed":true}),
+                )
+            },
+        )
+    }
     pub fn patch(
         &self,
         subject: &Subject,

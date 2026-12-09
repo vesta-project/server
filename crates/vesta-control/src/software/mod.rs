@@ -58,7 +58,15 @@ enum WorkKind {
     Apply(Box<InstallPlan>, Option<Approval>, Option<Box<PackWork>>),
     Rollback,
     JavaSelect(PathBuf),
-    JavaDownload(Box<crate::config::HostConfiguration>, u32),
+    /// Download a managed runtime; with `true`, then select it like `JavaSelect`.
+    JavaDownload(Box<crate::config::HostConfiguration>, u32, bool),
+}
+/// What a v1 Java selection asks for.
+pub enum JavaTarget {
+    /// A runtime already on the Host (from the inventory, or an allowed path).
+    Select(PathBuf),
+    /// A managed runtime of this major version, downloaded first.
+    DownloadAndSelect(Box<crate::config::HostConfiguration>, u32),
 }
 #[derive(Clone)]
 pub struct PackWork {
@@ -291,13 +299,58 @@ impl SoftwareHandle {
         download: Option<(crate::config::HostConfiguration, u32)>,
         key: &str,
     ) -> Result<Job> {
+        self.java_job_inner(subject, path, download, key, None, false)
+    }
+    /// The v1 `PUT java`: select a runtime, or download a managed one and
+    /// then select it, but only while the software is still at
+    /// `expected_revision` (checked in the admission transaction;
+    /// `RevisionConflict` otherwise). A selection runs at that revision too.
+    pub fn java_select_v1(
+        &self,
+        subject: &Subject,
+        target: JavaTarget,
+        expected_revision: u64,
+        key: &str,
+    ) -> Result<Job> {
+        match target {
+            JavaTarget::Select(path) => self.java_job_inner(
+                subject,
+                Some(path),
+                None,
+                key,
+                Some(expected_revision),
+                false,
+            ),
+            JavaTarget::DownloadAndSelect(config, major) => self.java_job_inner(
+                subject,
+                None,
+                Some((*config, major)),
+                key,
+                Some(expected_revision),
+                true,
+            ),
+        }
+    }
+    fn java_job_inner(
+        &self,
+        subject: &Subject,
+        path: Option<PathBuf>,
+        download: Option<(crate::config::HostConfiguration, u32)>,
+        key: &str,
+        expected_revision: Option<u64>,
+        select_after: bool,
+    ) -> Result<Job> {
         self.authorize(subject)?;
         valid_key(key)?;
-        let request_hash = hash(
-            serde_json::json!(["java", path, download.as_ref().map(|(_, m)| m)])
-                .to_string()
-                .as_bytes(),
-        );
+        let major = download.as_ref().map(|(_, m)| m);
+        // The old routes keep their request hash, so a request retried
+        // across an upgrade still finds its job.
+        let request = if expected_revision.is_none() && !select_after {
+            serde_json::json!(["java", path, major])
+        } else {
+            serde_json::json!(["java", path, major, expected_revision, select_after])
+        };
+        let request_hash = hash(request.to_string().as_bytes());
         let mut queue = self
             .inner
             .queue
@@ -315,6 +368,9 @@ impl SoftwareHandle {
             let state = store::state(c)?;
             if state.recovery {
                 return Err(SoftwareError::RecoveryRequired);
+            }
+            if expected_revision.is_some_and(|expected| expected != state.revision) {
+                return Err(SoftwareError::RevisionConflict);
             }
             Ok((
                 store::admit(
@@ -337,7 +393,7 @@ impl SoftwareHandle {
         if created {
             let kind = match (path, download) {
                 (Some(path), None) => WorkKind::JavaSelect(path),
-                (None, Some((c, m))) => WorkKind::JavaDownload(Box::new(c), m),
+                (None, Some((c, m))) => WorkKind::JavaDownload(Box::new(c), m, select_after),
                 _ => return Err(SoftwareError::InvalidRequest),
             };
             queue.work.push_back(Work {
