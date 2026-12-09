@@ -37,7 +37,7 @@ pub use cron::Cron;
 pub use inbox::{Notification, NotificationPage};
 pub use model::*;
 pub use receipt::{Mutation, MutationError, MutationOutcome};
-pub use service::{Automation, Run, RunStep, Workflow};
+pub use service::{Automation, Run, RunFilter, RunStep, Workflow};
 
 use crate::identity::PrincipalId;
 

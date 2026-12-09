@@ -59,6 +59,20 @@ pub struct RunStep {
     pub started_at: i64,
     pub finished_at: Option<i64>,
 }
+/// Which runs `runs_page_v1` reads.
+#[derive(Clone, Copy, Debug)]
+pub struct RunFilter<'a> {
+    pub workflow_id: Option<&'a str>,
+    /// Run states (`queued`, `running`, `suspended`, `succeeded`, `failed`,
+    /// `cancelled`).
+    pub states: &'a [&'a str],
+    /// Only runs that run as this principal.
+    pub principal: Option<&'a str>,
+    pub newest: bool,
+    /// The last run of the previous page: its start time and id.
+    pub after: Option<(i64, &'a str)>,
+    pub limit: usize,
+}
 pub(crate) fn invalid() -> ControlError {
     ControlError::rejected(IdentityErrorCode::InvalidRequest)
 }
@@ -537,6 +551,58 @@ impl Automation {
             self.authorize(c, subject, Capability::AutomationView)?;
             let mut q = c.prepare(&format!("SELECT {RUN_COLUMNS} FROM workflow_runs WHERE (? IS NULL OR workflow_id=?) AND (? IS NULL OR (started_at,id)<(SELECT started_at,id FROM workflow_runs WHERE id=? AND (? IS NULL OR workflow_id=?))) ORDER BY started_at DESC,id DESC LIMIT ?"))?;
             Ok(q.query_map(params![workflow_id,workflow_id,before,before,workflow_id,workflow_id,limit as i64],run_row)?.collect::<std::result::Result<_,_>>()?)
+        })
+    }
+    /// Runs for API v1's operations collection, in start order (then id),
+    /// with every filter applied before the limit.
+    pub fn runs_page_v1(&self, subject: &Subject, filter: RunFilter<'_>) -> Result<Vec<Run>> {
+        page(filter.limit)?;
+        if filter.workflow_id.is_some_and(|id| !valid_id(id))
+            || filter.after.is_some_and(|(_, id)| !valid_id(id))
+        {
+            return Err(invalid());
+        }
+        let states = filter
+            .states
+            .iter()
+            .filter(|s| {
+                matches!(
+                    **s,
+                    "queued" | "running" | "suspended" | "succeeded" | "failed" | "cancelled"
+                )
+            })
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>();
+        if states.is_empty() {
+            return Err(invalid());
+        }
+        let (order, compare) = if filter.newest {
+            ("DESC", "<")
+        } else {
+            ("ASC", ">")
+        };
+        let (after_time, after_id) = filter.after.unzip();
+        let sql = format!(
+            "SELECT {RUN_COLUMNS} FROM workflow_runs WHERE (?1 IS NULL OR workflow_id=?1) \
+             AND state IN ({}) AND (?2 IS NULL OR principal_id=?2) \
+             AND (?3 IS NULL OR (started_at,id) {compare} (?3,?4)) \
+             ORDER BY started_at {order},id {order} LIMIT ?5",
+            states.join(",")
+        );
+        self.read(|c| {
+            self.authorize(c, subject, Capability::AutomationView)?;
+            let mut q = c.prepare(&sql)?;
+            Ok(q.query_map(
+                params![
+                    filter.workflow_id,
+                    filter.principal,
+                    after_time,
+                    after_id,
+                    filter.limit as i64
+                ],
+                run_row,
+            )?
+            .collect::<std::result::Result<_, _>>()?)
         })
     }
     /// Step pages use a flattened index (`index * 6 + attempt`) as their cursor.

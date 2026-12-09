@@ -2058,6 +2058,259 @@ mod tests {
     }
 }
 
+/// One content change as API v1 shows it in the server's operations
+/// collection. Rows have no timestamps; `seq` is their admission order.
+#[derive(Clone, Debug)]
+pub struct ContentOperation {
+    pub seq: i64,
+    pub id: String,
+    pub principal: String,
+    pub device: String,
+    /// `install`, `update`, `remove`, `enable` or `disable`.
+    pub action: String,
+    pub kind: ContentKind,
+    pub path: String,
+    /// Where an enable or disable renames the file to.
+    pub target: Option<String>,
+    pub provider: Option<ContentProvider>,
+    /// `pending`, `applied` or `cancelled`.
+    pub state: String,
+    pub error: Option<String>,
+    /// The trash entry a removed or replaced file went to.
+    pub trash_id: Option<String>,
+    /// The retained folder of a removed datapack folder.
+    pub trash_path: Option<String>,
+}
+
+impl FileBrowser {
+    /// The SHA-256 of one content item as it is now: the file's bytes, or a
+    /// datapack folder's tree hash. Writes compare it with their precondition.
+    pub fn content_sha256(&self, subject: &Subject, path: &str) -> Result<String> {
+        let relative = RelativePath::parse(path)?;
+        self.db
+            .read_with(|tx| {
+                self.remote_authorize(
+                    tx.connection(),
+                    subject,
+                    &[(Capability::FilesRead.id().into(), path.to_owned())],
+                )
+            })
+            .map_err(FileError::from)?;
+        if self.root.resolve(Some(&relative))?.metadata.is_dir() {
+            return self.content_tree(subject, path).map(|(hash, _)| hash);
+        }
+        let mut stream = self.open_content_stream(subject, &relative)?;
+        if stream.size() > crate::content::MAX_CONTENT_FILE_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        let size = stream.size();
+        stream.snapshot_digest(0, size).map(hex::encode)
+    }
+
+    /// One inventory item in full: the summary listing's row with its hash,
+    /// declared metadata and verified provider. `None` when nothing (on disk
+    /// or waiting) has that path.
+    pub fn content_item(
+        &self,
+        subject: &Subject,
+        software: Option<String>,
+        minecraft_version: String,
+        world: &crate::world::WorldStatus,
+        path: &str,
+    ) -> Result<Option<(ContentEntry, ContentCapabilities)>> {
+        let inventory =
+            self.content_inventory_view(subject, software, minecraft_version, world, true)?;
+        let Some(mut item) = inventory.items.into_iter().find(|item| item.path == path) else {
+            return Ok(None);
+        };
+        let relative = RelativePath::parse(path)?;
+        if self.root.resolve(Some(&relative)).is_ok() {
+            item.sha256 = self.content_sha256(subject, path).ok();
+            if is_jar(path) {
+                item.declared = self.content_metadata(subject, &relative).ok().flatten();
+            }
+            if let Some(hash) = &item.sha256
+                && let Some(provider) = self.content_provider(path, hash)?
+            {
+                item.provider = Some(provider);
+                item.display_provider = None;
+            }
+        }
+        Ok(Some((item, inventory.capabilities)))
+    }
+
+    /// Content changes (not pack installs) in admission order, after `after`
+    /// (a `seq`), for API v1's operations collection. Needs `content.install`.
+    pub fn content_operations(
+        &self,
+        subject: &Subject,
+        filter: ContentOperationFilter<'_>,
+    ) -> Result<Vec<ContentOperation>> {
+        self.check_global_authority(subject, Capability::ContentInstall)?;
+        let states = filter
+            .states
+            .iter()
+            .filter(|s| matches!(**s, "pending" | "applied" | "cancelled"))
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>();
+        if states.is_empty() || filter.limit == 0 || filter.limit > 1000 {
+            return Err(FileError::InvalidLimit);
+        }
+        let actions = filter
+            .actions
+            .iter()
+            .filter(|a| matches!(**a, "install" | "update" | "remove" | "enable" | "disable"))
+            .map(|a| format!("'{a}'"))
+            .collect::<Vec<_>>();
+        if actions.len() != filter.actions.len() {
+            return Err(FileError::InvalidLimit);
+        }
+        let actions = if actions.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "AND json_extract(c.change_json,'$.action') IN ({})",
+                actions.join(",")
+            )
+        };
+        let order = if filter.newest { "DESC" } else { "ASC" };
+        let compare = if filter.newest { "<" } else { ">" };
+        let sql = format!(
+            "SELECT c.rowid,c.id,c.principal,c.device,c.change_json,c.state,c.error,
+               (SELECT json_extract(o.outcome_json,'$.trash_id') FROM management_file_outcomes o
+                WHERE o.server_id=?1 AND o.principal_id=c.principal AND o.device_id=c.device
+                  AND o.request_key='content-'||c.id AND json_valid(o.outcome_json))
+             FROM server_content_changes c
+             WHERE (?5 IS NOT NULL OR coalesce(json_extract(c.change_json,'$.pack_file'),0)=0)
+               AND c.state IN ({}) {actions}
+               AND (?2 IS NULL OR c.rowid {compare} ?2)
+               AND (?3 IS NULL OR (c.principal=?3 AND c.device=?4))
+               AND (?5 IS NULL OR c.id=?5)
+             ORDER BY c.rowid {order} LIMIT ?6",
+            states.join(",")
+        );
+        let (principal, device) = if filter.actor_me {
+            (
+                Some(subject.principal.as_str()),
+                Some(subject.device.as_str()),
+            )
+        } else {
+            (None, None)
+        };
+        let rows = self.db.read(|c| {
+            let mut query = c.prepare(&sql)?;
+            query
+                .query_map(
+                    params![
+                        self.db.server_id(),
+                        filter.after,
+                        principal,
+                        device,
+                        filter.id,
+                        filter.limit as i64
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })?;
+        rows.into_iter()
+            .map(
+                |(seq, id, principal, device, raw, state, error, trash_id)| {
+                    let change: Change =
+                        serde_json::from_str(&raw).map_err(|_| FileError::Unavailable)?;
+                    let applied = state == "applied";
+                    Ok(ContentOperation {
+                        seq,
+                        id,
+                        principal,
+                        device,
+                        trash_path: (change.folder && applied)
+                            .then(|| change.target.clone())
+                            .flatten(),
+                        target: (!change.folder).then_some(change.target).flatten(),
+                        trash_id: trash_id.filter(|_| applied),
+                        action: change.action,
+                        kind: change.kind,
+                        path: change.path,
+                        provider: change.provider,
+                        state,
+                        error,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Whether this caller already sent a content change with `key`, so a
+    /// retry goes straight to its receipt instead of rechecking the file.
+    pub fn content_key_used(&self, subject: &Subject, key: &str) -> Result<bool> {
+        Ok(self.db.read(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM server_content_changes WHERE principal=? AND device=? AND request_key=?)",
+                params![subject.principal.as_str(), subject.device.as_str(), key],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })?)
+    }
+    /// Cancel a waiting content change for API v1. Nothing is replayed: a
+    /// change already cancelled stays so, one already applied is a conflict.
+    pub fn content_cancel_v1(&self, subject: &Subject, id: &str) -> Result<()> {
+        let _admission = CONTENT_ADMISSION
+            .lock()
+            .map_err(|_| FileError::Unavailable)?;
+        let state: Option<String> = self.db.read(|c| {
+            c.query_row(
+                "SELECT state FROM server_content_changes WHERE id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })?;
+        match state.as_deref() {
+            None => Err(FileError::NotFound),
+            Some("cancelled") => Ok(()),
+            Some(_) => self.content_cancel_inner(subject, id).map(|_| ()),
+        }
+    }
+}
+
+/// Which content changes `content_operations` reads.
+pub struct ContentOperationFilter<'a> {
+    pub states: &'a [&'a str],
+    pub newest: bool,
+    pub after: Option<i64>,
+    pub limit: usize,
+    pub actor_me: bool,
+    /// Only this change.
+    pub id: Option<&'a str>,
+    /// Only these actions; empty for all.
+    pub actions: &'a [&'a str],
+}
+
+/// The kind of content at `path`, by the inventory's folder rules. A
+/// datapack may also be a folder (`<world>/datapacks/<name>`).
+pub fn content_kind_of_path(path: &str) -> Option<ContentKind> {
+    content_path_kind(path).or_else(|| {
+        let parts = path.split('/').collect::<Vec<_>>();
+        (parts.len() == 3 && parts[1] == "datapacks" && !parts[2].is_empty())
+            .then_some(ContentKind::Datapack)
+    })
+}
+
 /// Content archives use the instance browser's folder and extension rules.
 pub(crate) fn content_path_kind(path: &str) -> Option<ContentKind> {
     let path = path.to_ascii_lowercase();

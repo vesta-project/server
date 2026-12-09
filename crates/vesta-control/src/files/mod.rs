@@ -13,6 +13,7 @@
 mod cleanup;
 pub use cleanup::CleanupFiles;
 pub(crate) mod content;
+pub use content::{ContentOperation, ContentOperationFilter, content_kind_of_path};
 pub(crate) mod copied_export;
 mod custom_jar;
 mod eula;
