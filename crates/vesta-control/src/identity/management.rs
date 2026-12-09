@@ -171,8 +171,11 @@ pub struct ManagementAccess {
     session_ttl_ms: i64,
     audit: AuditLog,
     change_cache: Arc<Mutex<(i64, serde_json::Value)>>,
+    heads_cache: Arc<Mutex<ResourceHeads>>,
     stores: Arc<Mutex<Stores>>,
 }
+/// The audit high-water and the newest change of each v1 resource.
+type ResourceHeads = (i64, std::collections::BTreeMap<String, String>);
 impl ManagementAccess {
     /// Domain audit records commit with mutations; replays and losing writes
     /// cannot publish a newer editor or invalidation hint.
@@ -203,6 +206,59 @@ impl ManagementAccess {
             Ok(changes)
         })
     }
+    /// The newest successful change of each v1 resource, by its audit
+    /// revision, for the Host events stream. A Host-side observation with no
+    /// caller token: the stream authorizes every delivery itself. Like
+    /// [`Self::resource_changes`] it reads committed audit rows only, so a
+    /// rolled-back write never shows. Reads are not mapped.
+    pub fn resource_heads(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        self.read(|repo| {
+            let latest: i64 = repo.connection().query_row(
+                "SELECT coalesce(max(seq),0) FROM audit_events",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut cache = self
+                .heads_cache
+                .lock()
+                .map_err(|_| ManagementError::Unavailable)?;
+            if cache.0 == latest {
+                return Ok(cache.1.clone());
+            }
+            let sql = "SELECT resource, max(seq) FROM (SELECT seq, CASE
+                WHEN action='management.permissions.mutate' AND target='server' THEN 'appearance'
+                WHEN action IN ('server.branding','server.branding.icon') THEN 'appearance'
+                WHEN action='management.permissions.mutate' AND target='access-sources' THEN 'accessSources'
+                WHEN action='management.permissions.mutate' AND (target='roles' OR target LIKE 'roles/%') THEN 'roles'
+                WHEN action='management.permissions.mutate' AND target LIKE 'users/%' THEN 'members'
+                WHEN action='files.write' AND json_valid(metadata_json) AND json_extract(metadata_json,'$.path')='server.properties' THEN 'properties'
+                WHEN action LIKE 'files.%' AND action NOT IN ('files.read','files.list','files.protected.read') THEN 'files'
+                WHEN action='sleep.policy.configure' THEN 'sleep'
+                WHEN action='motd.policy.update' THEN 'motd'
+                WHEN action IN ('backups.repository.configure','backups.config.update','backups.policy.update','backups.policy.reset') THEN 'backupSettings'
+                WHEN action LIKE 'backups.%' AND action<>'backups.view' THEN 'backups'
+                WHEN action LIKE 'software.%' THEN 'software'
+                WHEN action LIKE 'java.%' THEN 'java'
+                WHEN action IN ('pack.publish','pack.edit','pack.build','pack.force_update') THEN 'pack'
+                WHEN action LIKE 'content.%' THEN 'content'
+                WHEN action LIKE 'automation.%' AND action<>'automation.view' THEN 'automations'
+                WHEN action IN ('players.moderate','players.operator') OR action LIKE 'players.whitelist.%' THEN 'players'
+                WHEN action LIKE 'worlds.%' OR action LIKE 'world.%' THEN 'worlds'
+                END AS resource FROM audit_events WHERE server_id=? AND outcome IN ('success','accepted','succeeded','ok'))
+                WHERE resource IS NOT NULL GROUP BY resource";
+            let mut heads = std::collections::BTreeMap::new();
+            let mut statement = repo.connection().prepare(sql)?;
+            let rows = statement.query_map([self.server_id()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (resource, seq) = row?;
+                heads.insert(resource, seq.to_string());
+            }
+            *cache = (latest, heads.clone());
+            Ok(heads)
+        })
+    }
     pub fn new(db: StateDatabase) -> Result<Self> {
         Self::with_limits(db, MAX_SESSIONS, SESSION_TTL_MS)
     }
@@ -217,6 +273,7 @@ impl ManagementAccess {
             session_ttl_ms: ttl_ms,
             audit: AuditLog::new(db.clone())?,
             change_cache: Arc::new(Mutex::new((-1, serde_json::json!({})))),
+            heads_cache: Arc::new(Mutex::new((-1, Default::default()))),
             db,
             stores: Arc::new(Mutex::new(Stores::new()?)),
         })

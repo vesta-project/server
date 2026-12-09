@@ -250,6 +250,25 @@ impl HostState {
                 .transpose()
         })
     }
+    /// Every registered server that is not deleted, by id. A Host-side read
+    /// with no caller: whoever shows it filters by visibility.
+    pub fn servers(&self) -> Result<Vec<ServerEntry>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT server_id FROM machine_servers WHERE state!='deleted' ORDER BY server_id",
+            )?;
+            let ids = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut entries = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(entry) = server_in(c, uuid(id)?)? {
+                    entries.push(entry);
+                }
+            }
+            Ok(entries)
+        })
+    }
     pub fn visible_servers(&self, account: Uuid) -> Result<Vec<(ServerEntry, EffectiveRole)>> {
         self.read(|c| visible_servers_in(c, account))
     }
