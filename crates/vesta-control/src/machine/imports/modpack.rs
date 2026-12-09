@@ -133,6 +133,38 @@ pub struct CreateUpload {
     hasher: Sha256,
 }
 impl CreateUpload {
+    pub fn upload_id(&self) -> &str {
+        &self.upload_id
+    }
+    /// Bytes staged so far.
+    pub fn received(&self) -> u64 {
+        self.bytes
+    }
+    /// SHA-256 of the bytes staged so far, lowercase hex.
+    pub fn sha256(&self) -> String {
+        hex::encode(self.hasher.clone().finalize())
+    }
+    /// Whether `data` equals bytes already staged from `offset`, so a resumed
+    /// chunk may resend them. `data` must end at or before [`Self::received`].
+    pub fn staged_matches(&self, offset: u64, data: &[u8]) -> JobResult<bool> {
+        use std::io::{Read, Seek, SeekFrom};
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(JobError::INVALID)?;
+        if end > self.bytes {
+            return Err(JobError::INVALID);
+        }
+        if data.is_empty() {
+            return Ok(true);
+        }
+        let mut file = fs::File::open(&self.path).map_err(|_| JobError::UNAVAILABLE)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| JobError::UNAVAILABLE)?;
+        let mut staged = vec![0; data.len()];
+        file.read_exact(&mut staged)
+            .map_err(|_| JobError::UNAVAILABLE)?;
+        Ok(staged == data)
+    }
     /// `request_too_large` past 2 GiB.
     pub fn write(&mut self, data: &[u8]) -> JobResult<()> {
         self.jobs.ensure_accepting()?;
@@ -336,6 +368,49 @@ impl ImportJobs {
             Ok(expiry
                 .map(|expiry| std::time::Duration::from_millis(expiry.saturating_sub(now) as u64)))
         })
+    }
+
+    /// A finished upload of this owner that has not expired:
+    /// `(bytes, sha256, expires_ms)`.
+    pub fn create_upload_status(
+        &self,
+        binding: &OwnerBinding,
+        upload_id: &str,
+    ) -> JobResult<Option<(u64, String, u64)>> {
+        let now = self.0.host.now_ms();
+        self.read(|c| {
+            self.owner(c, binding)?;
+            let row: Option<(i64, String, i64)> = c
+                .query_row(
+                    "SELECT bytes,sha256,expires_ms FROM machine_create_uploads WHERE upload_id=?1 AND account_id=?2 AND device_id=?3",
+                    params![upload_id, binding.account_id, binding.device_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            Ok(row
+                .filter(|(_, _, expires)| *expires > now)
+                .map(|(bytes, sha, expires)| (bytes as u64, sha, expires as u64)))
+        })
+    }
+
+    /// Forget one of this owner's finished uploads and remove its file.
+    /// Returns whether there was one.
+    pub fn discard_create_upload(
+        &self,
+        binding: &OwnerBinding,
+        upload_id: &str,
+    ) -> JobResult<bool> {
+        let removed = self.write(|c| {
+            self.owner(c, binding)?;
+            Ok(c.execute(
+                "DELETE FROM machine_create_uploads WHERE upload_id=?1 AND account_id=?2 AND device_id=?3",
+                params![upload_id, binding.account_id, binding.device_id],
+            )? > 0)
+        })?;
+        if removed {
+            let _ = fs::remove_file(self.upload_file(upload_id));
+        }
+        Ok(removed)
     }
 
     /// The owner's live upload: its file and SHA-256.
