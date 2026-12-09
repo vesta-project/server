@@ -1716,6 +1716,33 @@ impl PackWorkspace {
             Ok(stored.plan)
         })?)
     }
+    /// What a kept plan does that its public review does not list: the world
+    /// folders it moves aside (`(folder, moved_to)`), and whether it takes
+    /// per-conflict choices (`false` for an automatic plan).
+    pub(super) fn install_plan_facts(
+        &self,
+        s: &Subject,
+        plan_id: &str,
+    ) -> Result<(Vec<(String, String)>, bool)> {
+        let body: String = self.db.read_with(|t| {
+            let c = t.connection();
+            self.install_authority(c, s)?;
+            c.query_row(
+                "SELECT body FROM pack_install_plans WHERE id=? AND principal=? AND device=?",
+                params![plan_id, s.principal.as_str(), s.device.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(ReleaseError::Conflict)
+        })?;
+        let stored: Stored = serde_json::from_str(&body).map_err(|_| invalid())?;
+        let moves = stored
+            .rotations
+            .into_iter()
+            .map(|(folder, target, _)| (folder, target))
+            .collect();
+        Ok((moves, !stored.automatic))
+    }
     pub fn prepare_install_payloads(
         &self,
         s: &Subject,
