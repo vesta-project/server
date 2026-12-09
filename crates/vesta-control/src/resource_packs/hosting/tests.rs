@@ -5,13 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Hooks {
-    db: StateDatabase,
-    recovery: AtomicBool,
-    version: Mutex<String>,
-    values: Mutex<BTreeMap<String, String>>,
-    stopped: AtomicBool,
-    calls: std::sync::atomic::AtomicUsize,
+pub(super) struct Hooks {
+    pub(super) db: StateDatabase,
+    pub(super) recovery: AtomicBool,
+    pub(super) version: Mutex<String>,
+    pub(super) values: Mutex<BTreeMap<String, String>>,
+    pub(super) stopped: AtomicBool,
+    pub(super) calls: std::sync::atomic::AtomicUsize,
 }
 impl Hooks {
     fn new(db: StateDatabase) -> Self {
@@ -24,7 +24,7 @@ impl Hooks {
             calls: Default::default(),
         }
     }
-    fn bytes(&self) -> String {
+    pub(super) fn bytes(&self) -> String {
         store::encode(&*self.values.lock().unwrap()).unwrap()
     }
 }
@@ -81,16 +81,16 @@ impl RuntimeHooks for Hooks {
         Ok(Box::new(()))
     }
 }
-struct Fixture {
+pub(super) struct Fixture {
     _serial: std::sync::MutexGuard<'static, ()>,
     _temp: tempfile::TempDir,
-    db: StateDatabase,
-    actor: Subject,
-    service: Option<Service>,
-    hooks: Arc<Hooks>,
+    pub(super) db: StateDatabase,
+    pub(super) actor: Subject,
+    pub(super) service: Option<Service>,
+    pub(super) hooks: Arc<Hooks>,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let serial = super::super::tests::SERIAL
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -121,8 +121,40 @@ impl Fixture {
             hooks,
         }
     }
-    fn handle(&self) -> Handle {
+    pub(super) fn handle(&self) -> Handle {
         self.service.as_ref().unwrap().handle()
+    }
+    /// Another device of the fixture's owner.
+    pub(super) fn other_device(&self) -> Subject {
+        let device = uuid::Uuid::new_v4().to_string();
+        self.db.write(|c|{c.execute("INSERT INTO devices(id,server_id,principal_id,label,public_key_sha256,created_at) VALUES(?,?,?,'Other device',?,?)",params![device,self.db.server_id(),self.actor.principal.as_str(),hash(device.as_bytes()),self.db.clock().millis()])?;Ok(())}).unwrap();
+        Subject {
+            principal: self.actor.principal.clone(),
+            device: crate::identity::DeviceId::parse(&device).unwrap(),
+        }
+    }
+    /// Leave an activation of `release` that ended neither before nor after.
+    pub(super) fn interrupt(&self, release: &Release) {
+        let pending = Pending {
+            release: release.clone(),
+            before: "0".repeat(64),
+            after: "1".repeat(64),
+            principal: self.actor.principal.as_str().into(),
+            device: self.actor.device.as_str().into(),
+            key: "interrupted".into(),
+            digest: "2".repeat(64),
+            started_at_ms: 5,
+        };
+        self.db
+            .write(|c| {
+                c.execute(
+                    "UPDATE hosted_pack_state SET pending=?,recovery=1",
+                    [store::encode(&pending).unwrap()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        self.hooks.recovery_block(true).unwrap();
     }
     fn upload(&self, bytes: &[u8], key: &str) -> String {
         let h = self.handle();
@@ -165,7 +197,7 @@ impl Fixture {
             }],
         }
     }
-    fn release(&self) -> Release {
+    pub(super) fn release(&self) -> Release {
         let sha = self.upload(&zip(), "fixture");
         let h = self.handle();
         h.save(
@@ -473,6 +505,7 @@ fn interrupted_apply_reconciles_and_commits_receipt_with_active_release() {
         device: f.actor.device.as_str().into(),
         key: "recover".into(),
         digest: hash(store::encode(&("apply", &request)).unwrap().as_bytes()),
+        started_at_ms: 0,
     };
     f.db.write(|c| {
         c.execute(
@@ -620,6 +653,7 @@ fn ambiguous_activation_leaves_management_available_and_can_be_explicitly_abando
         device: f.actor.device.as_str().into(),
         key: "interrupted".into(),
         digest: "2".repeat(64),
+        started_at_ms: 0,
     };
     let insert = || {
         f.db.write(|c| {

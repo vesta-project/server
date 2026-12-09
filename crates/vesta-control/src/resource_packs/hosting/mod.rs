@@ -4,6 +4,7 @@ mod model;
 pub mod native;
 mod store;
 mod uploads;
+mod v1;
 mod worker;
 use super::{BuildLimits, Input, PackFormat};
 use crate::{identity::Subject, operations::ConfirmationToken};
@@ -19,6 +20,8 @@ use std::{
     },
     thread::JoinHandle,
 };
+pub use uploads::UPLOAD_CHUNK_BYTES;
+pub use v1::{Activation, ActivationApplyError, ReviewedActivation};
 use vesta_state::{
     StateDatabase,
     artifacts::{ArtifactDirectory, ArtifactName},
@@ -55,6 +58,9 @@ struct Pending {
     device: String,
     key: String,
     digest: String,
+    /// When the activation began. Zero on activations recorded before v1.
+    #[serde(default)]
+    started_at_ms: i64,
 }
 struct Prepared {
     actor: Subject,
@@ -85,6 +91,15 @@ struct Inner {
     cancel: AtomicBool,
     admission: Mutex<()>,
     plans: Mutex<BTreeMap<String, Prepared>>,
+    /// Reviewed v1 plans (`v1.rs`), applied with their digest.
+    v1_plans: Mutex<Vec<v1::Kept>>,
+}
+/// What an activation writes, and the state it was reviewed against.
+struct Effect {
+    release: Release,
+    before: String,
+    after: String,
+    revision: String,
 }
 pub struct Service {
     inner: Arc<Inner>,
@@ -265,6 +280,7 @@ impl Service {
             cancel: AtomicBool::new(false),
             admission: Mutex::new(()),
             plans: Mutex::new(BTreeMap::new()),
+            v1_plans: Mutex::new(Vec::new()),
         });
         let handle = Handle {
             inner: inner.clone(),
@@ -456,6 +472,7 @@ impl Handle {
                 updated_at_ms: now,
                 error: None,
                 release: None,
+                principal: Some(actor.principal.as_str().into()),
             };
             store::put_job(c, &job)?;
             work = Some(Work {
@@ -550,10 +567,39 @@ impl Handle {
         {
             return Err(Error::Confirmation);
         }
-        let release = plan.release.clone();
-        let before = plan.before.clone();
-        let after = plan.after.clone();
-        let expected_revision = plan.revision.clone();
+        let effect = Effect {
+            release: plan.release.clone(),
+            before: plan.before.clone(),
+            after: plan.after.clone(),
+            revision: plan.revision.clone(),
+        };
+        let result = self.activate(
+            actor,
+            key,
+            digest,
+            &format!("hosted-{}", input.plan_id),
+            effect,
+        )?;
+        plans.remove(&input.plan_id);
+        Ok(result)
+    }
+    /// Write `effect` to `server.properties` under a durable pending record,
+    /// then settle it. The caller holds the admission lock and has checked
+    /// that this caller reviewed exactly this effect.
+    fn activate(
+        &self,
+        actor: &Subject,
+        key: &str,
+        digest: String,
+        hook_key: &str,
+        effect: Effect,
+    ) -> Result<Applied> {
+        let Effect {
+            release,
+            before,
+            after,
+            revision: expected_revision,
+        } = effect;
         if release.settings.minecraft_version != self.inner.hooks.minecraft_version()? {
             return Err(Error::TargetChanged);
         }
@@ -590,6 +636,7 @@ impl Handle {
                     device: actor.device.as_str().into(),
                     key: key.into(),
                     digest,
+                    started_at_ms: self.inner.db.clock().millis(),
                 })?],
             )?;
             store::audit(c, &self.inner.audit, actor, "resource_pack.apply_pending")?;
@@ -599,7 +646,7 @@ impl Handle {
         self.inner.hooks.recovery_block(true)?;
         let effect = self.inner.hooks.apply(
             actor,
-            &format!("hosted-{}", input.plan_id),
+            hook_key,
             &before,
             &release.settings.minecraft_version,
             &changes(&release)?,
@@ -610,12 +657,10 @@ impl Handle {
             return Err(e);
         }
         reconciled?;
-        let result = Applied {
+        Ok(Applied {
             release,
             restart_needed: true,
-        };
-        plans.remove(&input.plan_id);
-        Ok(result)
+        })
     }
     fn reconcile(&self) -> Result<()> {
         let pending: Option<String> = self.inner.db.read(|c| {
