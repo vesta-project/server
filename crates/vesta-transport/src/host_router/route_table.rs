@@ -112,6 +112,9 @@ pub(super) enum Handler {
     ServerSoftware,
     /// The client pack: draft, releases, server link, install plans (`server-pack-v1`).
     ServerPack,
+    /// The hosted resource pack: draft, builds, activation plans
+    /// (`server-resource-packs-v1`). Not the anonymous player download.
+    ServerResourcePacks,
     RemovedServers,
     RemoveServer,
     /// `DELETE /v1/servers/{id}`: always soft (`removed-servers-v1`).
@@ -199,6 +202,7 @@ impl Route {
                 | Handler::ServerWorlds
                 | Handler::ServerSoftware
                 | Handler::ServerPack
+                | Handler::ServerResourcePacks
                 | Handler::RemoveServerV1
                 | Handler::RemovedServersV1
                 | Handler::StoragePlans
@@ -340,6 +344,20 @@ const fn pack_write(
     }
 }
 
+/// Native hosted resource pack change: refused while an update prepares, as
+/// the old `manage/resource-packs` routes are.
+const fn resource_packs_write(
+    verb: Verb,
+    path: &'static str,
+    destructive: Option<&'static str>,
+) -> Route {
+    Route {
+        fence: Fence::Preparing,
+        destructive,
+        ..row(verb, path, Handler::ServerResourcePacks)
+    }
+}
+
 /// Native backup or world read: read pool, never fenced.
 const fn v1_read(path: &'static str, handler: Handler, query: bool, etag: bool) -> Route {
     Route {
@@ -366,6 +384,59 @@ const SERVERS_CREATE: &[Capability] = &[Capability::HostServersCreate];
 const SERVERS_PURGE: &[Capability] = &[Capability::HostServersPurge];
 
 pub(super) static ROUTES: &[Route] = &[
+    // The hosted resource pack, managed by the Host owner. These rows come
+    // before the anonymous player download `resource-packs/*` below, which
+    // would otherwise answer GET and HEAD on `resource-packs/draft`,
+    // `builds` and `plans`. Players only ever fetch
+    // `resource-packs/{sha256}.zip`, one segment that none of these names
+    // can be, so that path is unchanged. Every change is refused while an
+    // update prepares, as the old routes are; applying a plan changes what
+    // players are sent and is audited.
+    v1_read(
+        "/v1/servers/{id}/resource-packs",
+        H::ServerResourcePacks,
+        false,
+        true,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/resource-packs",
+        H::NativeMethod("GET"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/resource-packs/draft",
+        H::ServerResourcePacks,
+        false,
+        false,
+    ),
+    resource_packs_write(V::Patch, "/v1/servers/{id}/resource-packs/draft", None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/resource-packs/draft",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    resource_packs_write(V::Post, "/v1/servers/{id}/resource-packs/builds", None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/resource-packs/builds",
+        H::NativeMethod("POST"),
+    ),
+    resource_packs_write(V::Post, "/v1/servers/{id}/resource-packs/plans", None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/resource-packs/plans",
+        H::NativeMethod("POST"),
+    ),
+    resource_packs_write(
+        V::Post,
+        "/v1/servers/{id}/resource-packs/plans/{id}/apply",
+        Some("resource_pack.apply"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/resource-packs/plans/{id}/apply",
+        H::NativeMethod("POST"),
+    ),
     // Anonymous.
     Route {
         query: true,
@@ -1085,6 +1156,16 @@ pub(super) static ROUTES: &[Route] = &[
     fenced("/v1/servers/{id}/manage/pack/*"),
     fenced("/v1/servers/{id}/manage/modpack"),
     fenced("/v1/servers/{id}/manage/modpack/*"),
+    // The old apply changes what players are sent: audited like its v1 route.
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("resource_pack.apply"),
+        ..server(
+            V::Post,
+            "/v1/servers/{id}/manage/resource-packs/apply",
+            H::Worker,
+        )
+    },
     fenced("/v1/servers/{id}/manage/resource-packs"),
     fenced("/v1/servers/{id}/manage/resource-packs/*"),
     fenced("/v1/servers/{id}/manage/operations"),
@@ -1981,5 +2062,135 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn resource_pack_rows_leave_the_player_download_alone() {
+        let server = "/v1/servers/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let plan = "0123456789abcdef0123456789abcdef";
+        for (method, path, pool, fence, etag, destructive) in [
+            (
+                Method::GET,
+                "resource-packs".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                true,
+                None,
+            ),
+            (
+                Method::GET,
+                "resource-packs/draft".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "resource-packs/draft".to_owned(),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "resource-packs/builds".to_owned(),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "resource-packs/plans".to_owned(),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("resource-packs/plans/{plan}/apply"),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                Some("resource_pack.apply"),
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                route.handler,
+                Handler::ServerResourcePacks,
+                "{method} {path}"
+            );
+            assert!(route.native() && route.server() && route.auth == Auth::Session);
+            assert_eq!(route.scope, Scope::Handler, "the hosting service checks");
+            assert!(!route.query && !route.ticket);
+            assert_eq!(
+                (route.pool, route.fence, route.etag, route.destructive),
+                (pool, fence, etag, destructive),
+                "{method} {path}"
+            );
+            assert_eq!(route.destructive_for(b"{}"), destructive);
+        }
+        for (method, path, allow) in [
+            (Method::POST, "resource-packs".to_owned(), "GET"),
+            (Method::PUT, "resource-packs/draft".to_owned(), "GET, PATCH"),
+            (
+                Method::HEAD,
+                "resource-packs/draft".to_owned(),
+                "GET, PATCH",
+            ),
+            (Method::GET, "resource-packs/builds".to_owned(), "POST"),
+            (Method::HEAD, "resource-packs/builds".to_owned(), "POST"),
+            (Method::GET, "resource-packs/plans".to_owned(), "POST"),
+            (
+                Method::GET,
+                format!("resource-packs/plans/{plan}/apply"),
+                "POST",
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                route.handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+            assert_eq!(route.auth, Auth::Session);
+        }
+        // The player download stays anonymous for every pack file name.
+        let sha = "ab".repeat(32);
+        for method in [Method::GET, Method::HEAD] {
+            for path in [
+                format!("resource-packs/{sha}.zip"),
+                "resource-packs/anything.zip".to_owned(),
+                format!("resource-packs/plans/{plan}"),
+            ] {
+                let route = lookup(&method, &format!("{server}/{path}"));
+                assert_eq!(
+                    (route.handler, route.auth),
+                    (Handler::PublicResourcePacks, Auth::Public),
+                    "{method} {path}"
+                );
+            }
+        }
+        // Old routes keep working, fenced as before; the old apply is now
+        // audited like the v1 one.
+        for (path, destructive) in [
+            ("manage/resource-packs/apply", Some("resource_pack.apply")),
+            ("manage/resource-packs/plan", None),
+            ("manage/resource-packs/draft", None),
+            ("manage/resource-packs/recovery/abandon", None),
+        ] {
+            let route = lookup(&Method::POST, &format!("{server}/{path}"));
+            assert_eq!(
+                (route.handler, route.fence, route.destructive),
+                (Handler::Worker, Fence::Preparing, destructive),
+                "{path}"
+            );
+        }
+        let status = lookup(&Method::GET, &format!("{server}/manage/resource-packs"));
+        assert_eq!(status.handler, Handler::Worker);
     }
 }

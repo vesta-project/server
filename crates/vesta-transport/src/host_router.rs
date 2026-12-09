@@ -1442,6 +1442,7 @@ impl Application {
             | Handler::ServerWorlds
             | Handler::ServerSoftware
             | Handler::ServerPack
+            | Handler::ServerResourcePacks
             | Handler::Worker => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
@@ -1493,6 +1494,7 @@ impl Application {
                     "server-worlds-v1",
                     "server-software-v1",
                     "server-pack-v1",
+                    "server-resource-packs-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1799,6 +1801,24 @@ impl Application {
                     path: suffix,
                     query,
                     if_match: h("if-match"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerResourcePacks {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::resource_packs_v1::dispatch(
+                &host,
+                crate::manage::resource_packs_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    idempotency_key: h("idempotency-key"),
                     body: bytes,
                 },
             );

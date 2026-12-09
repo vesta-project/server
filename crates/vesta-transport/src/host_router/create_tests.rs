@@ -4068,3 +4068,627 @@ fn v1_pack_draft_uploads_plans_and_releases() {
     assert_eq!(status, 200, "{summary}");
     assert_eq!(summary["minimumRelease"], "1", "{summary}");
 }
+
+/// A small resource pack archive: metadata and one language file.
+fn resource_pack_zip() -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        (
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":46,"description":"Wire"}}"#.as_slice(),
+        ),
+        (
+            "assets/wire/lang/en_us.json",
+            br#"{"wire":"hello"}"#.as_slice(),
+        ),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// The hosted resource pack on `/v1`, beside the anonymous player download
+/// it must not disturb: the draft edited with its revision as validator, an
+/// archive staged through the shared uploads, a build operation, an
+/// activation planned, reviewed and applied once, and an interrupted
+/// activation settled through the operations collection. The created
+/// fixture server is never started.
+#[test]
+fn v1_resource_packs_beside_the_public_download() {
+    use sha2::{Digest, Sha256};
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Packs", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "rp-create-key-00001", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("server-resource-packs-v1"))
+    );
+    let dir = host.router.imports().unwrap().servers_root().join(&server);
+    let properties_path = dir.join("game").join("server.properties");
+    let root = format!("/v1/servers/{server}");
+    let base = format!("{root}/resource-packs");
+    // Many requests from one peer: back off when the listener limits us.
+    // An empty `auth` sends no credentials at all.
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        let auth = if auth.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: {auth}\r\n")
+        };
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(method, path, &format!("{auth}{headers}"), body);
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            return (status, bytes, wire.3.clone());
+        }
+    };
+    let json_send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let (status, bytes, headers) = send(auth, method, path, headers, body);
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        (status, value, headers)
+    };
+    let audited = |action: &str| {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.action == action)
+            .count()
+    };
+    let if_match = |tag: &str| format!("If-Match: \"{tag}\"\r\n");
+
+    // The player download is anonymous and unchanged: no release yet.
+    let missing = format!("{base}/{}.zip", "ab".repeat(32));
+    let (status, body, headers) = send("", "GET", &missing, "", b"");
+    assert_eq!(status, 404, "{}", String::from_utf8_lossy(&body));
+    assert_ne!(headers["content-type"], "application/problem+json");
+    // The management routes beside it need a session.
+    let draft_path = format!("{base}/draft");
+    for path in [base.as_str(), draft_path.as_str()] {
+        let (status, _, _) = send("", "GET", path, "", b"");
+        assert_eq!(status, 401, "{path}");
+    }
+
+    // The summary, with a strong ETag over its body.
+    let (status, summary, headers) = json_send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200, "{summary}");
+    assert_eq!(summary["configured"], false, "{summary}");
+    assert!(summary["active"].is_null() && summary["latestBuild"].is_null());
+    assert!(headers["etag"].to_str().unwrap().starts_with('"'));
+    let (status, _, headers) = json_send(&host.owner, "POST", &base, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("GET"))
+    );
+
+    // The draft names its revision.
+    let (status, draft, headers) = json_send(&host.owner, "GET", &draft_path, "", b"");
+    assert_eq!(status, 200, "{draft}");
+    let r0 = draft["revision"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{r0}\""));
+    assert!(draft["settings"].is_null(), "{draft}");
+
+    // An archive through the shared uploads.
+    let archive = resource_pack_zip();
+    let sha = format!("{:x}", Sha256::digest(&archive));
+    let uploads = format!("{root}/uploads");
+    let begin = json!({"purpose":"resourcePack","size":archive.len(),"sha256":sha}).to_string();
+    let (status, problem, _) = json_send(&host.owner, "POST", &uploads, "", begin.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("idempotency_key_required"))
+    );
+    let keyed = "Idempotency-Key: rp-upload-key-00001\r\n";
+    let (status, upload, headers) =
+        json_send(&host.owner, "POST", &uploads, keyed, begin.as_bytes());
+    assert_eq!(status, 201, "{upload}");
+    let upload_id = upload["uploadId"].as_str().unwrap().to_owned();
+    assert!(upload_id.starts_with("rp-"), "{upload}");
+    assert_eq!(
+        (&upload["purpose"], &upload["received"]),
+        (&json!("resourcePack"), &json!(0))
+    );
+    assert_eq!(headers["location"], format!("{uploads}/{upload_id}"));
+    let (status, same, _) = json_send(&host.owner, "POST", &uploads, keyed, begin.as_bytes());
+    assert_eq!((status, &same["uploadId"]), (201, &json!(upload_id)));
+    let staged = format!("{uploads}/{upload_id}");
+    let range = format!(
+        "Content-Range: bytes 0-{}/{}\r\n",
+        archive.len() - 1,
+        archive.len()
+    );
+    let (status, progress, _) = json_send(&host.owner, "PUT", &staged, &range, &archive);
+    assert_eq!(status, 200, "{progress}");
+    assert_eq!(progress["received"], archive.len());
+    // Another device of the same account cannot see it.
+    let (status, problem, _) = json_send(&host.stranger, "GET", &staged, "", b"");
+    assert_eq!(status, 404, "{problem}");
+
+    // The first edit names every member; the layer takes the upload.
+    let settings = json!({
+        "publicOrigin": "https://packs.example.invalid",
+        "minecraftVersion": "26.1",
+        "format": {"major": 46, "minor": 0},
+        "description": "Wire pack",
+        "required": false,
+        "prompt": "",
+        "layers": [{"id": "base", "source": {"type": "upload", "uploadId": upload_id}}],
+    })
+    .to_string();
+    let (status, problem, _) =
+        json_send(&host.owner, "PATCH", &draft_path, "", settings.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    assert_eq!(problem["type"], "urn:vesta:problem:precondition_required");
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match("99"),
+        settings.as_bytes(),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    let (status, _, _) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        br#"{"description":"Only this"}"#,
+    );
+    assert_eq!(status, 400, "a first edit needs every member");
+    let (status, draft, headers) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        settings.as_bytes(),
+    );
+    assert_eq!(status, 200, "{draft}");
+    let r1 = draft["revision"].as_str().unwrap().to_owned();
+    assert_ne!(r1, r0);
+    assert_eq!(headers["etag"], format!("\"{r1}\""));
+    assert_eq!(
+        draft["settings"]["layers"][0]["source"],
+        json!({"type": "upload", "sha256": sha}),
+        "{draft}"
+    );
+    // The upload was used up; the same request again replays.
+    let (status, problem, _) = json_send(&host.owner, "GET", &staged, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("upload_not_found"))
+    );
+    let (status, again, _) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        settings.as_bytes(),
+    );
+    assert_eq!((status, &again["revision"]), (200, &json!(r1)), "{again}");
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        br#"{"description":"Other"}"#,
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+
+    // Build: an operation in the collection.
+    let builds = format!("{base}/builds");
+    let (status, problem, _) = json_send(&host.owner, "POST", &builds, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let (status, problem, _) = json_send(&host.owner, "POST", &builds, &if_match(&r1), b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("idempotency_key_required"))
+    );
+    let build_key = format!("{}Idempotency-Key: rp-build-key-000001\r\n", if_match(&r1));
+    let (status, op, headers) = json_send(&host.owner, "POST", &builds, &build_key, b"");
+    assert_eq!(status, 202, "{op}");
+    let op_id = op["operationId"].as_str().unwrap().to_owned();
+    assert!(op_id.starts_with("resource-pack-build-"), "{op}");
+    assert_eq!(op["kind"], "resourcePack.build");
+    let operation = format!("{root}/operations/{op_id}");
+    assert_eq!(headers["location"], operation);
+    let (status, same, _) = json_send(&host.owner, "POST", &builds, &build_key, b"");
+    assert_eq!((status, &same["operationId"]), (202, &json!(op_id)));
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let built = loop {
+        let (status, value, _) = json_send(&host.owner, "GET", &operation, "", b"");
+        assert_eq!(status, 200, "{value}");
+        if !matches!(value["state"].as_str(), Some("queued" | "running")) {
+            break value;
+        }
+        assert!(std::time::Instant::now() < until, "{value}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(built["state"], "succeeded", "{built}");
+    let release = built["result"]["release"].clone();
+    let release_id = release["releaseId"].as_str().unwrap().to_owned();
+    let release_sha = release["sha256"].as_str().unwrap().to_owned();
+    // Players are sent the public path behind the configured origin.
+    assert_eq!(
+        release["url"],
+        format!("https://packs.example.invalid{base}/{release_sha}.zip"),
+        "{release}"
+    );
+    assert!(release.get("artifactName").is_none(), "{release}");
+    let (status, list, _) = json_send(
+        &host.owner,
+        "GET",
+        &format!("{root}/operations?kind=resourcePack&state=finished"),
+        "",
+        b"",
+    );
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["items"][0]["operationId"], json!(op_id), "{list}");
+    let (status, _, _) = json_send(&host.owner, "POST", &format!("{operation}/cancel"), "", b"");
+    assert_eq!(status, 200, "a finished build has nothing to stop");
+
+    // Players are served activated releases only, as before.
+    let public = format!("{base}/{release_sha}.zip");
+    let (status, _, _) = send("", "GET", &public, "", b"");
+    assert_eq!(status, 404);
+
+    // A pack set up outside Vesta: the plan says applying takes it over.
+    let original = std::fs::read_to_string(&properties_path).unwrap();
+    let external = "https://elsewhere.invalid/theirs.zip";
+    let with_external = original
+        .lines()
+        .filter(|l| !l.starts_with("resource-pack="))
+        .chain([format!("resource-pack={external}").as_str()])
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&properties_path, &with_external).unwrap();
+    let plans = format!("{base}/plans");
+    let body = json!({"releaseId": release_id}).to_string();
+    let (status, _, _) = json_send(&host.owner, "POST", &plans, "", br#"{"release":"x"}"#);
+    assert_eq!(status, 400);
+    let (status, plan, headers) = json_send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{digest}\""));
+    assert_eq!(plan["changes"]["takesOverExternalPack"], true, "{plan}");
+    assert_eq!(plan["changes"]["previousPackUrl"], external, "{plan}");
+    assert_eq!(
+        plan["changes"]["properties"]["resource-pack"], release["url"],
+        "{plan}"
+    );
+    assert!(
+        !plan.to_string().to_lowercase().contains("confirmation"),
+        "{plan}"
+    );
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let matching = if_match(&digest);
+
+    let before = audited("resource_pack.apply");
+    let (status, problem, _) = json_send(&host.owner, "POST", &apply, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let (status, problem, _) =
+        json_send(&host.owner, "POST", &apply, &if_match(&"0".repeat(64)), b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(audited("resource_pack.apply"), before + 2);
+    let (status, _, headers) = json_send(&host.owner, "GET", &apply, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("POST"))
+    );
+    let unknown = format!("{plans}/{}/apply", "0".repeat(32));
+    let (status, problem, _) = json_send(&host.owner, "POST", &unknown, &matching, b"");
+    assert_eq!((status, &problem["code"]), (404, &json!("plan_not_found")));
+
+    // A stranger has no such server; a server admin is not the Host owner.
+    let (status, problem, _) = json_send(&host.stranger, "POST", &apply, &matching, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("server_not_found"))
+    );
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            stranger,
+            Some(HostServerRole::Admin),
+            revision,
+        )
+        .unwrap();
+    for (method, path, headers, body) in [
+        ("GET", base.as_str(), "", &b""[..]),
+        ("GET", draft_path.as_str(), "", &b""[..]),
+        (
+            "PATCH",
+            draft_path.as_str(),
+            if_match(&r1).as_str(),
+            br#"{"description":"x"}"#,
+        ),
+        ("POST", builds.as_str(), build_key.as_str(), b""),
+        ("POST", plans.as_str(), "", body.as_bytes()),
+        ("POST", apply.as_str(), matching.as_str(), b""),
+        ("POST", uploads.as_str(), keyed, begin.as_bytes()),
+    ] {
+        let (status, problem, _) = json_send(&host.stranger, method, path, headers, body);
+        assert_eq!(
+            (status, &problem["code"]),
+            (403, &json!("management_forbidden")),
+            "{method} {path}"
+        );
+    }
+    // A plan made, then the properties change under it: stale, nothing written.
+    let (status, stale, _) = json_send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{stale}");
+    std::fs::write(
+        &properties_path,
+        format!("{with_external}# changed by hand\n"),
+    )
+    .unwrap();
+    let stale_apply = format!("{plans}/{}/apply", stale["planId"].as_str().unwrap());
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &stale_apply,
+        &if_match(stale["digest"].as_str().unwrap()),
+        b"",
+    );
+    assert_eq!((status, &problem["code"]), (412, &json!("plan_stale")));
+    let (_, summary, _) = json_send(&host.owner, "GET", &base, "", b"");
+    assert!(summary["activationOperationId"].is_null(), "{summary}");
+    // So is the first plan now; review again and apply exactly once.
+    let (status, problem, _) = json_send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!((status, &problem["code"]), (412, &json!("plan_stale")));
+    let (status, plan, _) = json_send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{plan}");
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let matching = if_match(plan["digest"].as_str().unwrap());
+    let (status, applied, _) = json_send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!(applied["release"]["releaseId"], json!(release_id));
+    assert_eq!(applied["restartNeeded"], true);
+    let written = std::fs::read_to_string(&properties_path).unwrap();
+    assert!(
+        written.contains(&format!(
+            "resource-pack-sha1={}",
+            release["sha1"].as_str().unwrap()
+        )),
+        "{written}"
+    );
+    assert!(written.contains("# changed by hand"), "{written}");
+    let (status, again, _) = json_send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!(
+        (status, &again["release"]["releaseId"]),
+        (200, &json!(release_id))
+    );
+    assert_eq!(std::fs::read_to_string(&properties_path).unwrap(), written);
+    let (_, summary, _) = json_send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(
+        summary["active"]["releaseId"],
+        json!(release_id),
+        "{summary}"
+    );
+
+    // The activated pack downloads anonymously, exactly as the old flow
+    // serves it, beside the authenticated routes.
+    let (status, bytes, headers) = send("", "GET", &public, "", b"");
+    assert_eq!(status, 200);
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), release_sha);
+    assert_eq!(headers["content-type"], "application/zip");
+    assert_eq!(headers["content-length"], bytes.len().to_string().as_str());
+    assert_eq!(
+        headers["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(headers["etag"], format!("\"{release_sha}\""));
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    let (status, _, _) = send("", "GET", &draft_path, "", b"");
+    assert_eq!(status, 401);
+    // A session is not needed and changes nothing; nor does another
+    // server's role.
+    let (status, signed_bytes, _) = send(&host.owner, "GET", &public, "", b"");
+    assert_eq!((status, &signed_bytes), (200, &bytes));
+    let (status, other_bytes, _) = send(&host.stranger, "GET", &public, "", b"");
+    assert_eq!((status, &other_bytes), (200, &bytes));
+    assert_eq!(summary["latestBuild"]["operationId"], json!(op_id));
+
+    // An activation that ended neither before nor after: recovery through
+    // the operations collection.
+    let db = walk_for(&dir, "vesta-state.db").expect("server state database");
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection.busy_timeout(Duration::from_secs(10)).unwrap();
+    let release_body: String = connection
+        .query_row(
+            "SELECT body FROM hosted_pack_releases WHERE id=?",
+            [&release_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let pending = json!({
+        "release": serde_json::from_str::<Value>(&release_body).unwrap(),
+        "before": "0".repeat(64),
+        "after": "1".repeat(64),
+        "principal": "someone",
+        "device": "somewhere",
+        "key": "interrupted",
+        "digest": "2".repeat(64),
+        "started_at_ms": 7,
+    });
+    connection
+        .execute(
+            "UPDATE hosted_pack_state SET pending=?,recovery=1 WHERE singleton=1",
+            [pending.to_string()],
+        )
+        .unwrap();
+    drop(connection);
+    let (_, summary, _) = json_send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(summary["recoveryRequired"], true, "{summary}");
+    let activation = summary["activationOperationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(activation.starts_with("resource-pack-activation-"));
+    let (status, list, _) = json_send(
+        &host.owner,
+        "GET",
+        &format!("{root}/operations?kind=resourcePack.activate&state=recovery_required"),
+        "",
+        b"",
+    );
+    assert_eq!(status, 200, "{list}");
+    let op = list["items"][0].clone();
+    assert_eq!(op["operationId"], json!(activation), "{list}");
+    assert_eq!(op["recovery"]["choices"], json!(["keepCurrent"]));
+    let current = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(&properties_path).unwrap())
+    );
+    assert_eq!(op["recovery"]["propertiesSha256"], json!(current), "{op}");
+    // No new activation while this one is unsettled.
+    let (status, plan, _) = json_send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{plan}");
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &format!("{plans}/{}/apply", plan["planId"].as_str().unwrap()),
+        &if_match(plan["digest"].as_str().unwrap()),
+        b"",
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("resource_pack_recovery_required"))
+    );
+    let resolve = format!("{root}/operations/{activation}/resolve");
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &format!("{root}/operations/{activation}/cancel"),
+        "",
+        b"",
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("operation_not_cancellable"))
+    );
+    for bad in [
+        json!({"choice": "rollback", "propertiesSha256": current}),
+        json!({"choice": "keepCurrent"}),
+    ] {
+        let (status, _, _) = json_send(
+            &host.owner,
+            "POST",
+            &resolve,
+            "",
+            bad.to_string().as_bytes(),
+        );
+        assert_eq!(status, 400, "{bad}");
+    }
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &resolve,
+        "",
+        json!({"choice": "keepCurrent", "propertiesSha256": "0".repeat(64)})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    let keep = json!({"choice": "keepCurrent", "propertiesSha256": current}).to_string();
+    let (status, problem, _) = json_send(&host.stranger, "POST", &resolve, "", keep.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden"))
+    );
+    let (status, settled, _) = json_send(&host.owner, "POST", &resolve, "", keep.as_bytes());
+    assert_eq!(status, 200, "{settled}");
+    assert!(settled["recovery"].is_null(), "{settled}");
+    assert_eq!(std::fs::read_to_string(&properties_path).unwrap(), written);
+    let (status, _, _) = json_send(
+        &host.owner,
+        "GET",
+        &format!("{root}/operations/{activation}"),
+        "",
+        b"",
+    );
+    assert_eq!(status, 404);
+    let (_, summary, _) = json_send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(summary["recoveryRequired"], false, "{summary}");
+    // Builds have no recovery.
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &format!("{operation}/resolve"),
+        "",
+        keep.as_bytes(),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("operation_not_recoverable"))
+    );
+    // And the player download still answers as it did.
+    let (status, again, _) = send("", "GET", &public, "", b"");
+    assert_eq!(status, 200);
+    assert_eq!(format!("{:x}", Sha256::digest(&again)), release_sha);
+}
+
+/// The first file named `name` under `dir`.
+fn walk_for(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = walk_for(&path, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}

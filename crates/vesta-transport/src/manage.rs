@@ -45,6 +45,8 @@ mod permissions;
 pub(super) mod presentation;
 #[path = "manage_resource_packs.rs"]
 pub(super) mod resource_packs;
+#[path = "manage_resource_packs_v1.rs"]
+pub(super) mod resource_packs_v1;
 #[path = "manage_software_v1.rs"]
 pub(super) mod software_v1;
 #[path = "manage_status.rs"]

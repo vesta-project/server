@@ -161,7 +161,8 @@ rechecks), timestamps, `actor`, `summary` (redacted as for the old
 route), `summaryPurged`, `outcome` and `links.self`. Progress changes on
 every read, so these reads carry no ETag. This is a read model over the
 server's operations journal, plus backup jobs as `backup-<jobId>` and
-software jobs as `software-<jobId>` (see Server software). Content and
+software jobs as `software-<jobId>` (see Server software), and resource
+pack builds and activations (see Server resource packs). Content and
 automation jobs keep their own routes for now.
 
 ## Server files, trash and uploads
@@ -268,8 +269,9 @@ There is no folder download (`files/archive`): the old API has none.
 ### Uploads
 
 One mechanism stages large bodies in a Host-private file. It serves file
-writes (`purpose: "file"`, below) and the pack draft (`packDraftFile` and
-`packArchive`, see Pack uploads). File uploads keep the limits of the old
+writes (`purpose: "file"`, below), the pack draft (`packDraftFile` and
+`packArchive`, see Pack uploads) and the hosted resource pack
+(`resourcePack`, see Resource pack uploads). File uploads keep the limits of the old
 file uploads: 1 MiB chunks, 256 MiB per file, the per-device, global and
 staged-byte reservations, and a fixed expiry that chunks do not extend.
 
@@ -294,8 +296,6 @@ staged-byte reservations, and a fixed expiry that chunks do not extend.
 Later slices move the remaining upload paths onto this one. Each adds a
 `purpose` and keeps its own staging and checks behind it:
 
-- `resourcePack` for `resource-packs/uploads/*`: the build request takes
-  `uploadId`.
 - `serverCreate` on `POST /v1/host/uploads` (before a server exists),
   replacing the single streamed `POST /v1/host/creates/uploads` (up to
   2 GiB, owner only). Chunks keep that cap and stream to the same private
@@ -303,8 +303,9 @@ Later slices move the remaining upload paths onto this one. Each adds a
 
 `POST uploads` dispatches on `purpose` to that consumer's reservation, and
 `PUT`, `GET` and `DELETE` dispatch on the id to its chunk, status and
-cancel. The consumer's commit names `uploadId`. The pack draft does this
-already (`pack-` ids); the wire shape above does not change.
+cancel. The consumer's commit names `uploadId`. The pack draft (`pack-`
+ids) and the hosted resource pack (`rp-` ids) do this already; the wire
+shape above does not change.
 
 ## Server backups
 
@@ -753,6 +754,160 @@ purpose is `409 upload_mismatch`. Naming an incomplete one is
 The old `pack/install/apply`, `pack/publish`, `pack/provider/publish` and
 `pack/server-link/unlink` are now audited too (`pack.install`,
 `pack.publish`, `pack.unlink`).
+
+## Server resource packs
+
+The Host advertises `server-resource-packs-v1` in `GET /v1/host`. The
+hosted resource pack is the pack Minecraft itself offers players when they
+join, named in `server.properties`. The routes live under
+`/v1/servers/{id}/resource-packs` and need a session. The old
+`manage/resource-packs*` routes and their confirmation token stay until
+older launchers are retired.
+
+The anonymous player download is unchanged:
+`GET`/`HEAD /v1/servers/{id}/resource-packs/{sha256}.zip`, with no
+credentials, serves the active release's bytes (`application/zip`,
+`ETag: "<sha256>"`, `Cache-Control: public, max-age=31536000, immutable`).
+Only a release that has been activated is served. The management names
+(`draft`, `builds`, `plans`) are matched first and can never be a pack file
+name, so a request for them without a session is `401`, not the
+download's `404`. Put a public reverse proxy in front of the download
+path only, never in front of the management routes.
+
+Everything here belongs to the Host owner: every route needs the owner
+role with `pack.edit` and `config.edit` (`403 management_forbidden`
+otherwise). Every change is refused with `409 host_update_preparing` while
+an update prepares. Revisions are decimal strings.
+
+- `GET resource-packs` returns `{draftRevision, packId, configured,
+  active, latestBuild, recoveryRequired, activationOperationId}` with a
+  strong `ETag`. `active` is the release players are sent (null before the
+  first activation), `latestBuild` the newest build operation, and
+  `activationOperationId` names an activation that has not settled.
+
+A release is `{releaseId, draftRevision, packId, url, sha256, sha1, size,
+settings}`. `url` is what players are sent: the configured `publicOrigin`
+followed by the download path above.
+
+### Draft
+
+- `GET resource-packs/draft` returns `{revision, packId, settings}` with
+  `ETag: "<revision>"`. `settings` is null until the first edit.
+- `PATCH resource-packs/draft` with `If-Match: "<revision>"` replaces the
+  named members of `settings`: `publicOrigin` (an `https://host[:port]/`
+  origin, nothing else), `minecraftVersion`, `format` (`{major, minor}`),
+  `description`, `required`, `prompt` (plain text) and `layers` (lowest
+  priority first, at most 16). The first edit names every member. Any
+  other member is `400`. Invalid settings are
+  `400 resource_pack_request_invalid`.
+- A layer is `{id, source}`. `source` is `{type:"upload", uploadId}` (a
+  complete `resourcePack` upload, used up by the edit), `{type:"upload",
+  sha256}` (bytes already uploaded, as the draft shows them), or
+  `{type:"provider", provider, projectId, versionId}` (`modrinth` or
+  `curseforge`). An unknown `sha256` is `404 resource_pack_not_found`.
+
+Without `If-Match` the answer is `428 precondition_required`; with another
+revision it is `412 precondition_failed`. The same request sent again with
+the same `If-Match` returns the first result, so a lost reply can be
+retried.
+
+### Builds
+
+`POST resource-packs/builds` with `If-Match: "<draft revision>"`, an
+`Idempotency-Key` and no body (or `{}`) builds the draft. It returns `202`
+with the operation and `Location`. The same key returns the same
+operation; a new key builds again. A build runs one at a time
+(`409 resource_pack_busy`); a draft for another Minecraft version than the
+server's is `409 resource_pack_target_changed`. Building changes nothing
+players see.
+
+### Activate: POST resource-packs/plans, then POST resource-packs/plans/{planId}/apply
+
+`POST resource-packs/plans` `{releaseId}` plans activating a built
+release. Nothing changes. It returns `201` with `ETag: "<digest>"`:
+`{planId, digest, expiresAt, release, changes, restartNeeded}`.
+
+- `changes.properties` are the `server.properties` values applying writes
+  (`resource-pack`, `resource-pack-sha1`, and by version
+  `require-resource-pack`, `resource-pack-prompt`, `resource-pack-id`).
+- `changes.previousPackUrl` is the pack `server.properties` names now, or
+  null.
+- `changes.takesOverExternalPack` is true when that pack was not
+  activated by Vesta: applying replaces a pack the owner set up by hand.
+- A release built from an older draft is
+  `409 resource_pack_revision_conflict`; build again.
+- A plan lasts two minutes, as the old plans did. Plans are kept in
+  memory (lost on restart): at most 4 per caller and device, 16 in all.
+
+`POST resource-packs/plans/{planId}/apply` with `If-Match: "<digest>"` and
+no body (or `{}`) writes exactly that plan. There is no confirmation
+token and nothing to acknowledge: the reviewed plan is the confirmation,
+and its digest covers the external takeover.
+
+- No `If-Match` is `428 precondition_required`. Another digest is
+  `412 precondition_failed`.
+- `412 plan_stale` when the draft, the server's Minecraft version or
+  `server.properties` changed since planning. Nothing is written; make a
+  new plan.
+- For 30 minutes after a plan expires, applying it is `410 plan_expired`.
+  After that, and for an unknown plan or another caller's or device's, it
+  is `404 plan_not_found`.
+- The game must be stopped (`409 resource_pack_requires_stopped_game`); a
+  running game never has its properties rewritten.
+- While an activation is unsettled, `409 resource_pack_recovery_required`.
+- Every apply call is audited as `resource_pack.apply` before it runs,
+  even when refused (the old `manage/resource-packs/apply` too).
+
+Activation finishes within the request: `200 {release, restartNeeded:
+true}`. Players get the pack when the game next starts. Applying the same
+plan again returns the same result without writing again.
+
+### Resource pack operations
+
+`GET operations?kind=resourcePack` (or `resourcePack.build`,
+`resourcePack.activate`) lists them, with the same `state`, `actor`,
+`order`, `limit` and `cursor` parameters as the other job lists. They need
+what every resource pack route needs.
+
+- A build is `resource-pack-build-<jobId>`: `summary: {step}`,
+  `outcome: {code}` on failure, `result: {release}` once it succeeds.
+  Builds cannot be cancelled (`409 operation_not_cancellable` until
+  finished, then `200`) and have no recovery
+  (`409 operation_not_recoverable`).
+- An activation that has not settled is
+  `resource-pack-activation-<id>`, `running` while it writes and
+  `recovery_required` when it was interrupted and `server.properties` is
+  neither what it was nor what the plan wrote. Starts stay blocked until it
+  is settled. `recovery` is `{choices:["keepCurrent"], propertiesSha256}`.
+  `POST operations/{id}/resolve` `{choice:"keepCurrent",
+  propertiesSha256}` keeps `server.properties` as it is (the hash names the
+  file the owner looked at; another is `412 precondition_failed`) and stops
+  tracking the activation: nothing is written, deleted or started, and no
+  release is active afterwards. Returns `200` with the settled operation;
+  the id is then gone (`404`). An activation cannot be cancelled.
+
+### Resource pack uploads
+
+`POST uploads` with `{purpose: "resourcePack", size, sha256}` and
+`Idempotency-Key` reserves an upload. It returns `201 {uploadId, purpose,
+size, received, sha256, chunkSize, expiresAt: null}`. Ids start with
+`rp-`. `PUT`, `GET` and `DELETE uploads/{uploadId}` work as for files, with
+256 KiB chunks that must arrive in order (`409 upload_offset_conflict`).
+An archive is at most 64 MiB; at most 4 uploads are staged at once, and
+staged and kept inputs share 256 MiB (`507 resource_pack_storage_limit`).
+A draft edit that names the upload uses it up; naming an incomplete one is
+`409 upload_incomplete`.
+
+### Old routes
+
+| old `manage/` route | v1 |
+|---|---|
+| `GET resource-packs` | `GET resource-packs` (summary), `GET resource-packs/draft`, `GET operations?kind=resourcePack` |
+| `resource-packs/draft` | `PATCH resource-packs/draft` |
+| `resource-packs/uploads/{begin,chunk,finish,cancel}` | `POST`/`PUT`/`DELETE uploads` with `purpose: "resourcePack"`; the draft edit finishes it |
+| `resource-packs/build` | `POST resource-packs/builds` |
+| `resource-packs/plan` + `resource-packs/apply` | `POST resource-packs/plans` + `POST resource-packs/plans/{planId}/apply` |
+| `resource-packs/recovery/abandon` | `POST operations/resource-pack-activation-<id>/resolve {choice:"keepCurrent"}` |
 
 ## Removed servers
 
