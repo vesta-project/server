@@ -93,6 +93,8 @@ pub(super) enum Handler {
     Stream,
     CreateUpload,
     Realtime,
+    /// `GET /v1/events`: the Host events stream (`host-events-v1`).
+    Events,
     Logout,
     ServerList,
     Cards,
@@ -232,6 +234,7 @@ impl Route {
         matches!(
             self.handler,
             Handler::Cards
+                | Handler::Events
                 | Handler::ServerSummary
                 | Handler::NativeMethod(_)
                 | Handler::ServerSettings
@@ -584,6 +587,15 @@ pub(super) static ROUTES: &[Route] = &[
     server(V::Get, "/v1/servers/{id}/manage/metrics/stream", H::Stream),
     server(V::Get, "/v1/servers/{id}/realtime", H::Stream),
     row(V::Get, "/v1/host/realtime", H::Realtime),
+    // The Host events stream (SSE, `host-events-v1`). The handler checks the
+    // session and filters every delivery by the caller's current grants; an
+    // update never holds a read.
+    Route {
+        pool: Pool::Read,
+        fence: Fence::Exempt,
+        ..row(V::Get, "/v1/events", H::Events)
+    },
+    row(V::Any, "/v1/events", H::NativeMethod("GET")),
     // Servers on this Host.
     Route {
         pool: Pool::Read,

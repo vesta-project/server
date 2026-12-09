@@ -25,6 +25,7 @@ mod access;
 mod create_v1;
 mod creates;
 mod enablement;
+mod events_v1;
 mod host_access;
 mod imports;
 mod owners;
@@ -76,6 +77,8 @@ pub struct HostRouter {
     stopping: Arc<std::sync::atomic::AtomicBool>,
     update_barrier: Arc<vesta_control::machine::UpdateBarrier>,
     updates: Arc<updates::HostUpdateController>,
+    /// The Host events stream (`GET /v1/events`).
+    events: Arc<events_v1::Events>,
 }
 impl HostRouter {
     pub fn new(identity: Arc<HostIdentity>, name: String, folders: Arc<FolderBrowser>) -> Self {
@@ -100,6 +103,7 @@ impl HostRouter {
             stopping: Default::default(),
             update_barrier,
             updates,
+            events: Default::default(),
         }
     }
     pub fn with_update_barrier(
@@ -230,6 +234,8 @@ impl HostRouter {
     pub fn request_shutdown(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        // Host event streams end now; clients resume after the restart (reset).
+        self.events.stop();
         if let Some(jobs) = self.imports() {
             jobs.request_shutdown();
         }
@@ -428,6 +434,8 @@ impl HostRouter {
         taken
     }
     fn refresh_worker_policies(&self, server: Option<Uuid>) -> Result<(), Reply> {
+        // Grants changed: Host event streams recheck before their next delivery.
+        self.events.authority_changed();
         let unavailable = || failure(StatusCode::SERVICE_UNAVAILABLE, "worker_unavailable");
         let workers = self.workers.lock().map_err(|_| unavailable())?.clone();
         for worker in workers {
@@ -1378,6 +1386,11 @@ impl Application {
         if let Some(sequence) = audit {
             let _ = state.finish_destructive_call(sequence, reply.status().as_u16());
         }
+        // A change through the API shows on the Host events stream without
+        // waiting for the next sample.
+        if !matches!(*method, Method::GET | Method::HEAD) && reply.status().is_success() {
+            self.router.events.nudge();
+        }
         reply
     }
 
@@ -1405,11 +1418,18 @@ impl Application {
             };
         }
         match route.handler {
+            // The never-served multiplexer stub; `GET /v1/events` replaces it.
             Handler::Realtime => {
-                return failure(StatusCode::NOT_IMPLEMENTED, "realtime_multiplexer_deferred");
+                return problem::reply(StatusCode::GONE, "legacy_endpoint_removed");
+            }
+            Handler::Events => {
+                return events_v1::open(&self.router, device, token, headers);
             }
             Handler::Logout => {
-                return match identity.logout(token) {
+                let result = identity.logout(token);
+                // Streams opened with this session close now, not at their next check.
+                self.router.events.authority_changed();
+                return match result {
                     Ok(()) => no_content(),
                     Err(e) => failure(StatusCode::UNAUTHORIZED, e.0),
                 };
@@ -1547,6 +1567,9 @@ impl Application {
                     "removed-server-retention",
                     "console-history",
                     "host-updates",
+                    // `GET /v1/events`: cards, operations, invalidations and
+                    // update notices on one stream (step 5).
+                    "host-events-v1",
                 ];
                 if self.router.imports.is_some() {
                     capabilities.extend(["removed-servers", "server-purge", "storage"]);

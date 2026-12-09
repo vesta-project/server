@@ -134,7 +134,13 @@ pub enum HostUpdateEvent {
 
 impl HostUpdateEvent {
     fn sse_frame(&self) -> Bytes {
-        let (event_name, data) = match self {
+        let (event_name, data) = self.wire();
+        Bytes::from(format!("event: {event_name}\ndata: {data}\n\n"))
+    }
+    /// The event's name and JSON data, as this stream and `host.update` on
+    /// the Host events stream carry them.
+    pub(super) fn wire(&self) -> (&'static str, String) {
+        match self {
             Self::Status(s) => (
                 "update.status",
                 serde_json::to_string(s).unwrap_or_default(),
@@ -184,8 +190,7 @@ impl HostUpdateEvent {
                 "update.rolled_back",
                 serde_json::to_string(o).unwrap_or_default(),
             ),
-        };
-        Bytes::from(format!("event: {event_name}\ndata: {data}\n\n"))
+        }
     }
 }
 

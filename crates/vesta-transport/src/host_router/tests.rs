@@ -1509,7 +1509,7 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
     assert_eq!(
         wire.request("GET", "/v1/host/realtime", Value::Null, Some(&owner))
             .0,
-        501
+        410
     );
     drop(wire);
     let mut file_wire = Wire::connect(transport.local_addr());
@@ -2076,3 +2076,6 @@ fn v1_backups_and_worlds(
         (404, &json!("server_not_found"))
     );
 }
+
+#[path = "events_tests.rs"]
+mod events;

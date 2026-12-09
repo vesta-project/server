@@ -1624,3 +1624,85 @@ bodies. Their errors are now problem details (the old
 `{"error":{"code"}}` envelope's fields become extension members). Link
 status (`/v1/host/links/*`), sessions, PAKE, accounts, claim, invites,
 sign-in, discovery, `/v1/here` and updates are unchanged.
+
+## Host events: GET /v1/events
+
+The Host advertises `host-events-v1`. One Server-Sent Events stream per Host
+session carries small change facts so a launcher can keep its snapshot (card
+list, workspace summary, operations) fresh without polling. It replaces the
+`/v1/host/realtime` stub (now `410 legacy_endpoint_removed`). The older
+`GET /v1/host/update/events` stays until old routes retire; its notices also
+arrive here as `host.update`. Console, file-follow and metrics samples stay on
+their per-server streams.
+
+Request: `GET /v1/events` with a Host session bearer, no query and no body,
+and optionally `Last-Event-ID: <cursor>`. Other methods are `405` with
+`Allow: GET`. A bad session is `401 invalid_session`. More than 64 open
+streams on the Host, or 4 for one device, is `503 events_busy` with
+`Retry-After`. Errors are problem details. Updates never hold the stream.
+
+Each frame has an `id` (an opaque cursor), an `event` name and JSON `data`.
+Cursors name the Host's run (epoch) and are bound to the device. Treat them
+as opaque.
+
+| event | data | who receives it |
+|---|---|---|
+| `ready` | `{resumed}` | everyone, once, after any replay |
+| `reset` | `{reason}`: `gap`, `restart`, `cursor` or `permissions` | everyone; refetch the snapshot |
+| `keepalive` | `{}` | everyone, every 15 s when idle |
+| `server.state` | `{serverId, name, state, enabled, lifecycle, players: {online, max}, revision}` | callers who see the server; `players` counts are null without `status.view` |
+| `server.added` | `{serverId, name}` | callers who see the server |
+| `server.removed` | `{serverId}` | callers who saw the server |
+| `operation.progress` | `{serverId, operationId, kind, state, progressPercent}` | `tasks.view` on the server |
+| `operation.finished` | `{serverId, operationId, kind, state, outcome}` | `tasks.view` on the server |
+| `resource.changed` | `{serverId, resource, revision}` | `status.view` on the server |
+| `host.update` | `{event, data}`: what `/v1/host/update/events` sends | `host.view` |
+
+`server.state` holds the card fields of `GET /v1/servers` that change by
+themselves. Its `revision` increases on each change within one Host run: use
+it to tell whether an open workspace summary (`GET /v1/servers/{id}`) is
+stale. `resource` is one of `appearance`, `accessSources`, `roles`, `members`,
+`properties`, `files`, `sleep`, `motd`, `backupSettings`, `backups`,
+`software`, `java`, `pack`, `content`, `automations`, `players` and
+`worlds`. Unknown names may be added; ignore them. Operations are the
+server's operations journal (power, console commands, moderation and other
+journal work). Detail stays on `GET operations/{opId}`. No event carries a
+credential, an actor or a summary.
+
+Starting and resuming:
+
+- Without `Last-Event-ID`, the first frame is `ready` with the current
+  cursor. Open the stream first, then read the snapshot. Apply events that
+  arrive meanwhile on top of it. Every event can be applied more than once.
+- With a cursor from this device in this Host run, the events after it
+  that the caller may now see are replayed in order, then `ready
+  {resumed:true}`. The Host keeps the last 512 events for up to 10 minutes.
+  Superseded `server.state`, `operation.progress` and update status events are
+  dropped from replay; only the latest is kept.
+- A cursor beyond replay (`gap`), from before a Host restart (`restart`), or
+  from another device or malformed (`cursor`) gets `reset` instead of
+  `ready`. Refetch, then apply events from there.
+- `reset {reason:"gap"}` also arrives mid-stream when the stream fell behind
+  the Host's live fan-out.
+
+Authority: a cursor proves ordering, never authority. Every delivery is
+checked against the caller's current session and grants. When the caller
+gains or loses a server, the stream sends `server.added` or `server.removed`
+for them. When what they may do on a server they still see changes, or
+their `host.view` changes, it sends `reset {reason:"permissions"}` and
+filters later events by the new grants. A logout, an expired session or a
+revoked device closes the stream promptly.
+
+Bounds: one shared sampler per Host reads the registry, card status, the
+newest operations and resource revisions once a second (sooner after a
+change made through the API). It runs only while a stream is open.
+Subscribers never sample. Each stream ends after 5 minutes; reconnect with
+`Last-Event-ID`. A stream whose frame is not taken within 5 seconds is
+dropped instead of buffered. A Host shutdown ends every stream.
+
+| old | v1 |
+|---|---|
+| `GET /v1/host/realtime` (501) | `GET /v1/events` |
+| `GET /v1/host/update/events` | `host.update` on `GET /v1/events` (old path kept until step 6) |
+| polling `GET /v1/servers` and `GET /v1/servers/{id}` for status | `server.state`, with polling as the fallback |
+| per-server `resources.changed` notices | `resource.changed` |

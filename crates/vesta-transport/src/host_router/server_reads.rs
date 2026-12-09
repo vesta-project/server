@@ -15,7 +15,10 @@ pub(super) struct CardIcons {
     icon_source: vesta_control::identity::management::permissions::branding::IconSource,
 }
 
-fn lifecycle(entry: &ServerEntry, activity: Option<ServerActivity>) -> Option<&'static str> {
+pub(super) fn lifecycle(
+    entry: &ServerEntry,
+    activity: Option<ServerActivity>,
+) -> Option<&'static str> {
     activity
         .and_then(|game| game.lifecycle.map(|state| state.name()))
         .or(match entry.state {
