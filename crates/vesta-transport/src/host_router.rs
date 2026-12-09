@@ -1421,8 +1421,7 @@ impl Application {
             };
         }
         match route.handler {
-            // The never-served multiplexer stub; `GET /v1/events` replaces it.
-            Handler::Realtime => {
+            Handler::Retired => {
                 return problem::reply(StatusCode::GONE, "legacy_endpoint_removed");
             }
             Handler::Events => {

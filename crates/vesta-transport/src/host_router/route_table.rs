@@ -93,7 +93,7 @@ pub(super) enum Handler {
     Pairing,
     Stream(StreamKind),
     CreateUpload,
-    Realtime,
+    Retired,
     /// `GET /v1/events`: the Host events stream (`host-events-v1`).
     Events,
     Logout,
@@ -642,7 +642,7 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/servers/{id}/realtime",
         H::Stream(StreamKind::Pack),
     ),
-    row(V::Get, "/v1/host/realtime", H::Realtime),
+    row(V::Get, "/v1/host/realtime", H::Retired),
     // The Host events stream (SSE, `host-events-v1`). The handler checks the
     // session and filters every delivery by the caller's current grants; an
     // update never holds a read.
@@ -1912,6 +1912,11 @@ pub(super) static ROUTES: &[Route] = &[
     fenced("/v1/servers/{id}/manage/operations/*"),
     fenced("/v1/servers/{id}/manage/lifecycle"),
     fenced("/v1/servers/{id}/manage/lifecycle/*"),
+    row(
+        V::Post,
+        "/v1/servers/{id}/manage/notifications/acknowledge",
+        H::Retired,
+    ),
     // Everything else on a server: console, players, config, metrics, status,
     // discovery, pack status and the rest of the worker's management routes.
     server(V::Any, "/v1/servers/*", H::Worker),

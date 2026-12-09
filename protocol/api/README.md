@@ -1375,7 +1375,7 @@ errorCode, startedAtMs, finishedAtMs}`. A suspended run is
 | `GET notifications`, `notifications/unread` | `GET notifications` (`unreadCount`, `unread=true`) |
 | `POST notifications/read {ids}` | `POST notifications/read {upTo}` |
 | `GET notifications/delivery` | `GET notifications/settings` |
-| `POST notifications/acknowledge {ids}` | not moved; stays on the old route |
+| `POST notifications/acknowledge {ids}` | retired on the Host (`410 legacy_endpoint_removed`); mark-read covers the inbox |
 
 The old routes keep working.
 
