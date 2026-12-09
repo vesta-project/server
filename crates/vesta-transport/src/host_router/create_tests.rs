@@ -6433,3 +6433,6 @@ fn v1_content_automations_and_notifications() {
     );
     assert_eq!(status, 200, "{row}");
 }
+
+#[path = "host_v1_tests.rs"]
+mod host_v1;

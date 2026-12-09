@@ -145,6 +145,24 @@ pub(super) enum Handler {
     RemovedServersV1,
     /// `/v1/host/storage/plans`: plan, then apply (`storage-cleanup-v1`).
     StoragePlans,
+    /// `POST /v1/servers`: plan a new, pack, restored or imported server as a
+    /// Host operation (`server-create-v1`).
+    CreateServerV1,
+    /// `/v1/host/operations/{opId}`: create and import operations, their
+    /// apply, cancel, resolve and start (`server-create-v1`).
+    HostOperationsV1,
+    /// `POST /v1/host/uploads`, `GET`/`DELETE /v1/host/uploads/{id}` (`server-create-v1`).
+    HostUploadsV1,
+    /// `PUT /v1/host/uploads/{id}`: a chunk streamed into the private file.
+    HostUploadChunk,
+    /// The import picker, candidates, inspection and resource plans (`server-create-v1`).
+    HostFoldersV1,
+    /// `/v1/catalogue/*`: what a server can be created from (`catalogue-v1`).
+    CatalogueV1,
+    /// `/v1/host/people` and `/v1/host/roles` (`host-people-v1`).
+    HostPeopleV1,
+    /// `GET /v1/host/audit` (`host-audit-v1`).
+    HostAuditV1,
     ServerEnablement,
     ServerDefaultAccess,
     ServerAccess,
@@ -236,7 +254,30 @@ impl Route {
                 | Handler::RemoveServerV1
                 | Handler::RemovedServersV1
                 | Handler::StoragePlans
+                | Handler::CreateServerV1
+                | Handler::HostOperationsV1
+                | Handler::HostUploadsV1
+                | Handler::HostUploadChunk
+                | Handler::HostFoldersV1
+                | Handler::CatalogueV1
+                | Handler::HostPeopleV1
+                | Handler::HostAuditV1
         )
+    }
+    /// Rows whose errors are problem details: the native routes, and the
+    /// Host's unchanged owner, ownership, device and link-code paths (their
+    /// success bodies are unchanged). Link status is left alone: an enrolling
+    /// device reads it over PAKE, whose bytes stay as they are.
+    pub fn problem_errors(&self) -> bool {
+        self.native()
+            || matches!(
+                self.handler,
+                Handler::OwnersList
+                    | Handler::Ownership
+                    | Handler::Devices
+                    | Handler::RevokeDevice
+                    | Handler::LinkCodes
+            )
     }
     /// The audit action for this call. Some rows decide from the body: power
     /// only when it force stops the game, a restore only when it overwrites
@@ -570,7 +611,16 @@ pub(super) static ROUTES: &[Route] = &[
         destructive: Some("server.remove"),
         ..row(V::Delete, "/v1/servers/{id}", H::RemoveServerV1)
     },
-    row(V::Any, "/v1/servers", H::NativeMethod("GET")),
+    // Creating or importing a server: one Host operation that plans, waits
+    // for review, then applies (`server-create-v1`). Refused while an update
+    // prepares, as the old `creates/*` and `imports/*` were. Importing a
+    // folder stays with Host owners; the handler checks that.
+    Route {
+        fence: Fence::Preparing,
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(V::Post, "/v1/servers", H::CreateServerV1)
+    },
+    row(V::Any, "/v1/servers", H::NativeMethod("GET, POST")),
     row(
         V::Any,
         "/v1/servers/{id}",
@@ -1760,6 +1810,226 @@ pub(super) static ROUTES: &[Route] = &[
     // Everything else on a server: console, players, config, metrics, status,
     // discovery, pack status and the rest of the worker's management routes.
     server(V::Any, "/v1/servers/*", H::Worker),
+    // Host people and Host roles (presets) on native paths
+    // (`host-people-v1`): the handler checks Host access as the old routes
+    // do. Changes take the Host revision in `If-Match`; the ones that take
+    // authority away are audited.
+    Route {
+        pool: Pool::Read,
+        etag: true,
+        ..row(V::Get, "/v1/host/people", H::HostPeopleV1)
+    },
+    row(V::Any, "/v1/host/people", H::NativeMethod("GET")),
+    Route {
+        destructive: Some("host.person.capabilities"),
+        ..row(V::Put, "/v1/host/people/{id}/capabilities", H::HostPeopleV1)
+    },
+    row(
+        V::Any,
+        "/v1/host/people/{id}/capabilities",
+        H::NativeMethod("PUT"),
+    ),
+    Route {
+        pool: Pool::Read,
+        etag: true,
+        ..row(V::Get, "/v1/host/people/{id}/memberships", H::HostPeopleV1)
+    },
+    row(
+        V::Any,
+        "/v1/host/people/{id}/memberships",
+        H::NativeMethod("GET"),
+    ),
+    Route {
+        destructive: Some("host.person.membership"),
+        ..row(
+            V::Put,
+            "/v1/host/people/{id}/memberships/{id}",
+            H::HostPeopleV1,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/host/people/{id}/memberships/{id}",
+        H::NativeMethod("PUT"),
+    ),
+    Route {
+        pool: Pool::Read,
+        etag: true,
+        ..row(V::Get, "/v1/host/roles", H::HostPeopleV1)
+    },
+    row(V::Post, "/v1/host/roles", H::HostPeopleV1),
+    row(V::Any, "/v1/host/roles", H::NativeMethod("GET, POST")),
+    Route {
+        pool: Pool::Read,
+        etag: true,
+        ..row(V::Get, "/v1/host/roles/capabilities", H::HostPeopleV1)
+    },
+    row(
+        V::Any,
+        "/v1/host/roles/capabilities",
+        H::NativeMethod("GET"),
+    ),
+    row(V::Patch, "/v1/host/roles/{id}", H::HostPeopleV1),
+    Route {
+        destructive: Some("host.role.delete"),
+        ..row(V::Delete, "/v1/host/roles/{id}", H::HostPeopleV1)
+    },
+    row(
+        V::Any,
+        "/v1/host/roles/{id}",
+        H::NativeMethod("PATCH, DELETE"),
+    ),
+    row(V::Post, "/v1/host/roles/{id}/apply", H::HostPeopleV1),
+    row(V::Any, "/v1/host/roles/{id}/apply", H::NativeMethod("POST")),
+    // The Host audit: destructive calls and Host changes, newest first.
+    Route {
+        pool: Pool::Read,
+        query: true,
+        ..owner(V::Get, "/v1/host/audit", H::HostAuditV1)
+    },
+    owner(V::Any, "/v1/host/audit", H::NativeMethod("GET")),
+    // Create and import operations (`server-create-v1`). Applying, resuming
+    // and starting are refused while an update prepares; reading and
+    // cancelling are not (cancelling helps work drain). Import operations
+    // stay with Host owners; the handler checks that.
+    Route {
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(V::Get, "/v1/host/operations/{id}", H::HostOperationsV1)
+    },
+    row(V::Any, "/v1/host/operations/{id}", H::NativeMethod("GET")),
+    Route {
+        fence: Fence::Preparing,
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(
+            V::Post,
+            "/v1/host/operations/{id}/apply",
+            H::HostOperationsV1,
+        )
+    },
+    Route {
+        fence: Fence::Preparing,
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(
+            V::Post,
+            "/v1/host/operations/{id}/resolve",
+            H::HostOperationsV1,
+        )
+    },
+    Route {
+        fence: Fence::Preparing,
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(
+            V::Post,
+            "/v1/host/operations/{id}/start",
+            H::HostOperationsV1,
+        )
+    },
+    Route {
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(
+            V::Post,
+            "/v1/host/operations/{id}/cancel",
+            H::HostOperationsV1,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/host/operations/{id}/apply",
+        H::NativeMethod("POST"),
+    ),
+    row(
+        V::Any,
+        "/v1/host/operations/{id}/resolve",
+        H::NativeMethod("POST"),
+    ),
+    row(
+        V::Any,
+        "/v1/host/operations/{id}/start",
+        H::NativeMethod("POST"),
+    ),
+    row(
+        V::Any,
+        "/v1/host/operations/{id}/cancel",
+        H::NativeMethod("POST"),
+    ),
+    // Uploads before a server exists: Host owners, as the old streamed
+    // `creates/uploads`. Never held by an update fence (the create that
+    // consumes the upload is).
+    Route {
+        fence: Fence::Exempt,
+        ..owner(V::Post, "/v1/host/uploads", H::HostUploadsV1)
+    },
+    owner(V::Any, "/v1/host/uploads", H::NativeMethod("POST")),
+    Route {
+        fence: Fence::Exempt,
+        ..owner(V::Put, "/v1/host/uploads/{id}", H::HostUploadChunk)
+    },
+    owner(V::Get, "/v1/host/uploads/{id}", H::HostUploadsV1),
+    Route {
+        fence: Fence::Exempt,
+        ..owner(V::Delete, "/v1/host/uploads/{id}", H::HostUploadsV1)
+    },
+    owner(
+        V::Any,
+        "/v1/host/uploads/{id}",
+        H::NativeMethod("GET, PUT, DELETE"),
+    ),
+    // The import picker, candidates, inspection and resource plans: Host
+    // owners, as the old `folders/*` and `imports/*`.
+    Route {
+        query: true,
+        ..owner(V::Get, "/v1/host/folders", H::HostFoldersV1)
+    },
+    owner(V::Any, "/v1/host/folders", H::NativeMethod("GET")),
+    owner(V::Get, "/v1/host/folders/candidates", H::HostFoldersV1),
+    owner(
+        V::Any,
+        "/v1/host/folders/candidates",
+        H::NativeMethod("GET"),
+    ),
+    Route {
+        query: true,
+        ..owner(V::Get, "/v1/host/folders/inspection", H::HostFoldersV1)
+    },
+    owner(
+        V::Any,
+        "/v1/host/folders/inspection",
+        H::NativeMethod("GET"),
+    ),
+    Route {
+        query: true,
+        ..owner(V::Get, "/v1/host/resources", H::HostFoldersV1)
+    },
+    owner(V::Any, "/v1/host/resources", H::NativeMethod("GET")),
+    // What a server can be created from (`catalogue-v1`), for whoever may
+    // create servers. Minecraft and software lists carry a strong ETag.
+    Route {
+        etag: true,
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(V::Get, "/v1/catalogue/minecraft", H::CatalogueV1)
+    },
+    Route {
+        etag: true,
+        query: true,
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(V::Get, "/v1/catalogue/software", H::CatalogueV1)
+    },
+    Route {
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(V::Get, "/v1/catalogue/defaults", H::CatalogueV1)
+    },
+    Route {
+        scope: Scope::OwnerOr(SERVERS_CREATE),
+        ..row(V::Get, "/v1/catalogue/restore-sources", H::CatalogueV1)
+    },
+    row(V::Any, "/v1/catalogue/minecraft", H::NativeMethod("GET")),
+    row(V::Any, "/v1/catalogue/software", H::NativeMethod("GET")),
+    row(V::Any, "/v1/catalogue/defaults", H::NativeMethod("GET")),
+    row(
+        V::Any,
+        "/v1/catalogue/restore-sources",
+        H::NativeMethod("GET"),
+    ),
     // Host people and role presets: each handler checks host access itself.
     Route {
         pool: Pool::Read,
@@ -3725,6 +3995,432 @@ mod tests {
         ] {
             let route = lookup(&method, &format!("{server}/{path}"));
             assert_eq!(route.handler, handler, "{method} {path}");
+        }
+    }
+
+    /// Slice 4e-4: create and import are one Host operation, refused while an
+    /// update prepares (cancelling and reading are not); Host uploads, the
+    /// picker and the audit stay with Host owners; the catalogue follows
+    /// `host.servers.create`; Host people and roles check access in the
+    /// handler and audit what takes authority away.
+    #[test]
+    fn host_create_upload_catalogue_people_and_audit_rows() {
+        let op = "/v1/host/operations/create-0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let upload = "/v1/host/uploads/0123456789abcdef0123456789abcdef";
+        let person = "/v1/host/people/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let role = "/v1/host/roles/5d0f7a3e-2c1b-4f8a-9e6d-1a2b3c4d5e6f";
+        let create = Scope::OwnerOr(SERVERS_CREATE);
+        let owner = Scope::Owner;
+        let any = Scope::Handler;
+        let membership = format!("{person}/memberships/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10");
+        for (method, path, handler, scope, fence, pool, etag, query, destructive) in [
+            (
+                Method::POST,
+                "/v1/servers".to_owned(),
+                Handler::CreateServerV1,
+                create,
+                Fence::Preparing,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                op.to_owned(),
+                Handler::HostOperationsV1,
+                create,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("{op}/apply"),
+                Handler::HostOperationsV1,
+                create,
+                Fence::Preparing,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("{op}/resolve"),
+                Handler::HostOperationsV1,
+                create,
+                Fence::Preparing,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("{op}/start"),
+                Handler::HostOperationsV1,
+                create,
+                Fence::Preparing,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("{op}/cancel"),
+                Handler::HostOperationsV1,
+                create,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "/v1/host/uploads".to_owned(),
+                Handler::HostUploadsV1,
+                owner,
+                Fence::Exempt,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PUT,
+                upload.to_owned(),
+                Handler::HostUploadChunk,
+                owner,
+                Fence::Exempt,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                upload.to_owned(),
+                Handler::HostUploadsV1,
+                owner,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                upload.to_owned(),
+                Handler::HostUploadsV1,
+                owner,
+                Fence::Exempt,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/host/folders".to_owned(),
+                Handler::HostFoldersV1,
+                owner,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/host/folders/candidates".to_owned(),
+                Handler::HostFoldersV1,
+                owner,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/host/folders/inspection".to_owned(),
+                Handler::HostFoldersV1,
+                owner,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/host/resources".to_owned(),
+                Handler::HostFoldersV1,
+                owner,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/catalogue/minecraft".to_owned(),
+                Handler::CatalogueV1,
+                create,
+                Fence::Cutover,
+                Pool::Default,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/catalogue/software".to_owned(),
+                Handler::CatalogueV1,
+                create,
+                Fence::Cutover,
+                Pool::Default,
+                true,
+                true,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/catalogue/defaults".to_owned(),
+                Handler::CatalogueV1,
+                create,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/catalogue/restore-sources".to_owned(),
+                Handler::CatalogueV1,
+                create,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/host/people".to_owned(),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::PUT,
+                format!("{person}/capabilities"),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                Some("host.person.capabilities"),
+            ),
+            (
+                Method::GET,
+                format!("{person}/memberships"),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::PUT,
+                membership.clone(),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                Some("host.person.membership"),
+            ),
+            (
+                Method::GET,
+                "/v1/host/roles".to_owned(),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "/v1/host/roles".to_owned(),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/host/roles/capabilities".to_owned(),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                role.to_owned(),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                role.to_owned(),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                Some("host.role.delete"),
+            ),
+            (
+                Method::POST,
+                format!("{role}/apply"),
+                Handler::HostPeopleV1,
+                any,
+                Fence::Cutover,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "/v1/host/audit".to_owned(),
+                Handler::HostAuditV1,
+                owner,
+                Fence::Cutover,
+                Pool::Read,
+                false,
+                true,
+                None,
+            ),
+        ] {
+            let route = lookup(&method, &path);
+            assert_eq!(route.handler, handler, "{method} {path}");
+            assert!(
+                route.native() && !route.server() && route.auth == Auth::Session,
+                "{method} {path}"
+            );
+            assert_eq!(
+                (
+                    route.scope,
+                    route.fence,
+                    route.pool,
+                    route.etag,
+                    route.query,
+                    route.destructive
+                ),
+                (scope, fence, pool, etag, query, destructive),
+                "{method} {path}"
+            );
+        }
+        for (method, path, allow) in [
+            (Method::DELETE, "/v1/servers".to_owned(), "GET, POST"),
+            (Method::PUT, op.to_owned(), "GET"),
+            (Method::GET, format!("{op}/apply"), "POST"),
+            (Method::GET, format!("{op}/resolve"), "POST"),
+            (Method::GET, format!("{op}/start"), "POST"),
+            (Method::GET, format!("{op}/cancel"), "POST"),
+            (Method::GET, "/v1/host/uploads".to_owned(), "POST"),
+            (Method::POST, upload.to_owned(), "GET, PUT, DELETE"),
+            (Method::POST, "/v1/host/folders".to_owned(), "GET"),
+            (
+                Method::POST,
+                "/v1/host/folders/candidates".to_owned(),
+                "GET",
+            ),
+            (
+                Method::POST,
+                "/v1/host/folders/inspection".to_owned(),
+                "GET",
+            ),
+            (Method::POST, "/v1/host/resources".to_owned(), "GET"),
+            (Method::POST, "/v1/catalogue/minecraft".to_owned(), "GET"),
+            (Method::POST, "/v1/catalogue/software".to_owned(), "GET"),
+            (Method::POST, "/v1/catalogue/defaults".to_owned(), "GET"),
+            (
+                Method::POST,
+                "/v1/catalogue/restore-sources".to_owned(),
+                "GET",
+            ),
+            (Method::POST, "/v1/host/people".to_owned(), "GET"),
+            (Method::GET, format!("{person}/capabilities"), "PUT"),
+            (Method::POST, format!("{person}/memberships"), "GET"),
+            (Method::GET, membership, "PUT"),
+            (Method::PUT, "/v1/host/roles".to_owned(), "GET, POST"),
+            (
+                Method::POST,
+                "/v1/host/roles/capabilities".to_owned(),
+                "GET",
+            ),
+            (Method::GET, role.to_owned(), "PATCH, DELETE"),
+            (Method::GET, format!("{role}/apply"), "POST"),
+            (Method::POST, "/v1/host/audit".to_owned(), "GET"),
+        ] {
+            let route = lookup(&method, &path);
+            assert_eq!(
+                route.handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+        }
+        // The old routes are unchanged until the launcher moves.
+        for (method, path, handler) in [
+            (
+                Method::POST,
+                "/v1/host/creates/uploads",
+                Handler::CreateUpload,
+            ),
+            (Method::POST, "/v1/host/creates/plan", Handler::Creates),
+            (
+                Method::GET,
+                "/v1/host/catalogue/minecraft",
+                Handler::Creates,
+            ),
+            (Method::GET, "/v1/host/manage/people", Handler::HostAccess),
+            (Method::GET, "/v1/host/folders/roots", Handler::Imports),
+            (Method::POST, "/v1/host/imports/plan", Handler::Imports),
+        ] {
+            assert_eq!(lookup(&method, path).handler, handler, "{method} {path}");
         }
     }
 }

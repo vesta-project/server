@@ -327,14 +327,12 @@ fn host_default_access_discovery_and_pack_bans() {
     );
     let summary_path = format!("/v1/servers/{server}");
     let auth = format!("Authorization: {owner}\r\n");
-    for path in ["/v1/servers", summary_path.as_str()] {
-        let (status, bytes, _) = wire.raw("POST", path, &auth, b"");
+    for (method, path, allow) in [
+        ("PUT", "/v1/servers", "GET, POST"),
+        ("POST", summary_path.as_str(), "GET, PATCH, DELETE"),
+    ] {
+        let (status, bytes, _) = wire.raw(method, path, &auth, b"");
         assert_eq!(status, 405);
-        let allow = if path == "/v1/servers" {
-            "GET"
-        } else {
-            "GET, PATCH, DELETE"
-        };
         assert_eq!(wire.3["allow"], allow);
         assert_eq!(wire.3["content-type"], "application/problem+json");
         let problem: Value = serde_json::from_slice(&bytes).unwrap();

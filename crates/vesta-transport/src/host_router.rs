@@ -22,11 +22,13 @@ use vesta_control::{
     worker::{ServerSubject, ServerWorker, Worker, WorkerHandle},
 };
 mod access;
+mod create_v1;
 mod creates;
 mod enablement;
 mod host_access;
 mod imports;
 mod owners;
+mod people_v1;
 mod problem;
 mod public_access;
 mod removed;
@@ -36,6 +38,7 @@ mod server_settings;
 mod startup;
 mod storage;
 pub mod updates;
+mod uploads_v1;
 
 /// Builds the in-process worker for a registered imported server.
 pub type WorkerFactory = dyn Fn(Uuid, bool) -> Result<Worker, JobError> + Send + Sync;
@@ -63,6 +66,10 @@ pub struct HostRouter {
     catalogue: Option<Arc<dyn vesta_control::machine::creates::Catalogue>>,
     creator: Option<Arc<dyn vesta_control::machine::creates::CreateInstaller>>,
     removal_lock: Arc<Mutex<()>>,
+    /// Unfinished `/v1/host/uploads` (finished ones are in the job store).
+    host_uploads: Arc<uploads_v1::Uploads>,
+    /// `Idempotency-Key` receipts of `POST /v1/servers`.
+    create_receipts: Arc<create_v1::Receipts>,
     storage: Arc<storage::Measurements>,
     storage_plans: Arc<Mutex<storage::Plans>>,
     card_icons: Arc<Mutex<std::collections::HashMap<Uuid, server_reads::CardIcons>>>,
@@ -85,6 +92,8 @@ impl HostRouter {
             catalogue: None,
             creator: None,
             removal_lock: Default::default(),
+            host_uploads: Default::default(),
+            create_receipts: Default::default(),
             storage: Default::default(),
             storage_plans: Default::default(),
             card_icons: Default::default(),
@@ -860,7 +869,7 @@ impl Application {
     async fn route(self: &Arc<Self>, request: Request<Incoming>, peer: SocketAddr) -> Reply {
         let route = route_table::lookup(request.method(), request.uri().path());
         let reply = self.route_request(route, request, peer).await;
-        if route.native() {
+        if route.problem_errors() {
             problem::normalize(reply)
         } else {
             reply
@@ -906,6 +915,8 @@ impl Application {
             Handler::CreateUpload if request.uri().query().is_none() => {
                 return self.create_upload(route, request).await;
             }
+            // So do the chunks of a `/v1/host/uploads` upload.
+            Handler::HostUploadChunk => return self.host_upload_chunk(route, request).await,
             Handler::Stream => return self.stream(request, peer).await,
             _ => {}
         }
@@ -1522,6 +1533,10 @@ impl Application {
                     "server-content-v1",
                     "server-automation-v1",
                     "server-notifications-v1",
+                    // Host people and roles on native paths, and the Host
+                    // audit (slice 4e-4).
+                    "host-people-v1",
+                    "host-audit-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1539,11 +1554,15 @@ impl Application {
                     // cleanup through reviewed plans.
                     capabilities.extend(["removed-servers-v1", "storage-cleanup-v1"]);
                     capabilities.push("import-jobs");
+                    // `POST /v1/servers` as a Host operation, the import picker
+                    // and uploads before a server exists (slice 4e-4).
+                    capabilities.push("server-create-v1");
                     // Removal needs the job store (busy checks, servers root); listed so launchers
                     // can tell an older machine (no route) from a server that is already gone (404).
                     capabilities.push("server-remove");
                     if self.router.creator.is_some() && self.router.catalogue.is_some() {
                         capabilities.push("create-jobs");
+                        capabilities.push("catalogue-v1");
                     }
                 }
                 if self.router.imports.is_some() {
@@ -1588,6 +1607,33 @@ impl Application {
             Handler::Storage => storage::dispatch(&self.router, method, path, bytes),
             Handler::Creates => {
                 creates::dispatch(&self.router, device, method, path, query, headers, bytes)
+            }
+            Handler::CreateServerV1 => {
+                create_v1::create(&self.router, device, query, headers, bytes)
+            }
+            Handler::HostOperationsV1 => {
+                create_v1::operations(&self.router, device, method, path, query, headers, bytes)
+            }
+            Handler::HostUploadsV1 => {
+                uploads_v1::dispatch(&self.router, device, method, path, query, bytes)
+            }
+            Handler::HostFoldersV1 => create_v1::folders(&self.router, device, path, query),
+            Handler::CatalogueV1 => create_v1::catalogue(&self.router, device, path, query),
+            Handler::HostAuditV1 => people_v1::audit(&self.router, query),
+            Handler::HostPeopleV1 => {
+                let if_match = headers
+                    .get(http::header::IF_MATCH)
+                    .and_then(|v| v.to_str().ok());
+                // Changes are serialized with removal, as the old routes are.
+                let _admission = if *method == Method::GET {
+                    None
+                } else {
+                    match self.router.removal_lock.lock() {
+                        Ok(lock) => Some(lock),
+                        Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                    }
+                };
+                people_v1::dispatch(&self.router, device, method, path, query, if_match, bytes)
             }
             Handler::HostSettings => match state.update_settings(actor, input!()) {
                 Ok(settings) => match state.snapshot() {

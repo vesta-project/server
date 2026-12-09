@@ -249,14 +249,14 @@ fn job_routes(
         }
     }
 }
-fn spawn_apply(jobs: &ImportJobs, binding: &OwnerBinding, id: &str) {
+pub(super) fn spawn_apply(jobs: &ImportJobs, binding: &OwnerBinding, id: &str) {
     let (worker, owner, id) = (jobs.clone(), binding.clone(), id.to_owned());
     // A second runner for the same job is refused by `run_apply` itself.
     background(move || {
         let _ = worker.run_apply(&owner, &id);
     });
 }
-fn background(work: impl FnOnce() + Send + 'static) {
+pub(super) fn background(work: impl FnOnce() + Send + 'static) {
     // If no thread can be started the job stays pollable; a host restart
     // marks it `interrupted` and the owner resumes it.
     let _ = std::thread::Builder::new()
@@ -269,7 +269,7 @@ fn accepted_reply(value: serde_json::Value) -> Reply {
     reply
 }
 /// Wire form: RFC 3339 `review.expiresAt`, everything else as the job type.
-fn job_json(job: &jobs::ImportJob) -> serde_json::Value {
+pub(super) fn job_json(job: &jobs::ImportJob) -> serde_json::Value {
     let mut value = serde_json::to_value(job).expect("wire");
     if let Some(ms) = value
         .pointer("/review/expiresAt")

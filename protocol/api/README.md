@@ -1433,3 +1433,194 @@ before the reply. Audited as `storage.cleanup` before it runs.
   forgotten (`404 plan_not_found`). Make a new plan.
 - An unknown plan, or another account's, is `404 plan_not_found`.
 - Applying a plan again returns the first result and does nothing more.
+
+## Creating and importing servers
+
+The Host advertises `server-create-v1` in `GET /v1/host` when it can import
+folders, and `catalogue-v1` when it can also create servers. The old
+`/v1/host/creates/*`, `/v1/host/imports/*`, `/v1/host/folders/{roots,resolve,list,check}`
+and `/v1/host/catalogue/*` routes stay until older launchers are retired.
+Errors are problem details. The EULA is never part of a create request: it
+is accepted, or not, when the reviewed operation is applied.
+
+### POST /v1/servers
+
+Starts one Host operation that plans, waits for review and then applies.
+Needs `host.servers.create` (owners hold it); importing a folder stays with
+Host owners. Refused with `409 host_update_preparing` while an update
+prepares. Needs an `Idempotency-Key` (16 to 128 visible ASCII characters,
+`400 idempotency_key_required`): the same key and body return the same
+operation, another body is `409 idempotency_conflict`. Receipts live in
+the Host's memory for 24 hours (lost on restart).
+
+The body is camelCase with no unknown fields; fields of another source are
+`400 invalid_request`.
+
+| `source` | fields |
+|---|---|
+| `new` | `name`, `minecraftVersion`, `software`, `gamePort`, `memoryMiB` |
+| `modpack` | `name`, `provider`, `projectId`, `versionId`, `gamePort`, `memoryMiB` |
+| `upload` | `name`, `uploadId` (a finished Host upload below), `gamePort`, `memoryMiB` |
+| `restore` | `name`, `sourceId` (from `GET /v1/catalogue/restore-sources`), `gamePort`, `memoryMiB` |
+| `import` | `name`, `path` (absolute) or `folderToken`, `launchChoice?`, `gamePort`, `memoryMiB` |
+
+An import `path` is checked as `GET /v1/host/folders?path=` would; a
+folder that is not ok is `400` with its folder code. Returns `202` with the
+operation and `Location: /v1/host/operations/{operationId}`.
+
+### Host operations: /v1/host/operations/{operationId}
+
+`operationId` is `create-<uuid>` or `import-<uuid>`. An unknown or
+malformed id is `404 operation_not_found`. Jobs stay bound to the account
+and device that planned them, as before. Import operations stay with Host
+owners.
+
+`GET` returns `{operationId, kind, state, phase, error, progress, review,
+serverId, cancellable, links}`. `kind` is `server.create` or
+`server.import`. `state` is `planning`, `review`, `applying`, `ready`,
+`starting`, `online`, `blocked`, `failed`, `cancelled` or `interrupted`.
+`review` (in `review`) holds the plan's `summary`, `warnings`, `expiresAt`
+and its `digest`.
+
+- `POST apply` with `If-Match: "<digest>"` (missing: `428
+  precondition_required`; another digest or a used one: `412
+  precondition_failed`) and an `Idempotency-Key`. Body:
+  `{acknowledgedWarnings, eulaAccepted, sourceStoppedConfirmed?}`
+  (`sourceStoppedConfirmed` for imports only). `400 eula_required`,
+  `400 warnings_unacknowledged`, `400 source_stop_confirmation_required`;
+  an expired review is `410 plan_expired`. Returns `202` with the
+  operation. A retry with the same key is the same apply.
+- `POST start` starts the created server (`202`); before it exists,
+  `409 operation_conflict`.
+- `POST resolve {choice:"resume"}` resumes an interrupted operation
+  (`202`). Other choices are `409 recovery_choice_unavailable`. Resuming
+  is not audited: it continues work the owner already applied.
+- `POST cancel` (no body or `{}`) returns `200` with the operation. It is
+  allowed while an update prepares; apply, start and resolve are not.
+
+There is no list of operations yet: the job store has none.
+
+### Host uploads: /v1/host/uploads
+
+Uploads before a server exists, for `source:"upload"`. Host owners only,
+never held by an update fence (the create that uses it is). Same steps as
+the per-server uploads:
+
+- `POST /v1/host/uploads {purpose:"serverCreate", size, sha256?}` returns
+  `201` with the upload and `Location`. Other purposes are
+  `400 upload_purpose_unsupported`; more than 2 GiB is
+  `413 request_too_large`. At most 4 unfinished uploads per device, and the
+  Host's 16 staging slots; when full, `503 create_jobs_saturated` with
+  `Retry-After`.
+- `PUT /v1/host/uploads/{uploadId}` with `Content-Range: bytes a-b/size`
+  and up to 16 MiB of body, streamed to a private file. A chunk may repeat
+  bytes already received if they match; a gap or different bytes are
+  `409 upload_offset_conflict`, as is a chunk while another is streaming.
+  The last byte finishes the upload; a `sha256` that does not match drops
+  it (`409 upload_incomplete`).
+- `GET` returns `{uploadId, purpose, size, received, complete, sha256,
+  chunkSize, expiresAt}` (ms); `DELETE` discards it (`204`).
+
+An unfinished upload lives in the Host's memory for 6 hours (lost on
+restart). A finished one is kept for 24 hours for the device that sent it.
+Another device sees `404 upload_not_found`.
+
+### GET /v1/host/folders
+
+The import picker. Host owners only. Query, one form at a time:
+
+- none: the import roots, `{items:[{rootId, label, path, readable, kind}], next, revision}`;
+- `root=<rootId>&path=<relative>?` or `folderToken=<token>`, with `cursor`:
+  a folder, `{path, status, folderToken, remediationCommand, items, next}`,
+  100 entries a page. Items are `{name, path, folderToken, readable,
+  looksLikeServer, remediationCommand}`;
+- `path=<absolute>`: a typed path, the same shape.
+
+For a typed `path`, `status` is `ok`, `permission_needed`, `not_found`,
+`not_directory` or `protected` (as the old `folders/check`), and a folder
+that is not ok is `200` with no items. With `root` or `folderToken` the
+folder must be there: refusals are problems as on the old
+`folders/resolve` and `folders/list` (`404 folder_not_found`,
+`400 folder_protected`, `400 folder_token_expired`, ...). A relative
+`path` on its own, `..` or a bad cursor are `400` (`folder_path_invalid`,
+`folder_cursor_invalid`); an unknown root is `404 import_root_unknown`.
+Repeated or unknown parameters are `400 invalid_request`. Folder tokens
+are bound to the owner's account and device.
+
+Also for imports, Host owners only:
+`GET /v1/host/folders/candidates` (`{items, warnings, next}`),
+`GET /v1/host/folders/inspection?path=|folderToken=&gamePort=` and
+`GET /v1/host/resources?gamePort=&memoryMiB=` (`{memory, port}`).
+
+### Catalogue: /v1/catalogue/*
+
+For whoever may create servers (`host.servers.create`).
+
+| v1 | old |
+|---|---|
+| `GET /v1/catalogue/minecraft` → `{items, next, latestStable}`, strong `ETag` | `GET /v1/host/catalogue/minecraft` |
+| `GET /v1/catalogue/software?minecraftVersion=` → `{minecraftVersion, items, next}`, strong `ETag` | `GET /v1/host/catalogue/software` |
+| `GET /v1/catalogue/defaults` | `GET /v1/host/creates/defaults` |
+| `GET /v1/catalogue/restore-sources` → `{items, next}` | `GET /v1/host/creates/restore-sources` |
+
+### Mapping
+
+| old | v1 |
+|---|---|
+| `POST creates/plan`, `POST imports/plan` | `POST /v1/servers` |
+| `POST creates/apply`, `POST imports/apply` (`confirmation` in the body) | `POST /v1/host/operations/{id}/apply` (`If-Match: "<digest>"`) |
+| `GET creates/jobs/{id}`, `GET imports/jobs/{id}` | `GET /v1/host/operations/{id}` |
+| `POST …/jobs/{id}/cancel` | `POST /v1/host/operations/{id}/cancel` |
+| `POST …/jobs/{id}/resume` | `POST /v1/host/operations/{id}/resolve {choice:"resume"}` |
+| `POST …/jobs/{id}/start` | `POST /v1/host/operations/{id}/start` |
+| `POST creates/uploads` (one streamed body) | `POST /v1/host/uploads`, then `PUT` chunks |
+| `GET folders/roots`, `POST folders/resolve`, `POST folders/list`, `POST folders/check` | `GET /v1/host/folders` |
+| `GET imports/candidates`, `POST imports/inspect`, `POST imports/resources` | `GET /v1/host/folders/candidates`, `GET /v1/host/folders/inspection`, `GET /v1/host/resources` |
+
+## Host people and roles
+
+The Host advertises `host-people-v1`. Same permissions as the old
+`/v1/host/manage/*` routes, which stay until older launchers are retired:
+the handler checks Host access (`host.view`, `host.access.manage`,
+`host.presets.manage`), and a refusal is `403 management_forbidden`. A
+query is `400 invalid_request`.
+
+| v1 | old |
+|---|---|
+| `GET /v1/host/people` → `{items, next, revision}`, `ETag` | `GET manage/people` |
+| `PUT /v1/host/people/{accountId}/capabilities {capabilities}` → `{person, revision}` | `PUT manage/people/{id}/capabilities` |
+| `GET /v1/host/people/{accountId}/memberships` → `{items, next, revision}` | `GET manage/people/{id}/memberships` |
+| `PUT /v1/host/people/{accountId}/memberships/{serverId} {roleId}` (null removes) → `{serverId, roleId, revision}` | `PUT manage/people/{id}/memberships/{serverId}` |
+| `GET /v1/host/roles` → `{items, next, revision}` | `GET manage/role-presets` |
+| `GET /v1/host/roles/capabilities` → `{items, next}` | `GET manage/capabilities` |
+| `POST /v1/host/roles {serverId, roleId, defaultForNewServers?}` → `201 {role, revision}` | `POST manage/role-presets` |
+| `PATCH /v1/host/roles/{id}` → `{role, revision}` | `PATCH manage/role-presets/{id}` |
+| `DELETE /v1/host/roles/{id}` → `{id, revision}` | `DELETE manage/role-presets/{id}` |
+| `POST /v1/host/roles/{id}/apply {serverId}` → `{serverId, serverRole, revision}` | `POST manage/role-presets/{id}/apply` |
+
+Every change takes the Host revision in `If-Match: "<revision>"` instead of
+`expectedVersion` (missing: `428 precondition_required`; stale:
+`412 precondition_failed` with `currentRevision`). Changing a person's
+capabilities, a membership and deleting a role are audited before they run
+(`host.person.capabilities`, `host.person.membership`, `host.role.delete`).
+An id that is not a UUID is `404 person_not_found` or `404 role_not_found`.
+
+## GET /v1/host/audit
+
+The Host advertises `host-audit-v1`. Host owners only: there is no Host
+capability for it yet (`audit.view` is per server). Lists the destructive
+calls the Host recorded before running them and the Host's change log,
+newest first: `{items, next}`. `limit` 1 to 100 (default 50), `cursor=`
+from `next`. Items: `{id, source, action, actor, deviceId, target, at,
+status, revision}`. `source` is `call` (a destructive call, with its
+`status`; refused calls are listed too) or `change` (a Host change, with
+its `revision`). The call record keeps the newest 10,000.
+`503 audit_unavailable` when the Host state cannot be read.
+
+## Unchanged Host paths
+
+Devices, link codes, owners and ownership keep their paths and success
+bodies. Their errors are now problem details (the old
+`{"error":{"code"}}` envelope's fields become extension members). Link
+status (`/v1/host/links/*`), sessions, PAKE, accounts, claim, invites,
+sign-in, discovery, `/v1/here` and updates are unchanged.

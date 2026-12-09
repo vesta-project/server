@@ -1284,7 +1284,7 @@ impl Call<'_> {
 }
 
 /// `bytes a-b/size` with `a <= b < size`.
-fn content_range(value: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn content_range(value: &str) -> Option<(u64, u64, u64)> {
     let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
     let (start, end) = range.split_once('-')?;
     let (start, end, total) = (decimal(start)?, decimal(end)?, decimal(total)?);
