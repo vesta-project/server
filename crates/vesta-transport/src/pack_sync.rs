@@ -24,23 +24,69 @@ pub(crate) fn dispatch(
     if *method != Method::GET {
         return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
     }
+    dispatch_legacy_paired(host, path.ends_with("/sync"), query, token, requester, tls)
+}
+
+pub(crate) fn dispatch_legacy_paired(
+    host: &NetworkHost,
+    sync: bool,
+    query: Option<&str>,
+    token: Option<&str>,
+    requester: Requester,
+    tls: &Material,
+) -> Reply {
+    paired(host, sync, query, token, requester, tls, false)
+}
+
+pub(crate) fn dispatch_native(
+    host: &NetworkHost,
+    sync: bool,
+    query: Option<&str>,
+    requester: Requester,
+    tls: &Material,
+) -> Reply {
+    paired(
+        host,
+        sync,
+        query,
+        Some("trusted-worker"),
+        requester,
+        tls,
+        true,
+    )
+}
+
+fn paired(
+    host: &NetworkHost,
+    sync: bool,
+    query: Option<&str>,
+    token: Option<&str>,
+    requester: Requester,
+    tls: &Material,
+    native: bool,
+) -> Reply {
     // Includes automatic/password pack roles; revocation is checked each time.
     let Ok(Ok((reference, _))) = host.with_policy(|p| {
         host.sessions()
             .authenticate_reference(token.unwrap_or(""), Instant::now(), p)
     }) else {
-        return error(StatusCode::FORBIDDEN, "pack_access_denied");
+        return if native && !sync {
+            error(StatusCode::UNAUTHORIZED, "pack_session_invalid")
+        } else {
+            error(StatusCode::FORBIDDEN, "pack_access_denied")
+        };
     };
     let release = match host.releases().offered() {
         Ok(Some(r)) => r,
         Ok(None) => return error(StatusCode::NOT_FOUND, "pack_not_published"),
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "pack_unavailable"),
     };
-    let Some((first, second)) = query.and_then(|q| q.split_once('&')) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_request");
-    };
     let artifact = release.artifact();
-    if path.ends_with("/sync") {
+    let pair = query.and_then(|q| q.split_once('&'));
+    if sync {
+        let Some((first, second)) = pair else {
+            return error(StatusCode::BAD_REQUEST, "invalid_request");
+        };
         let Some(installed) = first.strip_prefix("installed=").and_then(decimal) else {
             return error(StatusCode::BAD_REQUEST, "invalid_request");
         };
@@ -63,6 +109,19 @@ pub(crate) fn dispatch(
         value["allow_custom_content"] =
             serde_json::json!(host.releases().allow_custom_content().unwrap_or(false));
         return match tls.sign_pack(&mut value) {
+            // Only the outer fields change casing. The signed bytes, signing
+            // context, certificate and server identity stay the same.
+            Ok(v) if native => {
+                let mut reply = crate::routes::json(serde_json::json!({
+                    "payloadBase64": v["payload_base64"],
+                    "certificateBase64": v["certificate_base64"],
+                    "signatureBase64": v["signature_base64"],
+                }));
+                reply
+                    .headers_mut()
+                    .insert("cache-control", http::HeaderValue::from_static("no-store"));
+                reply
+            }
             Ok(v) => ok(v),
             Err(_) => error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -70,10 +129,17 @@ pub(crate) fn dispatch(
             ),
         };
     }
-    if first != format!("revision={}", release.revision())
-        || second != format!("sha256={}", artifact.sha256().to_hex())
-    {
-        return error(StatusCode::PRECONDITION_FAILED, "pack_release_conflict");
+    // The existing artifact URL can still serve the current pack without a
+    // selector. Paired sync pins both values from the verified statement.
+    if !native || query.is_some() {
+        let Some((first, second)) = pair else {
+            return error(StatusCode::BAD_REQUEST, "invalid_request");
+        };
+        if first != format!("revision={}", release.revision())
+            || second != format!("sha256={}", artifact.sha256().to_hex())
+        {
+            return error(StatusCode::PRECONDITION_FAILED, "pack_release_conflict");
+        }
     }
     let Some(permit) = requester.downloads.acquire(reference, requester.peer) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "download_busy");
@@ -84,13 +150,31 @@ pub(crate) fn dispatch(
     let Ok(body) = crate::ArtifactBody::new(file, artifact, permit) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "pack_unavailable");
     };
-    http::Response::builder()
+    let content_type = if native {
+        match artifact.format() {
+            ArtifactFormat::Vesta => "application/vnd.vesta.pack",
+            ArtifactFormat::Catalogue => "application/vnd.vesta.catalogue+json",
+            ArtifactFormat::Zip | ArtifactFormat::Mrpack => "application/zip",
+        }
+    } else {
+        "application/octet-stream"
+    };
+    let mut reply = http::Response::builder()
         .status(StatusCode::OK)
-        .header("content-type", "application/octet-stream")
+        .header("content-type", content_type)
         .header("content-length", artifact.size())
         .header("cache-control", "no-store")
         .body(crate::ReplyBody::Artifact(Box::new(body)))
-        .expect("fixed headers")
+        .expect("fixed headers");
+    if native {
+        reply.headers_mut().insert(
+            http::header::ETAG,
+            format!("\"{}\"", artifact.sha256().to_hex())
+                .parse()
+                .expect("hex hash ETag"),
+        );
+    }
+    reply
 }
 fn decimal(value: &str) -> Option<u64> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {

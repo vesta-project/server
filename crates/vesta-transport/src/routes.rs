@@ -241,17 +241,16 @@ pub(super) async fn route(
         }
         return error(StatusCode::NOT_FOUND, "endpoint_not_found");
     }
-    if matches!(
-        path.as_str(),
-        "/api/v3/manage/console/stream"
-            | "/api/v3/manage/files/follow"
-            | "/api/v3/manage/metrics/stream"
-    ) && method == Method::GET
-    {
-        return super::realtime::upgrade(request, state, None).await;
-    }
-    if path == "/api/v2/realtime" {
-        return super::realtime::upgrade(request, state, None).await;
+    use super::realtime::StreamKind;
+    let stream = match (&method, path.as_str()) {
+        (&Method::GET, "/api/v3/manage/console/stream") => Some(StreamKind::Console),
+        (&Method::GET, "/api/v3/manage/files/follow") => Some(StreamKind::FileFollow),
+        (&Method::GET, "/api/v3/manage/metrics/stream") => Some(StreamKind::Metrics),
+        (&Method::GET, "/api/v2/realtime") => Some(StreamKind::Pack),
+        _ => None,
+    };
+    if let Some(kind) = stream {
+        return super::realtime::upgrade(request, state, kind, None).await;
     }
     let error = |status, code| {
         if operational || path == "/api/v3/status" {

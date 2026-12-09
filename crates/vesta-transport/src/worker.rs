@@ -1,5 +1,5 @@
 //! Listener-free adapter for existing per-server management handlers.
-use http::{Method, Response};
+use http::{Method, Response, StatusCode};
 use vesta_control::worker::{ServerSubject, ServerWorker};
 
 /// Only server-relative management suffixes and allowlisted metadata cross this
@@ -39,7 +39,6 @@ fn dispatch_authorized(
     host: &vesta_control::host::NetworkHost,
     request: WorkerRequest<'_>,
 ) -> crate::Reply {
-    use http::StatusCode;
     let suffix = request.path.trim_start_matches('/');
     if suffix.is_empty()
         || suffix.contains('?')
@@ -126,10 +125,12 @@ pub(crate) fn dispatch_host(
     let path = request.path;
     let reply = if let Some(suffix) = path.strip_prefix("manage/") {
         if matches!(suffix, "pack/sync" | "pack/artifact") {
-            crate::pack_sync::dispatch(
+            if *request.method != Method::GET {
+                return crate::manage::error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+            }
+            crate::pack_sync::dispatch_legacy_paired(
                 &host,
-                request.method,
-                &format!("/api/v3/manage/{suffix}"),
+                suffix == "pack/sync",
                 request.query,
                 Some("trusted-worker"),
                 crate::routes::Requester {
@@ -142,9 +143,7 @@ pub(crate) fn dispatch_host(
             request.path = suffix;
             dispatch_authorized(&host, request)
         }
-    } else if matches!(path, "pack/status" | "pack/artifact" | "status")
-        && *request.method == Method::GET
-    {
+    } else if matches!(path, "pack/status" | "status") && *request.method == Method::GET {
         // Only the read routes. Tickets are issued by the host router, and the
         // legacy per-server identity and ticket routes stay unreachable here.
         let mapped = if path == "status" {

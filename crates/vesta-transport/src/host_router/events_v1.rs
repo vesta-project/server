@@ -71,6 +71,8 @@ pub(super) enum Gate {
     Removed,
     /// `status.view` on the server.
     Status,
+    /// `pack.download` on the server, for changes to the offered pack.
+    Pack,
     /// `tasks.view` on the server.
     Tasks,
     /// `host.view`.
@@ -442,7 +444,11 @@ fn sample_server(s: &mut Sampler, pass: &mut Pass, id: Uuid, observed: EventSamp
                     "resource.changed",
                     Some(id),
                     Some(format!("resource:{id}:{name}")),
-                    Gate::Status,
+                    if name == "packSync" {
+                        Gate::Pack
+                    } else {
+                        Gate::Status
+                    },
                     json!({"serverId": id, "resource": name, "revision": revision}),
                 ));
             }
@@ -669,6 +675,9 @@ fn visible(event: &Event, view: &View, before: &HashSet<Uuid>) -> Option<serde_j
         }
         Gate::Status => caps
             .filter(|c| c.contains(&Capability::StatusView))
+            .map(|_| event.data.clone()),
+        Gate::Pack => caps
+            .filter(|c| c.contains(&Capability::PackDownload))
             .map(|_| event.data.clone()),
         Gate::Tasks => caps
             .filter(|c| c.contains(&Capability::TasksView))

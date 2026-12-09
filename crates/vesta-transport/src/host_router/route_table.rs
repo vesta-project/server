@@ -5,6 +5,7 @@
 //! their facts from this table, so a route's policy lives in one row.
 //! Per-server management suffixes forwarded to a worker are listed by area;
 //! the worker's own handlers own the exact sub-routes and their capabilities.
+use crate::realtime::StreamKind;
 use http::Method;
 use vesta_control::identity::Capability;
 
@@ -90,7 +91,7 @@ pub(super) enum Handler {
     SessionComplete,
     /// PAKE, account proof, claim, link submission, invite redemption, sign-in.
     Pairing,
-    Stream,
+    Stream(StreamKind),
     CreateUpload,
     Realtime,
     /// `GET /v1/events`: the Host events stream (`host-events-v1`).
@@ -171,6 +172,8 @@ pub(super) enum Handler {
     ServerStartup,
     ServerStorage,
     PackTicket,
+    PackSync,
+    PackArtifact,
     Worker,
     HostAccess,
     HostInfo,
@@ -245,6 +248,9 @@ impl Route {
                 | Handler::ServerWorlds
                 | Handler::ServerSoftware
                 | Handler::ServerPack
+                | Handler::PackTicket
+                | Handler::PackSync
+                | Handler::PackArtifact
                 | Handler::ServerResourcePacks
                 | Handler::ServerContent
                 | Handler::ServerAutomation
@@ -273,6 +279,9 @@ impl Route {
     /// device reads it over PAKE, whose bytes stay as they are.
     pub fn problem_errors(&self) -> bool {
         self.native()
+            || matches!(self.handler, Handler::Stream(_))
+                && !self.path.contains("/manage/")
+                && !self.path.ends_with("/realtime")
             || matches!(
                 self.handler,
                 Handler::OwnersList
@@ -582,10 +591,57 @@ pub(super) static ROUTES: &[Route] = &[
     enroll("/v1/host/sign-in", H::Pairing, Pool::Enrollment),
     row(V::Delete, "/v1/host/sessions/current", H::Logout),
     // Streams: WebSocket upgrades authenticated by the host session.
-    server(V::Get, "/v1/servers/{id}/manage/console/stream", H::Stream),
-    server(V::Get, "/v1/servers/{id}/manage/files/follow", H::Stream),
-    server(V::Get, "/v1/servers/{id}/manage/metrics/stream", H::Stream),
-    server(V::Get, "/v1/servers/{id}/realtime", H::Stream),
+    row(
+        V::Get,
+        "/v1/servers/{id}/console/stream",
+        H::Stream(StreamKind::Console),
+    ),
+    server(
+        V::Get,
+        "/v1/servers/{id}/files/follow",
+        H::Stream(StreamKind::FileFollow),
+    ),
+    row(
+        V::Get,
+        "/v1/servers/{id}/metrics/stream",
+        H::Stream(StreamKind::Metrics),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/console/stream",
+        H::NativeMethod("GET"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/files/follow",
+        H::NativeMethod("GET"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/metrics/stream",
+        H::NativeMethod("GET"),
+    ),
+    // Existing Host names use the same producers until the alias prune.
+    server(
+        V::Get,
+        "/v1/servers/{id}/manage/console/stream",
+        H::Stream(StreamKind::Console),
+    ),
+    server(
+        V::Get,
+        "/v1/servers/{id}/manage/files/follow",
+        H::Stream(StreamKind::FileFollow),
+    ),
+    server(
+        V::Get,
+        "/v1/servers/{id}/manage/metrics/stream",
+        H::Stream(StreamKind::Metrics),
+    ),
+    server(
+        V::Get,
+        "/v1/servers/{id}/realtime",
+        H::Stream(StreamKind::Pack),
+    ),
     row(V::Get, "/v1/host/realtime", H::Realtime),
     // The Host events stream (SSE, `host-events-v1`). The handler checks the
     // session and filters every delivery by the caller's current grants; an
@@ -1213,7 +1269,7 @@ pub(super) static ROUTES: &[Route] = &[
         H::NativeMethod("PUT, DELETE"),
     ),
     // Console history pages; a command is arbitrary game input, so it is
-    // audited. The console stream stays on `manage/console/stream`.
+    // audited. The console stream has its own upgrade row.
     v1_read("/v1/servers/{id}/console", H::ServerConsole, true, false),
     Route {
         destructive: Some("console.command"),
@@ -1226,7 +1282,7 @@ pub(super) static ROUTES: &[Route] = &[
     ),
     // Metrics history: the handler sets a strong ETag from the metrics
     // revision and answers `If-None-Match` from it. Current values are in
-    // the server summary and the stream (`manage/metrics/stream`).
+    // the server summary and the stream (`metrics/stream`).
     v1_read("/v1/servers/{id}/metrics", H::ServerMetrics, true, false),
     row(V::Any, "/v1/servers/{id}/metrics", H::NativeMethod("GET")),
     v1_read(
@@ -1682,11 +1738,23 @@ pub(super) static ROUTES: &[Route] = &[
     ),
     server(V::Any, "/v1/servers/{id}/manage/startup", H::ServerStartup),
     server(V::Any, "/v1/servers/{id}/manage/storage", H::ServerStorage),
-    server(V::Post, "/v1/servers/{id}/pack/ticket", H::PackTicket),
+    row(V::Post, "/v1/servers/{id}/pack/ticket", H::PackTicket),
+    v1_read("/v1/servers/{id}/pack/sync", H::PackSync, true, false),
     Route {
         ticket: true,
-        ..server(V::Get, "/v1/servers/{id}/pack/artifact", H::Worker)
+        ..server(V::Get, "/v1/servers/{id}/pack/artifact", H::PackArtifact)
     },
+    row(V::Any, "/v1/servers/{id}/pack/sync", H::NativeMethod("GET")),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/artifact",
+        H::NativeMethod("GET"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/pack/ticket",
+        H::NativeMethod("POST"),
+    ),
     // One server, forwarded to its worker.
     Route {
         fence: Fence::Preparing,
@@ -2319,9 +2387,8 @@ mod tests {
                 "{method} {path}"
             );
         }
-        // The old routes and the follow stream are unchanged.
-        let follow = lookup(&Method::GET, &format!("{server}/manage/files/follow"));
-        assert_eq!(follow.handler, Handler::Stream);
+        let follow = lookup(&Method::GET, &format!("{server}/files/follow"));
+        assert_eq!(follow.handler, Handler::Stream(StreamKind::FileFollow));
         let old = lookup(&Method::POST, &format!("{server}/manage/files/delete"));
         assert_eq!(
             (old.handler, old.destructive),
@@ -3175,7 +3242,9 @@ mod tests {
             Handler::PackTicket
         );
         let artifact = lookup(&Method::GET, &format!("{server}/pack/artifact"));
-        assert!(artifact.handler == Handler::Worker && artifact.ticket);
+        assert!(artifact.handler == Handler::PackArtifact && artifact.ticket);
+        let sync = lookup(&Method::GET, &format!("{server}/pack/sync"));
+        assert!(sync.handler == Handler::PackSync && !sync.ticket && sync.query);
         // Old routes keep working, fenced as before; the ones that overwrite
         // the server's files or publish are now audited too.
         for (path, destructive) in [

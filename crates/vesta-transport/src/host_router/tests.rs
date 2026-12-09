@@ -1457,21 +1457,28 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
     let ticket_auth = format!("Bearer {}", ticket["ticket"].as_str().unwrap());
     // A ticket is a credential only for the artifact download it was issued for,
     // and a misuse elsewhere neither works nor spends it.
-    for (method, path) in [
-        ("GET", format!("/v1/servers/{server}/manage/pack/artifact")),
-        ("POST", format!("/v1/servers/{server}/pack/artifact")),
-        ("GET", format!("/v1/servers/{server}/manage/server")),
+    for (method, path, expected) in [
+        (
+            "GET",
+            format!(
+                "/v1/servers/{server}/pack/sync?installed=0&nonce={}",
+                "0".repeat(32)
+            ),
+            401,
+        ),
+        ("POST", format!("/v1/servers/{server}/pack/artifact"), 405),
+        ("GET", format!("/v1/servers/{server}/manage/server"), 401),
     ] {
         assert_eq!(
             wire.request(method, &path, Value::Null, Some(&ticket_auth))
                 .0,
-            401,
+            expected,
             "{method} {path}"
         );
     }
     // Tickets come only from POST pack/ticket on the host router; the legacy
     // per-server ticket and identity routes are not reachable through a worker.
-    for path in ["pack/ticket", "pack/../pack/status", "auth/password"] {
+    for path in ["pack/../pack/status", "auth/password"] {
         assert_eq!(
             wire.request(
                 "GET",
@@ -1494,6 +1501,14 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
         .0,
         404
     ); // valid ticket, no published pack
+    let (status, refused) = wire.request(
+        "GET",
+        ticket["artifactUrl"].as_str().unwrap(),
+        Value::Null,
+        Some(&ticket_auth),
+    );
+    assert_eq!(status, 401);
+    assert_eq!(refused["code"], "invalid_session");
     drop(wire);
     let mut wire = Wire::connect(transport.local_addr());
     assert_eq!(
@@ -1552,15 +1567,32 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
         304
     );
     drop(file_wire);
+    let mut refusal = Wire::connect(transport.local_addr());
+    let console = format!("/v1/servers/{server}/console/stream");
+    let (status, _, _) = refusal.raw("POST", &console, "", b"");
+    assert_eq!(status, 405);
+    assert_eq!(refusal.3["allow"], "GET");
+    let (status, problem) = refusal.request("GET", &console, Value::Null, None);
+    assert_eq!(status, 401);
+    assert_eq!(problem["code"], "invalid_session");
+    let (status, problem) = refusal.request(
+        "GET",
+        &format!("{console}?installed=0"),
+        Value::Null,
+        Some(&owner),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(problem["code"], "invalid_request");
+    drop(refusal);
     let mut streams = Vec::new();
     for suffix in [
-        "manage/console/stream",
-        "manage/files/follow?path=config/test.json",
-        "manage/metrics/stream",
+        "console/stream",
+        "files/follow?path=config/test.json",
+        "metrics/stream",
         "realtime?installed=0",
     ]
     .into_iter()
-    .chain(std::iter::repeat_n("manage/console/stream", 5))
+    .chain(std::iter::repeat_n("console/stream", 5))
     {
         let mut stream = Wire::connect(transport.local_addr());
         let upgrade = format!(

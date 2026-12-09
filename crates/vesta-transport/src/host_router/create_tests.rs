@@ -4064,9 +4064,68 @@ fn v1_pack_draft_uploads_plans_and_releases() {
         .unwrap()
         .trim_matches('"')
         .to_owned();
-    let (status, summary, _) = send(&host.owner, "PATCH", &base, &if_match(&tag), minimum);
+    let (status, summary, headers) = send(&host.owner, "PATCH", &base, &if_match(&tag), minimum);
     assert_eq!(status, 200, "{summary}");
     assert_eq!(summary["minimumRelease"], "1", "{summary}");
+
+    let worker = host.router.import_worker(server_id).unwrap();
+    let marker = || worker.event_sample().unwrap().resources["packSync"].clone();
+    let before = marker();
+    let (status, _, _) = send(
+        &host.owner,
+        "PATCH",
+        &base,
+        &if_match(headers["etag"].to_str().unwrap().trim_matches('"')),
+        br#"{"clientMode":{"mode":"custom","allowCustomContent":false,"requireUpdate":false}}"#,
+    );
+    assert_eq!(status, 200);
+    assert_ne!(marker(), before);
+    let before_sync = marker();
+    let nonce = "0".repeat(32);
+    let sync = format!("{base}/sync?installed=0&nonce={nonce}");
+    let (status, statement, headers) = send(&host.owner, "GET", &sync, "", b"");
+    assert_eq!(status, 200, "{statement}");
+    assert_eq!(headers["cache-control"], "no-store");
+    let payload: Value = serde_json::from_slice(
+        &STANDARD
+            .decode(statement["payloadBase64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["server_id"], server);
+    assert_eq!(payload["nonce"], nonce);
+    assert_eq!(payload["minimum_revision"], "1");
+    assert_eq!(
+        marker(),
+        before_sync,
+        "serving the offer is not a new offer"
+    );
+    let artifact = format!("{base}/artifact");
+    let issue = || {
+        let (status, issued, _) = send(&host.owner, "POST", &format!("{base}/ticket"), "", b"");
+        assert_eq!(status, 200);
+        assert_eq!(issued["artifactUrl"], artifact);
+        format!("Bearer {}", issued["ticket"].as_str().unwrap())
+    };
+    let sha = payload["sha256"].as_str().unwrap();
+    let path = |revision: &str| format!("{artifact}?revision={revision}&sha256={sha}");
+    let stale = issue();
+    let (status, problem, _) = send(&stale, "GET", &path("99"), "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("pack_release_conflict"))
+    );
+    let ticket = issue();
+    let path = path(payload["revision"].as_str().unwrap());
+    let mut wire = host.wire();
+    let (status, bytes, tag) = wire.raw("GET", &path, &format!("Authorization: {ticket}\r\n"), b"");
+    assert_eq!(status, 200);
+    assert_eq!(tag.as_deref(), Some(format!("\"{sha}\"").as_str()));
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sha);
+    assert_eq!(bytes.len().to_string(), payload["size"].as_str().unwrap());
+    assert_eq!(send(&ticket, "GET", &path, "", b"").0, 401);
+    let wrong_server = path.replace(&server, &Uuid::new_v4().to_string());
+    assert_eq!(send(&issue(), "GET", &wrong_server, "", b"").0, 401);
 }
 
 /// A small resource pack archive: metadata and one language file.

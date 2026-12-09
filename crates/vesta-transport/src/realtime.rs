@@ -147,14 +147,23 @@ impl Sockets {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StreamKind {
+    Console,
+    FileFollow,
+    Metrics,
+    Pack,
+}
+
 pub(super) async fn upgrade(
     mut request: Request<Incoming>,
     state: Arc<Shared>,
+    kind: StreamKind,
     host_reservation: Option<Arc<()>>,
 ) -> Reply {
-    let console = request.uri().path() == "/api/v3/manage/console/stream";
-    let follow = request.uri().path() == "/api/v3/manage/files/follow";
-    let metrics = request.uri().path() == "/api/v3/manage/metrics/stream";
+    let console = kind == StreamKind::Console;
+    let follow = kind == StreamKind::FileFollow;
+    let metrics = kind == StreamKind::Metrics;
     let management = console || follow || metrics;
     let error = |status, code| {
         if management {
@@ -216,7 +225,11 @@ pub(super) async fn upgrade(
     {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    let secret = if request.headers().get_all("authorization").iter().count() == 1 {
+    let secret = if host_reservation.is_some() && management {
+        // The Host already authenticated the real session and resolved its
+        // worker subject. This marker never travels over the network.
+        Some(zeroize::Zeroizing::new("trusted-worker".to_owned()))
+    } else if request.headers().get_all("authorization").iter().count() == 1 {
         request
             .headers()
             .get("authorization")
@@ -238,7 +251,7 @@ pub(super) async fn upgrade(
     // Its cached version uses http 0.2; copy observed headers into that API.
     let mut handshake = tungstenite::http::Request::builder()
         .method("GET")
-        .uri("/api/v2/realtime");
+        .uri(request.uri().path());
     for name in [
         "connection",
         "upgrade",

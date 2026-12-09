@@ -169,8 +169,8 @@ automation jobs keep their own routes for now.
 
 The Host advertises `server-files-v1` in `GET /v1/host`. The old
 `manage/files*`, `manage/trash*` and `manage/files/uploads*` routes stay
-until older launchers are retired. `manage/files/follow` (the append
-stream) is unchanged.
+until older launchers are retired. File append streaming uses `GET
+files/follow?path=&cursor=` (see Per-server streams).
 
 A file is named by one `path` query parameter, a root-relative path with
 `/` separators, percent-encoded once (`?path=config%2Fexample.toml`).
@@ -546,10 +546,8 @@ and `custom-jar/apply` are now audited too (`software.apply`,
 
 The Host advertises `server-pack-v1` in `GET /v1/host`. The routes live
 under `/v1/servers/{id}/pack`. The old `manage/pack*` routes and their
-confirmation tokens stay until older launchers are retired. The public pack
-paths are unchanged: `/v1/servers/{id}/resource-packs/*`,
-`POST /v1/servers/{id}/pack/ticket` and the ticketed
-`GET /v1/servers/{id}/pack/artifact`.
+confirmation tokens stay until older launchers are retired. Anonymous
+Minecraft resource packs keep `/v1/servers/{id}/resource-packs/*`.
 
 Capabilities are the old ones. The summary needs `status.view`, and its
 `clientMode` member also needs `pack.edit` (null without it). Every draft,
@@ -563,6 +561,31 @@ admin role, or `content.install`. A missing capability is
 (`409 modpack_requires_stopped`).
 
 Revisions and releases are decimal strings.
+
+### Paired client-pack delivery
+
+- `GET pack/sync?installed=<revision>&nonce=<32 hex digits>` needs a
+  Host session with `pack.download`. It returns a bare
+  `{payloadBase64, certificateBase64, signatureBase64}` statement, bound to
+  the Host's TLS identity, server ID, installed revision and nonce. The
+  signed payload and the `vesta-pack-sync-v1` signing context stay as
+  before. Verify them before acting on the release, minimum revision and hash.
+- `POST pack/ticket` with the same session returns `{ticket, artifactUrl}`.
+  The ticket is single-use, lasts 30 seconds and is bound to the server and
+  current grant generation. Send it as the bearer only to
+  `GET pack/artifact?revision=<release>&sha256=<hash>`. A different offered
+  release gives `412 pack_release_conflict`. A refused or interrupted
+  download needs a fresh ticket. The existing artifact URL also serves the
+  current release without a selector.
+- The launcher's link check refreshes on Host `resource.changed` events
+  with `resource: "packSync"`, after a reset, and on its periodic fallback.
+  Each check reads a fresh signed statement. It does not download the pack.
+
+| Older Host path | v1 used by the launcher |
+|---|---|
+| `GET manage/pack/sync` | `GET pack/sync` |
+| `GET manage/pack/artifact` | `POST pack/ticket` then `GET pack/artifact` |
+| `GET realtime?installed=` | `GET /v1/events` with `resource: "packSync"` |
 
 ### Summary
 
@@ -1080,8 +1103,8 @@ putting them back, so the launcher asks for no confirmation.
 
 - `GET console?before=&limit=` returns `{items, next, forwardCursor,
   latestCursor}`. `next` reads the page before this one; `?cursor=
-  <forwardCursor>` reads what arrived after it. The live stream stays on
-  `manage/console/stream`.
+  <forwardCursor>` reads what arrived after it. The live stream is
+  `GET console/stream`.
 - `POST console {command, expectedGeneration}` sends one line. It is
   audited as `console.command`.
 
@@ -1097,7 +1120,7 @@ putting them back, so the launcher asks for no confirmation.
   and `If-None-Match` reads only that revision before answering `304`.
 - Current values are in the server summary (`metrics: {sample, revision,
   lastAtMs}` for callers with `metrics.view`) and on
-  `manage/metrics/stream`.
+  `GET metrics/stream`.
 - `GET metrics/settings` returns `{revision, source, settings,
   commandPolling, storageBytes, commandPollingWritesConsole}` with its
   `ETag` (`revision` is `"0"` until the first save; needs `config.view`).
@@ -1168,6 +1191,20 @@ reply carries the new `revision`.
 | `access-sources` | not moved yet; stays on the old route |
 
 The old routes keep working.
+
+### Per-server streams
+
+Use a Host session bearer to open the WebSocket. Console and metrics have
+no query. File follow requires a form-encoded relative `path` and accepts
+the last byte `cursor`. The routes still check `console.read`, `metrics.view`
+and `files.read` respectively. Framing, redaction, cursor and reconnect
+behavior stay the same. Wrong methods return `405` with `Allow: GET`.
+
+| Older Host path | v1 used by clients |
+|---|---|
+| `GET manage/console/stream` | `GET console/stream` |
+| `GET manage/files/follow` | `GET files/follow` |
+| `GET manage/metrics/stream` | `GET metrics/stream` |
 
 ## Content, automations and notifications
 
@@ -1655,7 +1692,7 @@ as opaque.
 | `server.removed` | `{serverId}` | callers who saw the server |
 | `operation.progress` | `{serverId, operationId, kind, state, progressPercent}` | `tasks.view` on the server |
 | `operation.finished` | `{serverId, operationId, kind, state, outcome}` | `tasks.view` on the server |
-| `resource.changed` | `{serverId, resource, revision}` | `status.view` on the server |
+| `resource.changed` | `{serverId, resource, revision}` | `status.view` on the server, or `pack.download` for `packSync` |
 | `host.update` | `{event, data}`: what `/v1/host/update/events` sends | `host.view` |
 
 `server.state` holds the card fields of `GET /v1/servers` that change by
@@ -1663,7 +1700,7 @@ themselves. Its `revision` increases on each change within one Host run: use
 it to tell whether an open workspace summary (`GET /v1/servers/{id}`) is
 stale. `resource` is one of `appearance`, `accessSources`, `roles`, `members`,
 `properties`, `files`, `sleep`, `motd`, `backupSettings`, `backups`,
-`software`, `java`, `pack`, `content`, `automations`, `players` and
+`software`, `java`, `pack`, `packSync`, `content`, `automations`, `players` and
 `worlds`. Unknown names may be added; ignore them. Operations are the
 server's operations journal (power, console commands, moderation and other
 journal work). Detail stays on `GET operations/{opId}`. No event carries a

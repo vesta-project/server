@@ -925,7 +925,10 @@ impl Application {
             }
             // So do the chunks of a `/v1/host/uploads` upload.
             Handler::HostUploadChunk => return self.host_upload_chunk(route, request).await,
-            Handler::Stream => return self.stream(request, peer).await,
+            Handler::Stream(_) if !route.query && request.uri().query().is_some() => {
+                return problem::reply(StatusCode::BAD_REQUEST, "invalid_request");
+            }
+            Handler::Stream(kind) => return self.stream(request, peer, kind).await,
             _ => {}
         }
         let method = request.method().clone();
@@ -1466,6 +1469,8 @@ impl Application {
             | Handler::ServerStartup
             | Handler::ServerStorage
             | Handler::PackTicket
+            | Handler::PackSync
+            | Handler::PackArtifact
             | Handler::ServerPower
             | Handler::ServerOperations
             | Handler::ServerFiles
@@ -2063,6 +2068,9 @@ impl Application {
                 .server_details(id, route.handler == Handler::ServerStorageV1);
         }
         if route.handler == Handler::PackTicket {
+            if !bytes.is_empty() {
+                return problem::reply(StatusCode::BAD_REQUEST, "invalid_request");
+            }
             let host = match worker.authorize(subject.clone()) {
                 Ok(host) => host,
                 Err(error) => return crate::manage::management_error(error),
@@ -2094,6 +2102,22 @@ impl Application {
             );
             return routes::json(
                 json!({"ticket":ticket,"artifactUrl":format!("/v1/servers/{id}/pack/artifact")}),
+            );
+        }
+        if matches!(route.handler, Handler::PackSync | Handler::PackArtifact) {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::pack_sync::dispatch_native(
+                &host,
+                route.handler == Handler::PackSync,
+                query,
+                routes::Requester {
+                    downloads: self.downloads.clone(),
+                    peer: peer.ip(),
+                },
+                &self.tls,
             );
         }
         // Changing server-port in the server's settings: the port must be free on this
@@ -2210,7 +2234,12 @@ fn lan(ip: std::net::IpAddr) -> bool {
 }
 
 impl Application {
-    async fn stream(self: &Arc<Self>, mut request: Request<Incoming>, peer: SocketAddr) -> Reply {
+    async fn stream(
+        self: &Arc<Self>,
+        mut request: Request<Incoming>,
+        peer: SocketAddr,
+        kind: realtime::StreamKind,
+    ) -> Reply {
         if request.headers().get_all("authorization").iter().count() != 1 {
             return failure(StatusCode::UNAUTHORIZED, "invalid_session");
         }
@@ -2223,17 +2252,11 @@ impl Application {
             .path()
             .strip_prefix("/v1/servers/")
             .unwrap_or("");
-        let Some((id, suffix)) = rest.split_once('/') else {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+        let Some((id, _)) = rest.split_once('/') else {
+            return failure(StatusCode::NOT_FOUND, "server_not_found");
         };
-        if !matches!(
-            suffix,
-            "manage/console/stream" | "manage/files/follow" | "manage/metrics/stream" | "realtime"
-        ) {
-            return failure(StatusCode::NOT_FOUND, "not_found");
-        }
         let Ok(id) = Uuid::parse_str(id) else {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+            return failure(StatusCode::NOT_FOUND, "server_not_found");
         };
         let app = self.clone();
         let session = token.clone();
@@ -2252,7 +2275,7 @@ impl Application {
                     .effective_role(d.account_id, id)
                     .is_ok_and(|r| r.is_some())
                 {
-                    return Err(failure(StatusCode::NOT_FOUND, "not_found"));
+                    return Err(failure(StatusCode::NOT_FOUND, "server_not_found"));
                 }
                 if router.identity.state.server(id).is_ok_and(|entry| {
                     entry.is_some_and(|entry| {
@@ -2281,23 +2304,6 @@ impl Application {
             Ok(Err(e)) => return e,
             _ => return failure(StatusCode::SERVICE_UNAVAILABLE, "host_busy"),
         };
-        let pack = suffix == "realtime";
-        let query = request
-            .uri()
-            .query()
-            .map(|q| format!("?{q}"))
-            .unwrap_or_default();
-        *request.uri_mut() = if pack {
-            format!("/api/v2/realtime{query}")
-        } else {
-            format!("/api/v3/{suffix}{query}")
-        }
-        .parse()
-        .unwrap();
-        request.headers_mut().insert(
-            "authorization",
-            http::HeaderValue::from_static("Bearer host-trusted-subject-marker-000000000000000"),
-        );
         let (stop, stopped) = watch::channel(false);
         let runtime = tokio::runtime::Handle::current();
         let downloads = Arc::new(Downloads::new(DOWNLOADS));
@@ -2351,13 +2357,15 @@ impl Application {
                 reservation: Arc::downgrade(&reservation),
             });
         }
-        if pack {
-            let ticket = shared.host.with_policy(|p| {
+        // The legacy Host pack socket still uses the existing realtime ticket
+        // producer. Native pack refresh subscribes to Host events instead.
+        if kind == realtime::StreamKind::Pack {
+            let ticket = shared.host.with_policy(|policy| {
                 shared.host.sessions().issue_ticket_for(
-                    "host-trusted-subject-marker-000000000000000",
+                    "trusted-worker",
                     vesta_control::pack_access::TicketPurpose::Realtime,
                     std::time::Instant::now(),
-                    p,
+                    policy,
                 )
             });
             let Ok(Ok(ticket)) = ticket else {
@@ -2365,10 +2373,12 @@ impl Application {
             };
             request.headers_mut().insert(
                 "authorization",
-                format!("Bearer {}", ticket.expose()).parse().unwrap(),
+                format!("Bearer {}", ticket.expose())
+                    .parse()
+                    .expect("ticket header"),
             );
         }
-        let reply = realtime::upgrade(request, shared, Some(reservation)).await;
+        let reply = realtime::upgrade(request, shared, kind, Some(reservation)).await;
         if reply.status() != StatusCode::SWITCHING_PROTOCOLS {
             return reply;
         }
