@@ -909,6 +909,103 @@ A draft edit that names the upload uses it up; naming an incomplete one is
 | `resource-packs/plan` + `resource-packs/apply` | `POST resource-packs/plans` + `POST resource-packs/plans/{planId}/apply` |
 | `resource-packs/recovery/abandon` | `POST operations/resource-pack-activation-<id>/resolve {choice:"keepCurrent"}` |
 
+## Server settings documents
+
+Each area is its own document under `/v1/servers/{id}` with its own
+revision, and the Host advertises one capability per area in `GET /v1/host`:
+`server-appearance-v1`, `server-motd-v1`, `server-sleep-v1`,
+`server-eula-v1`, `server-properties-v1`, `server-java-v1`,
+`server-audit-v1` and (with Host storage) `server-storage-v1`. Revisions
+are opaque strings. A read returns `revision` in the body and, where the
+body is the whole document, as a strong `ETag`. Every write takes
+`If-Match: "<revision>"`: without it the answer is
+`428 precondition_required`, and over an old revision it is
+`412 precondition_failed` with `currentRevision`. A write sent again with
+the same `If-Match` and body returns the first result for appearance, the
+launcher icon, MOTD, EULA and properties. Sleep keeps no receipt, so a
+repeat after success is `412`. Unknown members are `400 invalid_request`
+and values outside the rules are `422 settings_invalid`. A stranger gets
+`404 server_not_found`. A role without the right permission gets
+`403 management_forbidden`. Writes are refused with `409` while a Host
+update prepares or cuts over, as on the old routes.
+
+There are no confirmation tokens. The EULA is accepted only by a request
+that says `accepted: true`. A security-weakening `server.properties` change
+applies in one request, and the launcher warns while it is being edited.
+
+- `GET appearance` returns `{revision, name, description, iconSource,
+  iconRevision}`. `PATCH appearance {name?, description?, iconSource?}`
+  returns the document. It needs `config.edit`.
+- `GET appearance/icon` returns the launcher icon as `image/png` with its
+  `ETag` (`304` on `If-None-Match`), or `404 icon_not_found`. `PUT
+  appearance/icon` takes the PNG as the body (at most 256 KiB, no upload).
+  Use `If-None-Match: *` to add one, or `If-Match: "<iconRevision>"` to
+  replace it. The reply is `{iconRevision}`; an image that isn't a valid
+  icon is `422 icon_invalid`. `DELETE appearance/icon` with `If-Match`
+  returns `204`.
+- `GET appearance/game-icon` returns the in-game `server-icon.png` (needs
+  `status.view`).
+- `GET motd` returns `{revision, states, normalIconPng, loginMessage,
+  placeholders}`. `states` is keyed by lifecycle state, named as the server
+  summary's `lifecycle` does (`sleeping`, `crash_loop`, ...). Each is
+  `{template, versionName, maximumPlayers, iconPng}`. `revision` is `"0"`
+  until the first save. `PATCH motd {states?, normalIconPng?,
+  loginMessage?}` replaces each named state whole and keeps the rest.
+- `POST motd/preview {state, document?}` renders one state. `document` is
+  an unsaved MOTD patch over the saved document. It changes nothing, so it
+  needs no `Idempotency-Key`. The reply is `{preview, placeholders}`.
+- `GET sleep` returns `{revision, enabled, offlineStatus, wakeOnJoin,
+  idleSeconds, warningSeconds, startCooldownSeconds, gamePortKnown,
+  blocker}`. `PATCH sleep` takes any of the first six members. Whether the
+  server starts with the Agent stays in the server settings.
+- `GET eula` returns `{accepted, revision}`. `revision` is the SHA-256 of
+  `eula.txt`, or `"absent"` without one. `PUT eula {accepted}` writes
+  exactly that answer.
+- `GET properties` returns `{values, revision}`, where `revision` is the
+  file's SHA-256. `PATCH properties {values: {...}}` (1 to 32 keys) returns
+  the document and `restartNeeded: true`. It is audited as
+  `config.server_properties`.
+- `GET java` returns the Java inventory and the software `revision`. `PUT
+  java {runtime}` takes `If-Match` on that revision. `runtime` is exactly
+  one of `{id}` (an installed runtime), `{path}` or `{major}` (8 to 99).
+  `{major}` picks the installed managed runtime of that version, or
+  downloads one first. The reply is
+  `202` with an operation (`software-<jobId>`, kind `software.javaSelect`
+  or `software.javaDownload`) that downloads, then selects. Java belongs to
+  the Host owner with `content.install`. A server whose launch Vesta
+  doesn't manage answers `503 software_runtime_unavailable`.
+- `GET audit?cursor=&limit=` returns `{items: [{atMs, action, outcome,
+  actor, target}], next}`. `limit` is 1 to 200 (default 50). Actors and
+  targets are redacted as on the old route.
+- `GET storage` returns this server's storage (`bytes`, `parts`, `largest`,
+  `volume`, `measuredAt`). It needs `storage.view`.
+
+SFTP belongs to the Host. Through a Host, a server's SFTP is refused for
+everyone, owner included (`403 management_forbidden`), as the old
+`manage/sftp*` routes already are. The `sftp`, `sftp/keys` and
+`sftp/keys/{id}` paths are kept so that a later Host-level design can use
+them. No capability is advertised for them. A `DELETE sftp/keys/{id}` is
+still recorded as `sftp.key.revoke`, and so is the old route's.
+
+### Old routes
+
+| old `manage/` route | v1 |
+|---|---|
+| `PATCH server` | `PATCH appearance` |
+| `server/icon` | `GET`/`PUT`/`DELETE appearance/icon` |
+| `server/game-icon` | `GET appearance/game-icon` |
+| `motd/policy` | `GET`/`PATCH motd` |
+| `motd/preview` | `POST motd/preview` |
+| `sleep/policy` | `GET`/`PATCH sleep` (startup stays in the server settings) |
+| `GET eula`, `POST eula` | `GET eula`, `PUT eula` |
+| `config/server-properties` | `GET`/`PATCH properties` (no confirmation token) |
+| `java`, `java/select`, `java/download` | `GET java`, `PUT java {runtime}` |
+| `sftp`, `sftp/keys`, `sftp/keys/{id}` | same paths; Host-owned, refused through a Host |
+| `audit` | `GET audit` |
+| `storage` | `GET storage` |
+
+The old routes keep working.
+
 ## Removed servers
 
 The Host advertises `removed-servers-v1` in `GET /v1/host`. The old

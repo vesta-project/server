@@ -1443,6 +1443,8 @@ impl Application {
             | Handler::ServerSoftware
             | Handler::ServerPack
             | Handler::ServerResourcePacks
+            | Handler::ServerDocuments
+            | Handler::ServerStorageV1
             | Handler::Worker => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
@@ -1495,6 +1497,14 @@ impl Application {
                     "server-software-v1",
                     "server-pack-v1",
                     "server-resource-packs-v1",
+                    // Settings documents with their own revisions (slice 4e-1).
+                    "server-appearance-v1",
+                    "server-motd-v1",
+                    "server-sleep-v1",
+                    "server-eula-v1",
+                    "server-properties-v1",
+                    "server-java-v1",
+                    "server-audit-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1521,6 +1531,7 @@ impl Application {
                 }
                 if self.router.imports.is_some() {
                     capabilities.extend(["server-storage", "storage-cleanup"]);
+                    capabilities.push("server-storage-v1");
                 }
                 let mut value = json!({"hostId":s.host_id,"name":self.router.display_name(),"fingerprint":self.tls.fingerprint().unwrap_or_default(),"endpoints":[],"authGeneration":s.auth_generation.to_string(),"revision":s.revision.to_string(),"role":owner.map(host_role_name),"capabilities":capabilities});
                 value["hostCapabilities"] =
@@ -1859,7 +1870,14 @@ impl Application {
                 )
             };
         }
-        if route.handler == Handler::ServerStorage && self.router.imports().is_some() {
+        if route.handler == Handler::ServerStorageV1 && self.router.imports().is_none() {
+            return problem::reply(StatusCode::NOT_FOUND, "not_found");
+        }
+        if matches!(
+            route.handler,
+            Handler::ServerStorage | Handler::ServerStorageV1
+        ) && self.router.imports().is_some()
+        {
             use vesta_control::identity::Capability;
             if method != Method::GET || query.is_some() || !bytes.is_empty() {
                 return crate::manage::error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -1875,7 +1893,10 @@ impl Application {
             {
                 return crate::manage::management_error(error);
             }
-            return self.router.storage.server_details(id);
+            return self
+                .router
+                .storage
+                .server_details(id, route.handler == Handler::ServerStorageV1);
         }
         if route.handler == Handler::PackTicket {
             let host = match worker.authorize(subject.clone()) {
@@ -1914,11 +1935,19 @@ impl Application {
         // Changing server-port in the server's settings: the port must be free on this
         // machine (no other server holds it, nothing is listening), and the registry,
         // which allocates ports for new servers, follows the change.
-        let new_port = (suffix == "manage/config/server-properties" && *method == Method::PATCH)
+        let documents = route.handler == Handler::ServerDocuments;
+        let properties_patch = *method == Method::PATCH
+            && (suffix == "manage/config/server-properties"
+                || (documents && suffix == "properties"));
+        let new_port = properties_patch
             .then(|| serde_json::from_slice::<serde_json::Value>(bytes).ok())
             .flatten()
             .and_then(|body| {
-                let value = &body["changes"]["server-port"];
+                let value = if documents {
+                    &body["values"]["server-port"]
+                } else {
+                    &body["changes"]["server-port"]
+                };
                 value
                     .as_u64()
                     .or_else(|| value.as_str()?.trim().parse().ok())
@@ -1947,6 +1976,35 @@ impl Application {
             },
             None => None,
         };
+        if documents {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            // Java inventory and SFTP restarts run on the host transport
+            // runtime, as the forwarded worker routes arrange (`worker.rs`).
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                host.sftp().set_owner_runtime(runtime);
+            }
+            let reply = crate::manage::settings_v1::dispatch(
+                &host,
+                crate::manage::settings_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    if_none_match: h("if-none-match"),
+                    body: bytes,
+                },
+            );
+            if let Some(port) = new_port
+                && reply.status() == StatusCode::OK
+            {
+                let _ = state.observe_game_port(id, port);
+            }
+            return reply;
+        }
         let reply = crate::worker::dispatch_host(
             worker.as_ref(),
             subject,

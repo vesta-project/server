@@ -47,6 +47,8 @@ pub(super) mod presentation;
 pub(super) mod resource_packs;
 #[path = "manage_resource_packs_v1.rs"]
 pub(super) mod resource_packs_v1;
+#[path = "manage_settings_v1.rs"]
+pub(super) mod settings_v1;
 #[path = "manage_software_v1.rs"]
 pub(super) mod software_v1;
 #[path = "manage_status.rs"]

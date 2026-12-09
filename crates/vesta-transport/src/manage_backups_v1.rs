@@ -128,7 +128,7 @@ pub(super) fn camel(value: Value) -> Value {
 }
 /// Object keys `camelCase` to `snake_case`, at every depth. Keys that already
 /// hold `_` are refused, so each wire name has exactly one spelling.
-fn snake(value: Value) -> Option<Value> {
+pub(super) fn snake(value: Value) -> Option<Value> {
     Some(match value {
         Value::Object(fields) => {
             let mut out = serde_json::Map::new();

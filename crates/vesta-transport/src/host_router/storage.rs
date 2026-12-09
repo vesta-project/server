@@ -47,7 +47,9 @@ impl Measurements {
         }
     }
 
-    pub(super) fn server_details(&self, id: Uuid) -> Reply {
+    /// One server's storage: in the old envelope, or (`native`, for
+    /// `GET /v1/servers/{id}/storage`) as the bare document.
+    pub(super) fn server_details(&self, id: Uuid, native: bool) -> Reply {
         let snapshot = match self.inner.lock() {
             Ok(state) => state.snapshot.clone(),
             Err(_) => {
@@ -57,7 +59,12 @@ impl Measurements {
                 );
             }
         };
-        crate::manage::ok(snapshot.server_details(id))
+        let details = snapshot.server_details(id);
+        if native {
+            routes::json(serde_json::to_value(details).expect("storage wire fields"))
+        } else {
+            crate::manage::ok(details)
+        }
     }
 
     fn snapshot(&self, router: &HostRouter) -> Reply {

@@ -4692,3 +4692,495 @@ fn walk_for(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     }
     None
 }
+
+#[test]
+fn v1_settings_documents_take_their_revisions() {
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Settings", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "settings-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    for capability in [
+        "server-appearance-v1",
+        "server-motd-v1",
+        "server-sleep-v1",
+        "server-eula-v1",
+        "server-properties-v1",
+        "server-java-v1",
+        "server-audit-v1",
+        "server-storage-v1",
+    ] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)),
+            "{capability}"
+        );
+    }
+    // SFTP stays the Host's; no per-server SFTP is offered.
+    assert!(
+        !info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("server-sftp-v1"))
+    );
+    let base = format!("/v1/servers/{server}");
+    // Many requests from one peer: back off when the listener limits us.
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone(), bytes);
+        }
+    };
+    let owner = host.owner.clone();
+    let json = |method: &str, path: &str, headers: &str, body: Value| {
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        };
+        let (status, value, headers, _) = send(&owner, method, path, headers, &bytes);
+        (status, value, headers)
+    };
+    let matching = |revision: &Value| format!("If-Match: \"{}\"\r\n", revision.as_str().unwrap());
+    let code = |value: &Value| value["code"].as_str().unwrap_or_default().to_owned();
+
+    // Appearance: its own revision, If-Match on every change, replay safe.
+    let appearance = format!("{base}/appearance");
+    let (status, doc, headers) = json("GET", &appearance, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    let revision = doc["revision"].clone();
+    assert_eq!(
+        headers["etag"],
+        format!("\"{}\"", revision.as_str().unwrap())
+    );
+    assert_eq!(doc["iconSource"], "launcher");
+    let rename = json!({"name": "Renamed"});
+    let (status, problem, headers) = json("PATCH", &appearance, "", rename.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    assert_eq!(headers["content-type"], "application/problem+json");
+    let (status, problem, _) = json("PATCH", &appearance, "If-Match: \"77\"\r\n", rename.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, renamed, _) = json("PATCH", &appearance, &matching(&revision), rename.clone());
+    assert_eq!(status, 200, "{renamed}");
+    assert_eq!(renamed["name"], "Renamed");
+    assert_ne!(renamed["revision"], revision);
+    // The same request again returns the first result.
+    let (status, again, _) = json("PATCH", &appearance, &matching(&revision), rename);
+    assert_eq!((status, &again["revision"]), (200, &renamed["revision"]));
+    let (status, _, _) = json(
+        "PATCH",
+        &appearance,
+        &matching(&renamed["revision"]),
+        json!({"title": "x"}),
+    );
+    assert_eq!(status, 400);
+    let (status, _, headers) = json("PUT", &appearance, "", Value::Null);
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("GET, PATCH"))
+    );
+
+    // The launcher icon: a small direct body with its own validator.
+    let icon = format!("{base}/appearance/icon");
+    let png = vesta_control::motd::fallback_icon();
+    let (status, problem, _, _) = send(&owner, "PUT", &icon, "", &png);
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, set, headers, _) = send(&owner, "PUT", &icon, "If-None-Match: *\r\n", &png);
+    assert_eq!(status, 200, "{set}");
+    let icon_revision = set["iconRevision"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{icon_revision}\""));
+    let (status, _, headers, bytes) = send(&owner, "GET", &icon, "", b"");
+    assert_eq!(
+        (status, &headers["content-type"]),
+        (200, &"image/png".parse::<http::HeaderValue>().unwrap())
+    );
+    assert!(!bytes.is_empty());
+    let (status, _, _, _) = send(
+        &owner,
+        "GET",
+        &icon,
+        &format!("If-None-Match: \"{icon_revision}\"\r\n"),
+        b"",
+    );
+    assert_eq!(status, 304);
+    let stale_icon = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, problem, _, _) = send(&owner, "DELETE", &icon, &stale_icon, b"");
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], json!(icon_revision));
+    let (status, _, _, _) = send(
+        &owner,
+        "DELETE",
+        &icon,
+        &format!("If-Match: \"{icon_revision}\"\r\n"),
+        b"",
+    );
+    assert_eq!(status, 204);
+    let (status, problem, _, _) = send(&owner, "GET", &icon, "", b"");
+    assert_eq!((status, code(&problem)), (404, "icon_not_found".into()));
+    let (status, _, _, _) = send(
+        &owner,
+        "GET",
+        &format!("{base}/appearance/game-icon"),
+        "",
+        b"",
+    );
+    assert!(matches!(status, 200 | 404), "{status}");
+
+    // MOTD: a separate document from sleep, with its own revision.
+    let motd = format!("{base}/motd");
+    let (status, doc, _) = json("GET", &motd, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    assert!(
+        doc["states"]["crash_loop"]["versionName"].is_string(),
+        "{doc}"
+    );
+    let revision = doc["revision"].clone();
+    let change = json!({"loginMessage": "Back in a moment"});
+    let (status, problem, _) = json("PATCH", &motd, "", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, saved, headers) = json("PATCH", &motd, &matching(&revision), change);
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["loginMessage"], "Back in a moment");
+    assert_eq!(
+        headers["etag"],
+        format!("\"{}\"", saved["revision"].as_str().unwrap())
+    );
+    let (status, problem, _) = json(
+        "PATCH",
+        &motd,
+        &matching(&revision),
+        json!({"loginMessage": "Another"}),
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], saved["revision"]);
+    let (status, _, _) = json(
+        "PATCH",
+        &motd,
+        &matching(&saved["revision"]),
+        json!({"states": {"nowhere": {}}}),
+    );
+    assert_eq!(status, 400);
+    let (status, preview, _) = json(
+        "POST",
+        &format!("{motd}/preview"),
+        "",
+        json!({"state": "sleeping", "document": {"loginMessage": "Unsaved"}}),
+    );
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["preview"]["state"], "sleeping");
+    assert!(preview["preview"]["plainLines"].is_array(), "{preview}");
+    assert!(preview["placeholders"].is_array(), "{preview}");
+    let (status, _, _) = json(
+        "POST",
+        &format!("{motd}/preview"),
+        "",
+        json!({"state": "nope"}),
+    );
+    assert_eq!(status, 400);
+
+    // Sleep.
+    let sleep = format!("{base}/sleep");
+    let (status, doc, _) = json("GET", &sleep, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    assert!(
+        doc.get("onAgentStart").is_none(),
+        "startup lives in the server settings"
+    );
+    let revision = doc["revision"].clone();
+    let change = json!({"idleSeconds": 900});
+    let (status, problem, _) = json("PATCH", &sleep, "", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PATCH", &sleep, "If-Match: \"999\"\r\n", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, saved, _) = json("PATCH", &sleep, &matching(&revision), change);
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["idleSeconds"], 900);
+    assert_ne!(saved["revision"], revision);
+    let (status, problem, _) = json(
+        "PATCH",
+        &sleep,
+        &matching(&saved["revision"]),
+        json!({"idleSeconds": 1}),
+    );
+    assert_eq!((status, code(&problem)), (422, "settings_invalid".into()));
+
+    // EULA: only an explicit answer is recorded. This test only ever
+    // declines; nothing here agrees to the Minecraft EULA.
+    let eula = format!("{base}/eula");
+    let (status, doc, _) = json("GET", &eula, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    let revision = doc["revision"].clone();
+    let decline = json!({"accepted": false});
+    let (status, problem, _) = json("PUT", &eula, "", decline.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PUT", &eula, "If-Match: \"other\"\r\n", decline.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, saved, _) = json("PUT", &eula, &matching(&revision), decline.clone());
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["accepted"], false);
+    assert_eq!(saved["revision"].as_str().map(str::len), Some(64));
+    // The same request again returns the first result.
+    let (status, again, _) = json("PUT", &eula, &matching(&revision), decline);
+    assert_eq!((status, &again["revision"]), (200, &saved["revision"]));
+    let (status, _, _) = json("PUT", &eula, &matching(&saved["revision"]), json!({}));
+    assert_eq!(status, 400);
+
+    // server.properties: one request, no confirmation step.
+    let properties = format!("{base}/properties");
+    let (status, doc, _) = json("GET", &properties, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    let revision = doc["revision"].clone();
+    assert_eq!(revision.as_str().map(str::len), Some(64));
+    let change = json!({"values": {"motd": "Hello there"}});
+    let (status, problem, _) = json("PATCH", &properties, "", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let stale = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, problem, _) = json("PATCH", &properties, &stale, change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, saved, _) = json("PATCH", &properties, &matching(&revision), change);
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["values"]["motd"], "Hello there");
+    assert_eq!(saved["restartNeeded"], true);
+    // Weakening a security setting applies at once; the launcher warns.
+    let (status, weakened, _) = json(
+        "PATCH",
+        &properties,
+        &matching(&saved["revision"]),
+        json!({"values": {"online-mode": false}}),
+    );
+    assert_eq!(status, 200, "{weakened}");
+    assert_eq!(weakened["values"]["online-mode"], false);
+    assert!(!weakened.to_string().contains("confirmation"));
+    let (status, problem, _) = json(
+        "PATCH",
+        &properties,
+        &matching(&weakened["revision"]),
+        json!({"values": {"no-such-key": true}}),
+    );
+    assert_eq!((status, code(&problem)), (422, "settings_invalid".into()));
+
+    // Java: PUT checks the software revision first. Nothing is selected or
+    // downloaded here.
+    let java = format!("{base}/java");
+    let (status, doc, _) = json("GET", &java, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    let revision = doc["revision"].clone();
+    assert!(doc["runtimes"].is_array(), "{doc}");
+    let target = json!({"runtime": {"major": 21}});
+    let (status, problem, _) = json("PUT", &java, "", target.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PUT", &java, "If-Match: \"999\"\r\n", target);
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, _, _) = json(
+        "PUT",
+        &java,
+        &matching(&revision),
+        json!({"runtime": {"major": 21, "id": "x"}}),
+    );
+    assert_eq!(status, 400);
+
+    // SFTP belongs to the Host: even the Host owner gets 403 here, exactly
+    // as on the old per-server route, and nothing reaches the worker's
+    // listener or keys.
+    let sftp = format!("{base}/sftp");
+    let keys = format!("{sftp}/keys");
+    let (status, problem, _, _) = send(&owner, "GET", &format!("{base}/manage/sftp"), "", b"");
+    assert_eq!(status, 403, "{problem}");
+    for (method, path, headers, body) in [
+        ("GET", &sftp, String::new(), Value::Null),
+        (
+            "PATCH",
+            &sftp,
+            stale.clone(),
+            json!({"config": {"limits": {"idleTimeoutSecs": 300}}}),
+        ),
+        ("GET", &keys, String::new(), Value::Null),
+        (
+            "POST",
+            &keys,
+            "Idempotency-Key: settings-sftp-key-0001\r\n".to_owned(),
+            json!({"principalId": Uuid::new_v4(), "label": "laptop", "publicKey": "ssh-ed25519 AAAA"}),
+        ),
+    ] {
+        let (status, problem, _) = json(method, path, &headers, body);
+        assert_eq!(
+            (status, code(&problem)),
+            (403, "management_forbidden".into()),
+            "{method} {path}"
+        );
+    }
+    let audited = || {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.action == "sftp.key.revoke")
+            .count()
+    };
+    let before = audited();
+    let (status, problem, _) = json(
+        "DELETE",
+        &format!("{keys}/{}", Uuid::new_v4()),
+        "",
+        Value::Null,
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (403, "management_forbidden".into())
+    );
+    assert_eq!(audited(), before + 1);
+
+    // Audit and storage.
+    let (status, page, _) = json("GET", &format!("{base}/audit?limit=2"), "", Value::Null);
+    assert_eq!(status, 200, "{page}");
+    assert!(page["items"].as_array().unwrap().len() <= 2);
+    if let Some(next) = page["next"].as_str() {
+        let (status, more, _) = json(
+            "GET",
+            &format!("{base}/audit?cursor={next}"),
+            "",
+            Value::Null,
+        );
+        assert_eq!(status, 200, "{more}");
+    }
+    let (status, _, _) = json("GET", &format!("{base}/audit?sort=up"), "", Value::Null);
+    assert_eq!(status, 400);
+    let (status, usage, _) = json("GET", &format!("{base}/storage"), "", Value::Null);
+    assert_eq!(status, 200, "{usage}");
+    assert!(usage.get("bytes").is_some(), "{usage}");
+
+    // A stranger has no such server.
+    for path in [&appearance, &motd, &sleep, &eula, &properties, &sftp] {
+        let (status, problem, _, _) = send(&host.stranger, "GET", path, "", b"");
+        assert_eq!(
+            (status, code(&problem)),
+            (404, "server_not_found".into()),
+            "{path}"
+        );
+    }
+    // A viewer can read what the role shows but changes nothing; SFTP and
+    // Java belong to the Host owner.
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let snapshot = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            stranger,
+            Some(HostServerRole::Viewer),
+            snapshot,
+        )
+        .unwrap();
+    let (_, doc, _) = json("GET", &appearance, "", Value::Null);
+    let (_, eula_doc, _) = json("GET", &eula, "", Value::Null);
+    let (_, props, _) = json("GET", &properties, "", Value::Null);
+    for (method, path, headers, body) in [
+        (
+            "PATCH",
+            &appearance,
+            matching(&doc["revision"]),
+            json!({"name": "Mine"}),
+        ),
+        (
+            "PUT",
+            &eula,
+            matching(&eula_doc["revision"]),
+            json!({"accepted": false}),
+        ),
+        (
+            "PATCH",
+            &properties,
+            matching(&props["revision"]),
+            json!({"values": {"motd": "Mine"}}),
+        ),
+        ("GET", &sftp, String::new(), Value::Null),
+        ("GET", &java, String::new(), Value::Null),
+    ] {
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        };
+        let (status, problem, _, _) = send(&host.stranger, method, path, &headers, &bytes);
+        assert_eq!(
+            (status, code(&problem)),
+            (403, "management_forbidden".into()),
+            "{method} {path}"
+        );
+    }
+}

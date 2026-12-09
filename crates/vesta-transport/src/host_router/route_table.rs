@@ -115,6 +115,12 @@ pub(super) enum Handler {
     /// The hosted resource pack: draft, builds, activation plans
     /// (`server-resource-packs-v1`). Not the anonymous player download.
     ServerResourcePacks,
+    /// Settings documents answered by the server's worker: appearance, MOTD,
+    /// sleep, EULA, properties, Java, SFTP and the audit record
+    /// (`server-appearance-v1`, `server-motd-v1`, ... `server-audit-v1`).
+    ServerDocuments,
+    /// One server's storage use, from the Host's measurement (`server-storage-v1`).
+    ServerStorageV1,
     RemovedServers,
     RemoveServer,
     /// `DELETE /v1/servers/{id}`: always soft (`removed-servers-v1`).
@@ -203,6 +209,8 @@ impl Route {
                 | Handler::ServerSoftware
                 | Handler::ServerPack
                 | Handler::ServerResourcePacks
+                | Handler::ServerDocuments
+                | Handler::ServerStorageV1
                 | Handler::RemoveServerV1
                 | Handler::RemovedServersV1
                 | Handler::StoragePlans
@@ -356,6 +364,20 @@ const fn resource_packs_write(
         destructive,
         ..row(verb, path, Handler::ServerResourcePacks)
     }
+}
+
+/// Native settings document read: read pool. The handler sets the
+/// document's revision as its ETag.
+const fn doc_read(path: &'static str) -> Route {
+    Route {
+        pool: Pool::Read,
+        ..row(Verb::Get, path, Handler::ServerDocuments)
+    }
+}
+/// Native settings document change, held at cutover like the old
+/// `manage/*` route it replaces.
+const fn doc_write(verb: Verb, path: &'static str) -> Route {
+    row(verb, path, Handler::ServerDocuments)
 }
 
 /// Native backup or world read: read pool, never fenced.
@@ -733,6 +755,110 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/servers/{id}/software/plans/{id}/apply",
         H::NativeMethod("POST"),
     ),
+    // Settings documents, each with its own revision and `If-Match` on every
+    // write. Reads run in the read pool. Writes keep the fence of the old
+    // `manage/*` route: held at cutover, and SFTP changes are also refused
+    // while an update prepares. Revoking an SFTP key is audited.
+    doc_read("/v1/servers/{id}/appearance"),
+    doc_write(V::Patch, "/v1/servers/{id}/appearance"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/appearance",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    doc_read("/v1/servers/{id}/appearance/icon"),
+    doc_write(V::Put, "/v1/servers/{id}/appearance/icon"),
+    doc_write(V::Delete, "/v1/servers/{id}/appearance/icon"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/appearance/icon",
+        H::NativeMethod("GET, PUT, DELETE"),
+    ),
+    doc_read("/v1/servers/{id}/appearance/game-icon"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/appearance/game-icon",
+        H::NativeMethod("GET"),
+    ),
+    doc_read("/v1/servers/{id}/motd"),
+    doc_write(V::Patch, "/v1/servers/{id}/motd"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/motd",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    // A preview renders without saving anything.
+    doc_write(V::Post, "/v1/servers/{id}/motd/preview"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/motd/preview",
+        H::NativeMethod("POST"),
+    ),
+    doc_read("/v1/servers/{id}/sleep"),
+    doc_write(V::Patch, "/v1/servers/{id}/sleep"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/sleep",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    doc_read("/v1/servers/{id}/eula"),
+    doc_write(V::Put, "/v1/servers/{id}/eula"),
+    row(V::Any, "/v1/servers/{id}/eula", H::NativeMethod("GET, PUT")),
+    doc_read("/v1/servers/{id}/properties"),
+    doc_write(V::Patch, "/v1/servers/{id}/properties"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/properties",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    // The inventory probes Java executables: default pool, body ETag.
+    Route {
+        etag: true,
+        ..row(V::Get, "/v1/servers/{id}/java", H::ServerDocuments)
+    },
+    doc_write(V::Put, "/v1/servers/{id}/java"),
+    row(V::Any, "/v1/servers/{id}/java", H::NativeMethod("GET, PUT")),
+    doc_read("/v1/servers/{id}/sftp"),
+    Route {
+        fence: Fence::Preparing,
+        ..doc_write(V::Patch, "/v1/servers/{id}/sftp")
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/sftp",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    Route {
+        etag: true,
+        ..doc_read("/v1/servers/{id}/sftp/keys")
+    },
+    Route {
+        fence: Fence::Preparing,
+        ..doc_write(V::Post, "/v1/servers/{id}/sftp/keys")
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/sftp/keys",
+        H::NativeMethod("GET, POST"),
+    ),
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("sftp.key.revoke"),
+        ..doc_write(V::Delete, "/v1/servers/{id}/sftp/keys/{id}")
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/sftp/keys/{id}",
+        H::NativeMethod("DELETE"),
+    ),
+    Route {
+        query: true,
+        etag: true,
+        ..doc_read("/v1/servers/{id}/audit")
+    },
+    row(V::Any, "/v1/servers/{id}/audit", H::NativeMethod("GET")),
+    v1_read("/v1/servers/{id}/storage", H::ServerStorageV1, false, true),
+    row(V::Any, "/v1/servers/{id}/storage", H::NativeMethod("GET")),
     // Files, trash and uploads. Reads run in the read pool; every change is
     // refused while an update prepares, as the old `manage/files` routes are.
     // Moving to the trash is undoable but audited as before; emptying a trash
@@ -1150,6 +1276,16 @@ pub(super) static ROUTES: &[Route] = &[
     fenced("/v1/servers/{id}/manage/restore/*"),
     fenced("/v1/servers/{id}/manage/files"),
     fenced("/v1/servers/{id}/manage/files/*"),
+    // The old key revocation: audited like its v1 route.
+    Route {
+        fence: Fence::Preparing,
+        destructive: Some("sftp.key.revoke"),
+        ..server(
+            V::Delete,
+            "/v1/servers/{id}/manage/sftp/keys/{id}",
+            H::Worker,
+        )
+    },
     fenced("/v1/servers/{id}/manage/sftp"),
     fenced("/v1/servers/{id}/manage/sftp/*"),
     fenced("/v1/servers/{id}/manage/pack"),
@@ -2192,5 +2328,293 @@ mod tests {
         }
         let status = lookup(&Method::GET, &format!("{server}/manage/resource-packs"));
         assert_eq!(status.handler, Handler::Worker);
+    }
+
+    #[test]
+    fn native_settings_document_rows_carry_pool_fence_and_audit() {
+        let server = "/v1/servers/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let key = "5d0f7a3e-2c1b-4f8a-9e6d-1a2b3c4d5e6f";
+        for (method, path, pool, fence, etag, query, destructive) in [
+            (
+                Method::GET,
+                "appearance".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "appearance".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "appearance/icon".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PUT,
+                "appearance/icon".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                "appearance/icon".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "appearance/game-icon".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "motd".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "motd".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "motd/preview".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "sleep".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "sleep".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "eula".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PUT,
+                "eula".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "properties".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "properties".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "java".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::PUT,
+                "java".to_owned(),
+                Pool::Default,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "sftp".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "sftp".to_owned(),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "sftp/keys".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "sftp/keys".to_owned(),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("sftp/keys/{key}"),
+                Pool::Default,
+                Fence::Preparing,
+                false,
+                false,
+                Some("sftp.key.revoke"),
+            ),
+            (
+                Method::GET,
+                "audit".to_owned(),
+                Pool::Read,
+                Fence::Cutover,
+                true,
+                true,
+                None,
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(route.handler, Handler::ServerDocuments, "{method} {path}");
+            assert!(route.native() && route.server() && route.auth == Auth::Session);
+            assert_eq!(
+                route.scope,
+                Scope::Handler,
+                "the worker checks capabilities"
+            );
+            assert_eq!(
+                (
+                    route.pool,
+                    route.fence,
+                    route.etag,
+                    route.query,
+                    route.destructive
+                ),
+                (pool, fence, etag, query, destructive),
+                "{method} {path}"
+            );
+            assert_eq!(route.destructive_for(b"{}"), destructive);
+        }
+        let storage = lookup(&Method::GET, &format!("{server}/storage"));
+        assert_eq!(storage.handler, Handler::ServerStorageV1);
+        assert!(storage.native() && storage.etag && storage.pool == Pool::Read);
+        for (method, path, allow) in [
+            (Method::PUT, "appearance".to_owned(), "GET, PATCH"),
+            (
+                Method::POST,
+                "appearance/icon".to_owned(),
+                "GET, PUT, DELETE",
+            ),
+            (Method::PUT, "appearance/game-icon".to_owned(), "GET"),
+            (Method::PUT, "motd".to_owned(), "GET, PATCH"),
+            (Method::GET, "motd/preview".to_owned(), "POST"),
+            (Method::PUT, "sleep".to_owned(), "GET, PATCH"),
+            (Method::POST, "eula".to_owned(), "GET, PUT"),
+            (Method::PUT, "properties".to_owned(), "GET, PATCH"),
+            (Method::POST, "java".to_owned(), "GET, PUT"),
+            (Method::PUT, "sftp".to_owned(), "GET, PATCH"),
+            (Method::DELETE, "sftp/keys".to_owned(), "GET, POST"),
+            (Method::GET, format!("sftp/keys/{key}"), "DELETE"),
+            (Method::POST, "audit".to_owned(), "GET"),
+            (Method::DELETE, "storage".to_owned(), "GET"),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                route.handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+        }
+        // Old routes keep working; the old key revocation is now audited too.
+        let old = lookup(&Method::DELETE, &format!("{server}/manage/sftp/keys/{key}"));
+        assert_eq!(
+            (old.handler, old.fence, old.destructive),
+            (Handler::Worker, Fence::Preparing, Some("sftp.key.revoke"))
+        );
+        for path in [
+            "manage/eula",
+            "manage/motd/policy",
+            "manage/sleep/policy",
+            "manage/server/icon",
+            "manage/config/server-properties",
+            "manage/java/select",
+            "manage/audit",
+        ] {
+            let route = lookup(&Method::POST, &format!("{server}/{path}"));
+            assert_eq!(
+                (route.handler, route.destructive),
+                (Handler::Worker, None),
+                "{path}"
+            );
+        }
     }
 }
