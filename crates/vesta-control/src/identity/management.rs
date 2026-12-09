@@ -239,7 +239,7 @@ impl ManagementAccess {
                 WHEN action LIKE 'backups.%' AND action<>'backups.view' THEN 'backups'
                 WHEN action LIKE 'software.%' THEN 'software'
                 WHEN action LIKE 'java.%' THEN 'java'
-                WHEN action IN ('pack.publish','pack.edit','pack.build','pack.force_update') THEN 'pack'
+                WHEN action IN ('pack.publish','pack.edit','pack.build','pack.force_update','pack_workspace.edit','pack_release.publish','pack_release.minimum') THEN 'pack'
                 WHEN action LIKE 'content.%' THEN 'content'
                 WHEN action LIKE 'automation.%' AND action<>'automation.view' THEN 'automations'
                 WHEN action IN ('players.moderate','players.operator') OR action LIKE 'players.whitelist.%' THEN 'players'

@@ -79,6 +79,43 @@ pub(super) fn offered(
 ) -> Result<Option<PackRelease>> {
     Ok(db.write_with(|t| offered_in(t.connection(), db, artifacts))?)
 }
+
+/// Hash only the committed inputs to the offered pack. The events sampler
+/// must not prepare an artifact, advance the offering clock or read a blob.
+pub(super) fn offering_marker(db: &StateDatabase) -> Result<String> {
+    Ok(db.read_with(|snapshot| {
+        let c = snapshot.connection();
+        let config: Option<String> = c
+            .query_row(
+                "SELECT body FROM client_pack_config WHERE server_id=?",
+                [db.server_id()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mode = config
+            .as_deref()
+            .map(serde_json::from_str::<ClientPackConfig>)
+            .transpose()
+            .map_err(|_| unavailable())?
+            .map(|config| config.mode);
+        let release = super::releases::current(c, db.server_id())?.map(|r| {
+            (
+                r.revision(),
+                r.minimum_revision(),
+                r.artifact().sha256().to_hex(),
+            )
+        });
+        let installed = if mode == Some(ClientPackMode::ServerModpack) {
+            super::workspace::server_link::read_link(c, db.server_id())?
+                .and_then(|link| link.installed)
+        } else {
+            None
+        };
+        let source =
+            serde_json::to_vec(&(config, release, installed)).map_err(|_| unavailable())?;
+        Ok(super::workspace::digest(&source))
+    })?)
+}
 fn offered_in(
     c: &rusqlite::Connection,
     db: &StateDatabase,

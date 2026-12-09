@@ -231,7 +231,10 @@ pub const EVENT_OPERATIONS: usize = 16;
 
 impl EventSample {
     pub fn read(host: &NetworkHost) -> Option<Self> {
-        let resources = host.management().resource_heads().ok()?;
+        let mut resources = host.management().resource_heads().ok()?;
+        if let Ok(marker) = host.releases().offering_marker() {
+            resources.insert("packSync".into(), marker);
+        }
         let operations = host
             .management()
             .authorize("trusted-worker", Capability::TasksView, None)

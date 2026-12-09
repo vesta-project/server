@@ -430,6 +430,11 @@ impl PackReleases {
         super::delivery::offered(&self.db, &self.artifacts)
     }
 
+    /// Player-pack invalidation marker for listener-free observation.
+    pub(crate) fn offering_marker(&self) -> Result<String, ReleaseError> {
+        super::delivery::offering_marker(&self.db)
+    }
+
     /// Reserve the next revision against `expected` (0 when nothing is published yet).
     pub fn plan(
         &self,
