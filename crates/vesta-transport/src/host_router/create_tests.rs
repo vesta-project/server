@@ -5184,3 +5184,572 @@ fn v1_settings_documents_take_their_revisions() {
         );
     }
 }
+
+/// v1 players, the moderation lists, console, metrics and members: each list
+/// takes its own precondition, moderation is one request bound to the
+/// running game (an operator grant too), and a stranger finds nothing.
+#[test]
+fn v1_players_moderation_console_metrics_and_members() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Players", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "players-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    for capability in [
+        "server-players-v1",
+        "server-console-v1",
+        "server-metrics-v1",
+        "server-members-v1",
+    ] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)),
+            "{capability}"
+        );
+    }
+    let base = format!("/v1/servers/{server}");
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone());
+        }
+    };
+    let as_user = |auth: &str, method: &str, path: &str, headers: &str, body: Value| {
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        };
+        send(auth, method, path, headers, &bytes)
+    };
+    let owner = host.owner.clone();
+    let json = |method: &str, path: &str, headers: &str, body: Value| {
+        as_user(&owner, method, path, headers, body)
+    };
+    let matching = |revision: &Value| format!("If-Match: \"{}\"\r\n", revision.as_str().unwrap());
+    let keyed = |key: &str| format!("Idempotency-Key: {key}\r\n");
+    let code = |value: &Value| value["code"].as_str().unwrap_or_default().to_owned();
+    let names = |list: &Value| {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+
+    // Stopped: nobody is online and the roster is unknown.
+    let (status, players, _) = json("GET", &format!("{base}/players"), "", Value::Null);
+    assert_eq!(status, 200, "{players}");
+    assert_eq!(
+        (&players["known"], &players["items"], &players["next"]),
+        (&json!(false), &json!([]), &Value::Null)
+    );
+    // Offline mode: whitelist adds need no profile lookup.
+    let (_, props, _) = json("GET", &format!("{base}/properties"), "", Value::Null);
+    let (status, props, _) = json(
+        "PATCH",
+        &format!("{base}/properties"),
+        &matching(&props["revision"]),
+        json!({"values": {"online-mode": false}}),
+    );
+    assert_eq!(status, 200, "{props}");
+
+    // The whitelist while stopped: an edit of the file under its revision.
+    let whitelist = format!("{base}/whitelist");
+    let (status, list, _) = json("GET", &whitelist, "", Value::Null);
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["enforced"], false);
+    assert_eq!(list["settingsRevision"], props["revision"]);
+    let revision = list["revision"].clone();
+    let steve = format!("{whitelist}/Steve");
+    let (status, problem, headers) = json("PUT", &steve, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    assert_eq!(headers["content-type"], "application/problem+json");
+    let stale = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, problem, _) = json("PUT", &steve, &stale, Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, added, _) = json("PUT", &steve, &matching(&revision), Value::Null);
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(names(&added), ["Steve"]);
+    assert_ne!(added["revision"], revision);
+    // A lost reply retried: the same change, not a second one.
+    let (status, again, _) = json("PUT", &steve, &matching(&revision), Value::Null);
+    assert_eq!((status, names(&again)), (200, vec!["Steve".to_owned()]));
+    let (status, removed, _) = json("DELETE", &steve, &matching(&added["revision"]), Value::Null);
+    assert_eq!(status, 200, "{removed}");
+    assert!(names(&removed).is_empty(), "{removed}");
+    let (status, _, _) = json(
+        "PUT",
+        &format!("{whitelist}/not%20a%20name"),
+        &matching(&removed["revision"]),
+        Value::Null,
+    );
+    assert_eq!(status, 400);
+    // Enforcing it is a server.properties change under that file's revision.
+    let (status, problem, _) = json("PATCH", &whitelist, "", json!({"enforced": true}));
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PATCH", &whitelist, &stale, json!({"enforced": true}));
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], props["revision"]);
+    let (status, enforced, _) = json(
+        "PATCH",
+        &whitelist,
+        &matching(&props["revision"]),
+        json!({"enforced": true}),
+    );
+    assert_eq!(status, 200, "{enforced}");
+    assert_eq!(enforced["enforced"], true);
+    let (status, _, _) = json(
+        "PATCH",
+        &whitelist,
+        &matching(&enforced["settingsRevision"]),
+        json!({"enforced": true, "offline": true}),
+    );
+    assert_eq!(status, 400);
+    for list in ["ops", "bans"] {
+        let (status, value, _) = json("GET", &format!("{base}/{list}"), "", Value::Null);
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(
+            (&value["items"], &value["next"]),
+            (&json!([]), &Value::Null)
+        );
+    }
+
+    // Running: moderation is one request bound to the game's generation.
+    let (status, started, _) = json(
+        "POST",
+        &format!("{base}/power"),
+        &keyed("players-power-start-01"),
+        json!({"action": "start"}),
+    );
+    assert_eq!(status, 202, "{started}");
+    let generation = wait_generation(&host, &server, None);
+    let (status, players, _) = json("GET", &format!("{base}/players"), "", Value::Null);
+    assert_eq!(status, 200, "{players}");
+    if players["known"] == true {
+        assert_eq!(players["generation"], generation);
+    }
+    let kick = format!("{base}/players/Steve/kick");
+    let target = json!({"expectedGeneration": generation, "reason": "Be right back"});
+    let (status, problem, _) = json("POST", &kick, "", target.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let (status, kicked, headers) = json(
+        "POST",
+        &kick,
+        &keyed("players-kick-steve-01"),
+        target.clone(),
+    );
+    assert_eq!(status, 202, "{kicked}");
+    assert_eq!(kicked["kind"], "players.moderate");
+    assert!(headers.contains_key("location"));
+    let (status, replay, _) = json("POST", &kick, &keyed("players-kick-steve-01"), target);
+    assert_eq!(
+        (status, &replay["operationId"]),
+        (202, &kicked["operationId"])
+    );
+    let mut other = generation.clone().into_bytes();
+    other[0] = if other[0] == b'0' { b'1' } else { b'0' };
+    let other = String::from_utf8(other).unwrap();
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{base}/players/Steve/kill"),
+        &keyed("players-kill-stale-01"),
+        json!({"expectedGeneration": other}),
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into()),
+        "{problem}"
+    );
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{base}/players/Steve/kick"),
+        &keyed("players-kick-closed-01"),
+        json!({"expectedGeneration": generation, "durationSeconds": 5}),
+    );
+    assert_eq!((status, code(&problem)), (400, "invalid_request".into()));
+    // An operator grant: no confirmation step for the caller.
+    let (status, opped, _) = json(
+        "PUT",
+        &format!("{base}/ops/Steve"),
+        &keyed("players-op-steve-0001"),
+        json!({"expectedGeneration": generation}),
+    );
+    assert_eq!(status, 202, "{opped}");
+    assert_ne!(opped["state"], "awaiting_confirmation", "{opped}");
+    let (status, banned, _) = json(
+        "PUT",
+        &format!("{base}/bans/Griefer"),
+        &keyed("players-ban-griefer-1"),
+        json!({"expectedGeneration": generation, "reason": "Griefing"}),
+    );
+    assert_eq!(status, 202, "{banned}");
+    // The whitelist while running: kept for this run, followed by id.
+    let alex = format!("{whitelist}/Alex");
+    let (status, problem, _) = json("PUT", &alex, &matching(&removed["revision"]), Value::Null);
+    assert_eq!((status, code(&problem)), (409, "game_not_stopped".into()));
+    let (status, problem, _) = json(
+        "PUT",
+        &alex,
+        &format!(
+            "{}{}",
+            matching(&removed["revision"]),
+            keyed("players-both-pre-001")
+        ),
+        json!({"expectedGeneration": generation}),
+    );
+    assert_eq!((status, code(&problem)), (400, "invalid_request".into()));
+    let (status, change, headers) = json(
+        "PUT",
+        &alex,
+        &keyed("players-alex-allow-01"),
+        json!({"expectedGeneration": generation}),
+    );
+    assert_eq!(status, 202, "{change}");
+    let change_id = change["changeId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        headers["location"],
+        format!("{base}/whitelist/changes?ids={change_id}")
+    );
+    let (status, changes, _) = json(
+        "GET",
+        &format!("{base}/whitelist/changes?ids={change_id}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{changes}");
+    assert_eq!(changes["items"].as_array().unwrap().len(), 1, "{changes}");
+
+    // Console: a line for this run, then the history.
+    let console = format!("{base}/console");
+    let line = json!({"command": "say hello from v1", "expectedGeneration": generation});
+    let (status, problem, _) = json("POST", &console, "", line.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let (status, sent, _) = json("POST", &console, &keyed("players-console-say-1"), line);
+    assert_eq!(status, 202, "{sent}");
+    assert_eq!(sent["kind"], "console.command");
+    let commands = host
+        .temp
+        .path()
+        .join("servers")
+        .join(&server)
+        .join("game/fixture-commands");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let seen = std::fs::read_to_string(&commands).unwrap_or_default();
+        if ["kick Steve", "op Steve", "ban Griefer", "say hello from v1"]
+            .iter()
+            .all(|c| seen.contains(c))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{seen}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let (status, page, _) = json("GET", &format!("{console}?limit=20"), "", Value::Null);
+    assert_eq!(status, 200, "{page}");
+    assert!(
+        page["items"].is_array() && page.get("latestCursor").is_some(),
+        "{page}"
+    );
+    let (status, _, _) = json("GET", &format!("{console}?sort=up"), "", Value::Null);
+    assert_eq!(status, 400);
+    let (status, activity, _) = json(
+        "GET",
+        &format!("{base}/players/activity?limit=5"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{activity}");
+    assert!(activity["items"].is_array(), "{activity}");
+    let audited = host
+        .state
+        .destructive_calls(200)
+        .unwrap()
+        .into_iter()
+        .map(|call| call.action)
+        .collect::<Vec<_>>();
+    for action in [
+        "players.kick",
+        "players.kill",
+        "players.op",
+        "players.ban",
+        "console.command",
+    ] {
+        assert!(audited.iter().any(|a| a == action), "{action}: {audited:?}");
+    }
+
+    // Metrics: settings under their revision, history by step.
+    let settings = format!("{base}/metrics/settings");
+    let (status, doc, headers) = json("GET", &settings, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    assert_eq!(
+        headers["etag"],
+        format!("\"{}\"", doc["revision"].as_str().unwrap())
+    );
+    let change = json!({"settings": doc["settings"]});
+    let (status, problem, _) = json("PATCH", &settings, "", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PATCH", &settings, "If-Match: \"999\"\r\n", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], doc["revision"]);
+    let (status, saved, _) = json("PATCH", &settings, &matching(&doc["revision"]), change);
+    assert_eq!(status, 200, "{saved}");
+    let (status, _, _) = json(
+        "PATCH",
+        &settings,
+        &matching(&saved["revision"]),
+        json!({"settings": {"nope": 1}}),
+    );
+    assert_eq!(status, 400);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let history = format!(
+        "{base}/metrics?series=game_cpu_percent&from={}&step=10000",
+        now - 3_600_000
+    );
+    let (status, series, headers) = json("GET", &history, "", Value::Null);
+    assert_eq!(status, 200, "{series}");
+    assert!(series["timestamps"].is_array(), "{series}");
+    assert!(series["series"]["game_cpu_percent"].is_object(), "{series}");
+    assert_eq!(series["resolution"], "raw");
+    assert!(series["cursor"].is_string(), "{series}");
+    let etag = headers["etag"].to_str().unwrap().to_owned();
+    let (status, _, _) = json(
+        "GET",
+        &history,
+        &format!("If-None-Match: {etag}\r\n"),
+        Value::Null,
+    );
+    assert!(matches!(status, 200 | 304), "{status}");
+    for query in [
+        "series=nope&from=0&step=10000",
+        "series=game_cpu_percent&from=0",
+        "series=game_cpu_percent&from=0&step=10",
+        "series=game_cpu_percent&series=game_cpu_percent&from=0&step=10000",
+    ] {
+        let (status, _, _) = json("GET", &format!("{base}/metrics?{query}"), "", Value::Null);
+        assert_eq!(status, 400, "{query}");
+    }
+    let (status, summary, _) = json("GET", &base, "", Value::Null);
+    assert_eq!(status, 200, "{summary}");
+    assert!(summary["metrics"]["revision"].is_string(), "{summary}");
+
+    // Members, roles and invitations: answered by the Host.
+    let members = format!("{base}/members");
+    let (status, page, _) = json("GET", &members, "", Value::Null);
+    assert_eq!(status, 200, "{page}");
+    assert!(!page["items"].as_array().unwrap().is_empty(), "{page}");
+    assert!(page["items"][0].get("displayName").is_some(), "{page}");
+    assert!(page["items"][0].get("version").is_none(), "{page}");
+    let revision = page["revision"].clone();
+    let (status, _, _) = json("GET", &format!("{members}?offset=1"), "", Value::Null);
+    assert_eq!(status, 400);
+    for path in [
+        &members,
+        &whitelist,
+        &console,
+        &settings,
+        &format!("{base}/roles"),
+    ] {
+        let (status, problem, _) = as_user(&host.stranger, "GET", path, "", Value::Null);
+        assert_eq!(
+            (status, code(&problem)),
+            (404, "server_not_found".into()),
+            "{path}"
+        );
+    }
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let grant = format!("{members}/{stranger}/roles");
+    let viewer = json!({"add": ["viewer"], "remove": []});
+    let (status, problem, _) = json("PUT", &grant, "", viewer.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PUT", &grant, "If-Match: \"1\"\r\n", viewer.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, row, _) = json("PUT", &grant, &matching(&revision), viewer);
+    assert_eq!(status, 200, "{row}");
+    assert_eq!(row["roles"][0]["role"]["id"], "viewer", "{row}");
+    assert_ne!(row["revision"], revision);
+    assert!(
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .iter()
+            .any(|call| call.action == "member.roles")
+    );
+    // A viewer reads but changes nothing here.
+    let (status, _, _) = as_user(&host.stranger, "GET", &whitelist, "", Value::Null);
+    assert_eq!(status, 200);
+    for (method, path, headers, body) in [
+        (
+            "POST",
+            kick.clone(),
+            keyed("players-viewer-kick-1"),
+            json!({"expectedGeneration": generation}),
+        ),
+        (
+            "PUT",
+            format!("{whitelist}/Bob"),
+            keyed("players-viewer-wl-01"),
+            json!({"expectedGeneration": generation}),
+        ),
+        (
+            "POST",
+            console.clone(),
+            keyed("players-viewer-say-1"),
+            json!({"command": "say hi", "expectedGeneration": generation}),
+        ),
+        (
+            "PATCH",
+            settings.clone(),
+            matching(&saved["revision"]),
+            json!({"settings": saved["settings"]}),
+        ),
+        (
+            "POST",
+            format!("{base}/invitations"),
+            String::new(),
+            json!({"role": "viewer", "expiresMinutes": 60}),
+        ),
+    ] {
+        let (status, problem, _) = as_user(&host.stranger, method, &path, &headers, body);
+        assert_eq!(
+            (status, code(&problem)),
+            (403, "management_forbidden".into()),
+            "{method} {path}: {problem}"
+        );
+    }
+    let (status, roles, _) = json("GET", &format!("{base}/roles"), "", Value::Null);
+    assert_eq!(status, 200, "{roles}");
+    assert!(roles["items"].as_array().unwrap().len() >= 5, "{roles}");
+    assert!(roles["revision"].is_string(), "{roles}");
+    let (status, catalog, _) = json(
+        "GET",
+        &format!("{base}/roles/capabilities"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{catalog}");
+    assert!(!catalog["items"].as_array().unwrap().is_empty());
+    let (status, invite, _) = json(
+        "POST",
+        &format!("{base}/invitations"),
+        "",
+        json!({"role": "viewer", "expiresMinutes": 60}),
+    );
+    assert_eq!(status, 201, "{invite}");
+    let invite_id = invite["id"].as_str().unwrap().to_owned();
+    let (status, invites, _) = json("GET", &format!("{base}/invitations"), "", Value::Null);
+    assert_eq!(status, 200, "{invites}");
+    assert_eq!(invites["items"][0]["id"], invite_id);
+    let (status, _, _) = json(
+        "DELETE",
+        &format!("{base}/invitations/{invite_id}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 204);
+    // Revoking again changes nothing.
+    let (status, problem, _) = json(
+        "DELETE",
+        &format!("{base}/invitations/{invite_id}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 204, "{problem}");
+    let (_, invites, _) = json("GET", &format!("{base}/invitations"), "", Value::Null);
+    assert_eq!(invites["items"], json!([]));
+    let (status, problem, _) = json(
+        "GET",
+        &format!("{members}/{stranger}/devices"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, code(&problem)), (404, "not_supported".into()));
+
+    // Take the role back (Undo of the grant) and stop the game.
+    let (_, page, _) = json("GET", &members, "", Value::Null);
+    let (status, row, _) = json(
+        "PUT",
+        &grant,
+        &matching(&page["revision"]),
+        json!({"add": [], "remove": ["viewer"]}),
+    );
+    assert_eq!(status, 200, "{row}");
+    let (status, problem, _) = as_user(&host.stranger, "GET", &members, "", Value::Null);
+    assert_eq!((status, code(&problem)), (404, "server_not_found".into()));
+    let (status, stopped, _) = json(
+        "POST",
+        &format!("{base}/power"),
+        &keyed("players-power-stop-01"),
+        json!({"action": "stop", "expectedGeneration": generation}),
+    );
+    assert_eq!(status, 202, "{stopped}");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while card_state(&host, &server) != "stopped" {
+        assert!(std::time::Instant::now() < until, "not stopped");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}

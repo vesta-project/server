@@ -41,6 +41,8 @@ pub(super) mod pack_v1;
 pub(super) mod pack_workspace;
 #[path = "manage_permissions.rs"]
 mod permissions;
+#[path = "manage_players_v1.rs"]
+pub(super) mod players_v1;
 #[path = "manage_presentation.rs"]
 pub(super) mod presentation;
 #[path = "manage_resource_packs.rs"]

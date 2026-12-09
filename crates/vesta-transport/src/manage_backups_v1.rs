@@ -103,7 +103,7 @@ fn problem(e: BackupError) -> Reply {
 }
 
 /// Object keys `snake_case` to `camelCase`, at every depth.
-pub(super) fn camel(value: Value) -> Value {
+pub(crate) fn camel(value: Value) -> Value {
     match value {
         Value::Object(fields) => Value::Object(
             fields

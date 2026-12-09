@@ -1445,6 +1445,10 @@ impl Application {
             | Handler::ServerResourcePacks
             | Handler::ServerDocuments
             | Handler::ServerStorageV1
+            | Handler::ServerPlayers
+            | Handler::ServerConsole
+            | Handler::ServerMetrics
+            | Handler::ServerMembers
             | Handler::Worker => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
@@ -1505,6 +1509,12 @@ impl Application {
                     "server-properties-v1",
                     "server-java-v1",
                     "server-audit-v1",
+                    // Players, moderation lists, console, metrics and
+                    // members on their own paths (slice 4e-2).
+                    "server-players-v1",
+                    "server-console-v1",
+                    "server-metrics-v1",
+                    "server-members-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1703,6 +1713,21 @@ impl Application {
                 )
                 .unwrap_or_else(|| failure(StatusCode::NOT_FOUND, "not_found"));
             }
+            Handler::ServerMembers => {
+                return access::dispatch_v1(
+                    &self.router,
+                    device,
+                    access::V1Request {
+                        server: id,
+                        method,
+                        path: suffix,
+                        query,
+                        if_match: h("if-match"),
+                        body: bytes,
+                        fingerprint: &self.tls.fingerprint().unwrap_or_default(),
+                    },
+                );
+            }
             _ => {}
         }
         let worker = self
@@ -1869,6 +1894,28 @@ impl Application {
                     },
                 )
             };
+        }
+        if matches!(
+            route.handler,
+            Handler::ServerPlayers | Handler::ServerConsole | Handler::ServerMetrics
+        ) {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::players_v1::dispatch(
+                &host,
+                crate::manage::players_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    idempotency_key: h("idempotency-key"),
+                    if_match: h("if-match"),
+                    if_none_match: h("if-none-match"),
+                    body: bytes,
+                },
+            );
         }
         if route.handler == Handler::ServerStorageV1 && self.router.imports().is_none() {
             return problem::reply(StatusCode::NOT_FOUND, "not_found");

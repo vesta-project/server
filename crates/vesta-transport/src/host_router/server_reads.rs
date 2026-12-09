@@ -217,6 +217,25 @@ impl HostRouter {
                     .map(|host| host.configuration().pack().version())
             );
         }
+        // The latest metrics sample (one indexed row), for launchers that
+        // have no live stream open.
+        if capabilities.contains(&Capability::MetricsView) {
+            summary["metrics"] = host
+                .as_ref()
+                .and_then(|host| {
+                    let subject = host
+                        .management()
+                        .authorize("trusted-worker", Capability::MetricsView, None)
+                        .ok()?;
+                    let current = host
+                        .runtime()
+                        .operations_service()
+                        .metrics_current(&subject)
+                        .ok()?;
+                    Some(crate::manage::players_v1::current(&current))
+                })
+                .unwrap_or(serde_json::Value::Null);
+        }
         if capabilities.contains(&Capability::BackupsView)
             || capabilities.contains(&Capability::BackupsConfigure)
         {

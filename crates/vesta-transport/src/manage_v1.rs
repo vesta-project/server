@@ -261,12 +261,17 @@ fn power(host: &NetworkHost, server: Uuid, key: Option<&str>, body: &[u8]) -> Re
             Err(e) => return operation_error(e),
         };
     }
+    accepted(server, action.kind(), &value)
+}
+
+/// `202` with the admitted journal operation and its `Location`.
+pub(super) fn accepted(server: Uuid, kind: &str, value: &OperationSummary) -> Reply {
     let location = link(server, &value.id);
     let mut reply = native(
         StatusCode::ACCEPTED,
         json!({
             "operationId": value.id.as_str(),
-            "kind": action.kind(),
+            "kind": kind,
             "state": value.state.as_str(),
             "progressPercent": value.progress_percent,
             "cancelRequested": value.cancel_requested,

@@ -121,6 +121,16 @@ pub(super) enum Handler {
     ServerDocuments,
     /// One server's storage use, from the Host's measurement (`server-storage-v1`).
     ServerStorageV1,
+    /// Who is online, and the whitelist, operator and ban lists
+    /// (`server-players-v1`).
+    ServerPlayers,
+    /// Console history and commands (`server-console-v1`).
+    ServerConsole,
+    /// Stored metrics history, its settings and a capture (`server-metrics-v1`).
+    ServerMetrics,
+    /// Members, roles, invitations and devices, answered by the Host
+    /// (`server-members-v1`).
+    ServerMembers,
     RemovedServers,
     RemoveServer,
     /// `DELETE /v1/servers/{id}`: always soft (`removed-servers-v1`).
@@ -211,6 +221,10 @@ impl Route {
                 | Handler::ServerResourcePacks
                 | Handler::ServerDocuments
                 | Handler::ServerStorageV1
+                | Handler::ServerPlayers
+                | Handler::ServerConsole
+                | Handler::ServerMetrics
+                | Handler::ServerMembers
                 | Handler::RemoveServerV1
                 | Handler::RemovedServersV1
                 | Handler::StoragePlans
@@ -396,6 +410,14 @@ const fn backups_write(verb: Verb, path: &'static str, destructive: Option<&'sta
         fence: Fence::Preparing,
         destructive,
         ..row(verb, path, Handler::ServerBackups)
+    }
+}
+
+/// A command for one online player: audited under `action`.
+const fn player_action(path: &'static str, action: &'static str) -> Route {
+    Route {
+        destructive: Some(action),
+        ..row(Verb::Post, path, Handler::ServerPlayers)
     }
 }
 
@@ -859,6 +881,261 @@ pub(super) static ROUTES: &[Route] = &[
     row(V::Any, "/v1/servers/{id}/audit", H::NativeMethod("GET")),
     v1_read("/v1/servers/{id}/storage", H::ServerStorageV1, false, true),
     row(V::Any, "/v1/servers/{id}/storage", H::NativeMethod("GET")),
+    // Players and the three moderation lists. Reads run in the read pool;
+    // changes keep the old `manage/players` fence (held at cutover). Bans,
+    // kicks, kills and lightning, and operator grants and removals are
+    // audited. Whitelist changes and pardons are undone by the opposite
+    // call and are not. `whitelist/changes` comes before `whitelist/{player}`
+    // (a player may be called `changes`).
+    v1_read("/v1/servers/{id}/players", H::ServerPlayers, true, false),
+    row(V::Any, "/v1/servers/{id}/players", H::NativeMethod("GET")),
+    v1_read(
+        "/v1/servers/{id}/players/activity",
+        H::ServerPlayers,
+        true,
+        false,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/players/activity",
+        H::NativeMethod("GET"),
+    ),
+    player_action("/v1/servers/{id}/players/{id}/kick", "players.kick"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/players/{id}/kick",
+        H::NativeMethod("POST"),
+    ),
+    player_action("/v1/servers/{id}/players/{id}/kill", "players.kill"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/players/{id}/kill",
+        H::NativeMethod("POST"),
+    ),
+    player_action(
+        "/v1/servers/{id}/players/{id}/lightning",
+        "players.lightning",
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/players/{id}/lightning",
+        H::NativeMethod("POST"),
+    ),
+    // The whitelist carries its own revision and the game's setting.
+    v1_read("/v1/servers/{id}/whitelist", H::ServerPlayers, false, true),
+    row(V::Patch, "/v1/servers/{id}/whitelist", H::ServerPlayers),
+    row(
+        V::Any,
+        "/v1/servers/{id}/whitelist",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/whitelist/changes",
+        H::ServerPlayers,
+        true,
+        false,
+    ),
+    row(V::Put, "/v1/servers/{id}/whitelist/{id}", H::ServerPlayers),
+    row(
+        V::Delete,
+        "/v1/servers/{id}/whitelist/{id}",
+        H::ServerPlayers,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/whitelist/changes",
+        H::NativeMethod("GET, PUT, DELETE"),
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/whitelist/{id}",
+        H::NativeMethod("PUT, DELETE"),
+    ),
+    v1_read("/v1/servers/{id}/ops", H::ServerPlayers, false, true),
+    row(V::Any, "/v1/servers/{id}/ops", H::NativeMethod("GET")),
+    Route {
+        destructive: Some("players.op"),
+        ..row(V::Put, "/v1/servers/{id}/ops/{id}", H::ServerPlayers)
+    },
+    Route {
+        destructive: Some("players.deop"),
+        ..row(V::Delete, "/v1/servers/{id}/ops/{id}", H::ServerPlayers)
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/ops/{id}",
+        H::NativeMethod("PUT, DELETE"),
+    ),
+    v1_read("/v1/servers/{id}/bans", H::ServerPlayers, false, true),
+    row(V::Any, "/v1/servers/{id}/bans", H::NativeMethod("GET")),
+    Route {
+        destructive: Some("players.ban"),
+        ..row(V::Put, "/v1/servers/{id}/bans/{id}", H::ServerPlayers)
+    },
+    row(V::Delete, "/v1/servers/{id}/bans/{id}", H::ServerPlayers),
+    row(
+        V::Any,
+        "/v1/servers/{id}/bans/{id}",
+        H::NativeMethod("PUT, DELETE"),
+    ),
+    // Console history pages; a command is arbitrary game input, so it is
+    // audited. The console stream stays on `manage/console/stream`.
+    v1_read("/v1/servers/{id}/console", H::ServerConsole, true, false),
+    Route {
+        destructive: Some("console.command"),
+        ..row(V::Post, "/v1/servers/{id}/console", H::ServerConsole)
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/console",
+        H::NativeMethod("GET, POST"),
+    ),
+    // Metrics history: the handler sets a strong ETag from the metrics
+    // revision and answers `If-None-Match` from it. Current values are in
+    // the server summary and the stream (`manage/metrics/stream`).
+    v1_read("/v1/servers/{id}/metrics", H::ServerMetrics, true, false),
+    row(V::Any, "/v1/servers/{id}/metrics", H::NativeMethod("GET")),
+    v1_read(
+        "/v1/servers/{id}/metrics/settings",
+        H::ServerMetrics,
+        false,
+        false,
+    ),
+    row(
+        V::Patch,
+        "/v1/servers/{id}/metrics/settings",
+        H::ServerMetrics,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/metrics/settings",
+        H::NativeMethod("GET, PATCH"),
+    ),
+    Route {
+        query: true,
+        ..row(V::Get, "/v1/servers/{id}/metrics/capture", H::ServerMetrics)
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/metrics/capture",
+        H::NativeMethod("GET"),
+    ),
+    // Members, roles, invitations and devices: answered by the Host, path
+    // move only. A role grant, override, role change or deletion and an
+    // invitation revocation change who may do what, so they are audited.
+    // `roles/capabilities` comes before `roles/{id}`.
+    Route {
+        query: true,
+        ..v1_read("/v1/servers/{id}/members", H::ServerMembers, false, true)
+    },
+    row(V::Any, "/v1/servers/{id}/members", H::NativeMethod("GET")),
+    Route {
+        destructive: Some("member.roles"),
+        ..row(
+            V::Put,
+            "/v1/servers/{id}/members/{id}/roles",
+            H::ServerMembers,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/members/{id}/roles",
+        H::NativeMethod("PUT"),
+    ),
+    Route {
+        destructive: Some("member.overrides"),
+        ..row(
+            V::Put,
+            "/v1/servers/{id}/members/{id}/overrides",
+            H::ServerMembers,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/members/{id}/overrides",
+        H::NativeMethod("PUT"),
+    ),
+    row(
+        V::Get,
+        "/v1/servers/{id}/members/{id}/devices",
+        H::ServerMembers,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/members/{id}/devices",
+        H::NativeMethod("GET"),
+    ),
+    v1_read("/v1/servers/{id}/roles", H::ServerMembers, false, true),
+    row(V::Post, "/v1/servers/{id}/roles", H::ServerMembers),
+    row(
+        V::Any,
+        "/v1/servers/{id}/roles",
+        H::NativeMethod("GET, POST"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/roles/capabilities",
+        H::ServerMembers,
+        false,
+        true,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/roles/capabilities",
+        H::NativeMethod("GET"),
+    ),
+    Route {
+        destructive: Some("role.update"),
+        ..row(V::Patch, "/v1/servers/{id}/roles/{id}", H::ServerMembers)
+    },
+    Route {
+        destructive: Some("role.delete"),
+        ..row(V::Delete, "/v1/servers/{id}/roles/{id}", H::ServerMembers)
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/roles/{id}",
+        H::NativeMethod("PATCH, DELETE"),
+    ),
+    Route {
+        destructive: Some("role.reset"),
+        ..row(
+            V::Post,
+            "/v1/servers/{id}/roles/{id}/reset",
+            H::ServerMembers,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/roles/{id}/reset",
+        H::NativeMethod("POST"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/invitations",
+        H::ServerMembers,
+        false,
+        true,
+    ),
+    row(V::Post, "/v1/servers/{id}/invitations", H::ServerMembers),
+    row(
+        V::Any,
+        "/v1/servers/{id}/invitations",
+        H::NativeMethod("GET, POST"),
+    ),
+    Route {
+        destructive: Some("invitation.revoke"),
+        ..row(
+            V::Delete,
+            "/v1/servers/{id}/invitations/{id}",
+            H::ServerMembers,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/invitations/{id}",
+        H::NativeMethod("DELETE"),
+    ),
+    row(V::Get, "/v1/servers/{id}/devices", H::ServerMembers),
+    row(V::Any, "/v1/servers/{id}/devices", H::NativeMethod("GET")),
     // Files, trash and uploads. Reads run in the read pool; every change is
     // refused while an update prepares, as the old `manage/files` routes are.
     // Moving to the trash is undoable but audited as before; emptying a trash
@@ -2615,6 +2892,402 @@ mod tests {
                 (Handler::Worker, None),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn player_console_metrics_and_member_rows_carry_pool_fence_and_audit() {
+        let server = "/v1/servers/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let member = "5d0f7a3e-2c1b-4f8a-9e6d-1a2b3c4d5e6f";
+        use Handler::{
+            ServerConsole as C, ServerMembers as M, ServerMetrics as X, ServerPlayers as P,
+        };
+        let rows = [
+            (
+                Method::GET,
+                "players".into(),
+                P,
+                Pool::Read,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::GET,
+                "players/activity".into(),
+                P,
+                Pool::Read,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::POST,
+                "players/Steve/kick".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                Some("players.kick"),
+            ),
+            (
+                Method::POST,
+                "players/Steve/kill".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                Some("players.kill"),
+            ),
+            (
+                Method::POST,
+                "players/Steve/lightning".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                Some("players.lightning"),
+            ),
+            (
+                Method::GET,
+                "whitelist".into(),
+                P,
+                Pool::Read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "whitelist".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "whitelist/changes".into(),
+                P,
+                Pool::Read,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::PUT,
+                "whitelist/Steve".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            // A player may be called `changes`.
+            (
+                Method::PUT,
+                "whitelist/changes".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                "whitelist/Steve".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (Method::GET, "ops".into(), P, Pool::Read, true, false, None),
+            (
+                Method::PUT,
+                "ops/Steve".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                Some("players.op"),
+            ),
+            (
+                Method::DELETE,
+                "ops/Steve".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                Some("players.deop"),
+            ),
+            (Method::GET, "bans".into(), P, Pool::Read, true, false, None),
+            (
+                Method::PUT,
+                "bans/Steve".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                Some("players.ban"),
+            ),
+            (
+                Method::DELETE,
+                "bans/Steve".into(),
+                P,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "console".into(),
+                C,
+                Pool::Read,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::POST,
+                "console".into(),
+                C,
+                Pool::Default,
+                false,
+                false,
+                Some("console.command"),
+            ),
+            (
+                Method::GET,
+                "metrics".into(),
+                X,
+                Pool::Read,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::GET,
+                "metrics/settings".into(),
+                X,
+                Pool::Read,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "metrics/settings".into(),
+                X,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "metrics/capture".into(),
+                X,
+                Pool::Default,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::GET,
+                "members".into(),
+                M,
+                Pool::Read,
+                true,
+                true,
+                None,
+            ),
+            (
+                Method::PUT,
+                format!("members/{member}/roles"),
+                M,
+                Pool::Default,
+                false,
+                false,
+                Some("member.roles"),
+            ),
+            (
+                Method::PUT,
+                format!("members/{member}/overrides"),
+                M,
+                Pool::Default,
+                false,
+                false,
+                Some("member.overrides"),
+            ),
+            (
+                Method::GET,
+                format!("members/{member}/devices"),
+                M,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "roles".into(),
+                M,
+                Pool::Read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "roles".into(),
+                M,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "roles/capabilities".into(),
+                M,
+                Pool::Read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "roles/moderator".into(),
+                M,
+                Pool::Default,
+                false,
+                false,
+                Some("role.update"),
+            ),
+            (
+                Method::DELETE,
+                format!("roles/{member}"),
+                M,
+                Pool::Default,
+                false,
+                false,
+                Some("role.delete"),
+            ),
+            (
+                Method::POST,
+                "roles/moderator/reset".into(),
+                M,
+                Pool::Default,
+                false,
+                false,
+                Some("role.reset"),
+            ),
+            (
+                Method::GET,
+                "invitations".into(),
+                M,
+                Pool::Read,
+                true,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "invitations".into(),
+                M,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("invitations/{member}"),
+                M,
+                Pool::Default,
+                false,
+                false,
+                Some("invitation.revoke"),
+            ),
+        ];
+        for (method, path, handler, pool, etag, query, destructive) in rows {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(route.handler, handler, "{method} {path}");
+            assert!(route.native() && route.server() && route.auth == Auth::Session);
+            assert_eq!(
+                route.scope,
+                Scope::Handler,
+                "the handler checks capabilities"
+            );
+            assert_eq!(
+                (
+                    route.pool,
+                    route.fence,
+                    route.etag,
+                    route.query,
+                    route.destructive_for(b"{}")
+                ),
+                (pool, Fence::Cutover, etag, query, destructive),
+                "{method} {path}"
+            );
+        }
+        let devices = lookup(&Method::GET, &format!("{server}/devices"));
+        assert_eq!(devices.handler, Handler::ServerMembers);
+        for (method, path, allow) in [
+            (Method::POST, "players".to_owned(), "GET"),
+            (Method::DELETE, "players/activity".to_owned(), "GET"),
+            (Method::GET, "players/Steve/kick".to_owned(), "POST"),
+            (Method::GET, "players/Steve/kill".to_owned(), "POST"),
+            (Method::GET, "players/Steve/lightning".to_owned(), "POST"),
+            (Method::PUT, "whitelist".to_owned(), "GET, PATCH"),
+            (
+                Method::POST,
+                "whitelist/changes".to_owned(),
+                "GET, PUT, DELETE",
+            ),
+            (Method::GET, "whitelist/Steve".to_owned(), "PUT, DELETE"),
+            (Method::POST, "ops".to_owned(), "GET"),
+            (Method::GET, "ops/Steve".to_owned(), "PUT, DELETE"),
+            (Method::POST, "bans".to_owned(), "GET"),
+            (Method::GET, "bans/Steve".to_owned(), "PUT, DELETE"),
+            (Method::DELETE, "console".to_owned(), "GET, POST"),
+            (Method::POST, "metrics".to_owned(), "GET"),
+            (Method::PUT, "metrics/settings".to_owned(), "GET, PATCH"),
+            (Method::POST, "metrics/capture".to_owned(), "GET"),
+            (Method::POST, "members".to_owned(), "GET"),
+            (Method::GET, format!("members/{member}/roles"), "PUT"),
+            (Method::GET, format!("members/{member}/overrides"), "PUT"),
+            (Method::POST, format!("members/{member}/devices"), "GET"),
+            (Method::PUT, "roles".to_owned(), "GET, POST"),
+            (Method::POST, "roles/capabilities".to_owned(), "GET"),
+            (Method::GET, "roles/moderator".to_owned(), "PATCH, DELETE"),
+            (Method::GET, "roles/moderator/reset".to_owned(), "POST"),
+            (Method::PUT, "invitations".to_owned(), "GET, POST"),
+            (Method::GET, format!("invitations/{member}"), "DELETE"),
+            (Method::POST, "devices".to_owned(), "GET"),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                route.handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+        }
+        // Old routes keep working.
+        for (method, path, handler) in [
+            (Method::GET, "manage/players", Handler::Worker),
+            (Method::POST, "manage/players/moderate", Handler::Worker),
+            (Method::GET, "manage/console", Handler::Worker),
+            (Method::POST, "manage/console", Handler::Worker),
+            (Method::GET, "manage/metrics/history", Handler::Worker),
+            (Method::GET, "manage/users", Handler::ServerAccess),
+            (Method::PUT, "manage/roles/moderator", Handler::ServerAccess),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(route.handler, handler, "{method} {path}");
         }
     }
 }

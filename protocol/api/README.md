@@ -1006,6 +1006,169 @@ still recorded as `sftp.key.revoke`, and so is the old route's.
 
 The old routes keep working.
 
+## Players, moderation, console and metrics
+
+The Host advertises `server-players-v1`, `server-console-v1` and
+`server-metrics-v1` in `GET /v1/host`. All paths are under
+`/v1/servers/{id}`. Lists are `{items, next}`. A stranger gets
+`404 server_not_found` and a role without the permission gets
+`403 management_forbidden`. Changes are refused with `409` while a Host
+update cuts over, as on the old routes.
+
+There are no confirmation tokens. A command for the running game names
+the run it is for in `expectedGeneration` (the summary's
+`status.generation`). Any other run is refused with
+`412 precondition_failed`. Commands need an `Idempotency-Key` (16 to 128
+characters; `400 idempotency_key_required` without one) and answer `202`
+with the journal operation, kind `players.moderate` or `console.command`,
+and its `Location`. An operator grant is one request: the Host confirms it
+for the caller, and both steps recheck the live run.
+
+### Players
+
+- `GET players?limit=&cursor=` returns `{known, generation, revision,
+  playerCount, items: [{name}], next}`. Without a running game, `known` is
+  false and `items` is empty. A join or leave ends the cursor's page.
+- `GET players/activity?limit=&cursor=` returns `{items: [{id, atMs,
+  generation, name, kind}], next}`, oldest first, from the game's log.
+  `limit` is 1 to 100 (default 50).
+- `POST players/{player}/kick {expectedGeneration, reason?}`,
+  `POST players/{player}/kill {expectedGeneration}` and
+  `POST players/{player}/lightning {expectedGeneration}`. Lightning before
+  Minecraft 1.13 is `409 lightning_unsupported_version`. These are audited
+  as `players.kick`, `players.kill` and `players.lightning`.
+
+### Whitelist, ops and bans
+
+The three lists take the same verbs: `GET <list>`, `PUT <list>/{player}`
+and `DELETE <list>/{player}`. Taking someone off a list is undone by
+putting them back, so the launcher asks for no confirmation.
+
+- `GET ops` and `GET bans` return the game's files as last written.
+- `PUT ops/{player} {expectedGeneration}` (audited `players.op`) and
+  `DELETE ops/{player} {expectedGeneration}` (audited `players.deop`).
+- `PUT bans/{player} {expectedGeneration, reason?, durationSeconds?}`
+  (audited `players.ban`) and `DELETE bans/{player} {expectedGeneration}`
+  (pardon).
+- `GET whitelist` returns `{items, next, revision, enforced,
+  settingsRevision}`. `items` includes changes kept for the running game.
+  `revision` is `whitelist.json`'s SHA-256 (`"absent"` before there is
+  one), shown to callers who may edit that file and `null` otherwise.
+  `enforced` is the game's `white-list` setting and `settingsRevision` is
+  `server.properties`' SHA-256; both are `null` without `config.view`.
+- `PUT` (add) and `DELETE` (remove) `whitelist/{player}` take exactly one
+  precondition, which says which game state the change is for:
+  - While the game is stopped: `If-Match: "<revision>"` (or `"absent"`)
+    and no body. The file is edited at once and the reply is `200` with
+    the list. An old revision is `412` with `currentRevision`. A running
+    game is `409 game_not_stopped`. The same request sent again returns
+    the first result. In online mode an add looks the player up first.
+  - While the game runs: `{expectedGeneration}` and an `Idempotency-Key`.
+    The Host keeps the change for that run and applies it. The reply is
+    `202 {changeId, status, player}` with `Location:
+    whitelist/changes?ids=<changeId>`.
+  - Neither is `428 precondition_required`; both is `400`.
+- `GET whitelist/changes?ids=a,b` returns `{items, next}` with what became
+  of each kept change (`queued`, `applied`, `cancelled`, `superseded`,
+  `failed` or `unknown`). Without `ids`, the caller's latest 128.
+- `PATCH whitelist {enforced}` with `If-Match: "<settingsRevision>"` turns
+  the game's whitelist on or off at its next start (audited as
+  `config.server_properties`). "Offline" and "on startup" are not settings:
+  they are the two preconditions above.
+
+### Console
+
+- `GET console?before=&limit=` returns `{items, next, forwardCursor,
+  latestCursor}`. `next` reads the page before this one; `?cursor=
+  <forwardCursor>` reads what arrived after it. The live stream stays on
+  `manage/console/stream`.
+- `POST console {command, expectedGeneration}` sends one line. It is
+  audited as `console.command`.
+
+### Metrics
+
+- `GET metrics?series=a,b&from=&to=&step=&after=` returns `{timestamps,
+  series: {name: column}, gaps, tickSource, resolution, bucketMillis,
+  cursor, retentionGap}`. Times are Unix milliseconds; `to` defaults to
+  now. `step` (1 second to 30 days) picks the stored resolution: raw below
+  five minutes over at most 7 days, five-minute buckets below a day, daily
+  above. At most 2000 points come back. Pass `cursor` back as `after` to
+  read only what changed. The strong `ETag` follows the metrics revision,
+  and `If-None-Match` reads only that revision before answering `304`.
+- Current values are in the server summary (`metrics: {sample, revision,
+  lastAtMs}` for callers with `metrics.view`) and on
+  `manage/metrics/stream`.
+- `GET metrics/settings` returns `{revision, source, settings,
+  commandPolling, storageBytes, commandPollingWritesConsole}` with its
+  `ETag` (`revision` is `"0"` until the first save; needs `config.view`).
+  `PATCH metrics/settings {settings?, commandPolling?}` with `If-Match`
+  replaces the named fields of each group given (needs `config.edit`).
+  Unknown fields are `400` and values outside the rules are
+  `422 settings_invalid`.
+- `GET metrics/capture?series=&from=&to=&step=` downloads a one-off
+  diagnostic snapshot (`vesta-performance-capture.json`). It starts no
+  profiler and holds no player names.
+
+### Members, roles and invitations
+
+The Host advertises `server-members-v1`. These routes are answered by the
+Host, as the old ones are, and keep today's rules; only the paths and the
+precondition change. Every change takes the Host revision in
+`If-Match: "<revision>"` instead of `expected_version` in the body
+(`428` without it, `412` with `currentRevision` when it is stale). Each
+reply carries the new `revision`.
+
+- `GET members?limit=&cursor=` returns `{items, next, revision}`, one row
+  per member (`id`, `displayName`, `minecraftAccounts`, `roles`,
+  `overrides`, `rank`, `deviceCount`, `machineOwner`). `limit` is 1 to 100
+  (default 50).
+- `PUT members/{id}/roles {add, remove}` (at most one of each) grants or
+  takes a role; audited `member.roles`. `PUT members/{id}/overrides
+  {overrides}` replaces the member's overrides; audited `member.overrides`.
+  Both return the member's row.
+- `GET roles` returns `{items, next, revision}`. `GET roles/capabilities`
+  returns the capability catalogue as `{items, next}`.
+- `POST roles {name, rank, capabilities}` creates a custom role (`201
+  {role, revision}`). `PATCH roles/{id}` changes a custom or built-in role
+  (audited `role.update`). `POST roles/{id}/reset` puts a built-in role back
+  to its preset (audited `role.reset`). `DELETE roles/{id}` deletes a custom
+  role (audited `role.delete`; built-in roles are `403`, and a role still
+  granted is `409 role_in_use`).
+- `GET invitations` returns `{items, next}`. `POST invitations {role,
+  expiresMinutes, multiUse?, maxUses?}` returns `201` with the invitation
+  and its code. `DELETE invitations/{id}` returns `204` (again after it is
+  gone) and is audited `invitation.revoke`.
+- `GET devices` and `GET members/{id}/devices` answer
+  `404 not_supported`, as the old routes do.
+
+### Old routes
+
+| old `manage/` route | v1 |
+|---|---|
+| `GET players` | `GET players` |
+| `players/activity` | `GET players/activity` |
+| `POST players/moderate {action: kick, kill, lightning}` | `POST players/{player}/kick`, `/kill`, `/lightning` |
+| `POST players/moderate {action: op, deop}` + `operations/{id}/confirm` | `PUT`/`DELETE ops/{player}` (one request) |
+| `POST players/moderate {action: ban, pardon}` | `PUT`/`DELETE bans/{player}` |
+| `GET players/moderation` | `GET operations?kind=players.moderate` |
+| `GET players/ops`, `players/bans`, `players/whitelist` | `GET ops`, `GET bans`, `GET whitelist` |
+| `players/whitelist/offline` | `GET whitelist` (`revision`), `PUT`/`DELETE whitelist/{player}` with `If-Match` |
+| `players/whitelist/startup` | `PUT`/`DELETE whitelist/{player}` with `expectedGeneration`, `GET whitelist/changes` |
+| `config/server-properties` (`white-list`) | `PATCH whitelist {enforced}` |
+| `GET console` | `GET console` |
+| `POST console/command {expected_generation, line}` | `POST console {expectedGeneration, command}` |
+| `GET metrics?resolution=&max_points=` | `GET metrics?step=` |
+| `metrics/current` | the server summary's `metrics` |
+| `metrics/policy` | `GET`/`PATCH metrics/settings` |
+| `metrics/capture` | `GET metrics/capture` |
+| `users`, `users/{id}/roles`, `users/{id}/overrides` | `members`, `members/{id}/roles`, `members/{id}/overrides` |
+| `roles`, `roles/capabilities`, `roles/{id}`, `roles/{id}/reset` | same paths; `If-Match` instead of `expected_version` |
+| `invitations`, `invitations/{id}` | same paths, camelCase bodies |
+| `devices`, `users/{id}/devices` | `devices`, `members/{id}/devices` |
+| `access-sources` | not moved yet; stays on the old route |
+
+The old routes keep working.
+
 ## Removed servers
 
 The Host advertises `removed-servers-v1` in `GET /v1/host`. The old
