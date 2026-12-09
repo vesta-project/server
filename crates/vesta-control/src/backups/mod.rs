@@ -94,6 +94,8 @@ pub enum BackupError {
     ConfirmationInvalid,
     /// The backup policy changed since the revision the caller edited.
     PolicyConflict,
+    /// The point metadata changed since the caller read it.
+    PointConflict,
     /// An in-place restore needs the game stopped first.
     GameRunning,
     /// A backup the user chose to keep cannot be deleted until it is unkept.
@@ -116,6 +118,7 @@ impl BackupError {
             Self::Forbidden => "backup_forbidden",
             Self::ConfirmationInvalid => "backup_confirmation_invalid",
             Self::PolicyConflict => "backup_policy_revision_conflict",
+            Self::PointConflict => "precondition_failed",
             Self::GameRunning => "backup_requires_stopped_server",
             Self::Kept => "backup_kept",
             Self::RecoveryPinned => "backup_recovery_pinned",

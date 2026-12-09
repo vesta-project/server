@@ -11,6 +11,15 @@ pub struct BackupPoint {
     pub label: Option<String>,
     pub kept: bool,
 }
+impl BackupPoint {
+    pub fn metadata_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("backup metadata")
+    }
+
+    pub fn metadata_revision(&self) -> String {
+        format!("{:x}", Sha256::digest(self.metadata_bytes()))
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackupHistory {
     pub head: Option<String>,

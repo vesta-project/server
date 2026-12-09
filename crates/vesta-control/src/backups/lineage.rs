@@ -74,6 +74,28 @@ impl Backups {
         update: &engine::PointUpdate,
         key: &str,
     ) -> Result<engine::BackupPoint> {
+        self.update_point(subject, id, update, key, None)
+    }
+
+    pub fn point_update_checked(
+        &self,
+        subject: &Subject,
+        id: &str,
+        update: &engine::PointUpdate,
+        key: &str,
+        expected: &str,
+    ) -> Result<engine::BackupPoint> {
+        self.update_point(subject, id, update, key, Some(expected))
+    }
+
+    fn update_point(
+        &self,
+        subject: &Subject,
+        id: &str,
+        update: &engine::PointUpdate,
+        key: &str,
+        expected: Option<&str>,
+    ) -> Result<engine::BackupPoint> {
         if key.is_empty() || key.len() > 200 {
             return Err(BackupError::Invalid);
         }
@@ -90,8 +112,12 @@ impl Backups {
             ))
             .map_err(|_| BackupError::Invalid)?,
         );
-        let intent_hash =
-            Sha256::digest(serde_json::to_vec(&(id, update)).map_err(|_| BackupError::Invalid)?);
+        let intent = match expected {
+            Some(expected) => serde_json::to_vec(&(id, update, expected)),
+            None => serde_json::to_vec(&(id, update)),
+        }
+        .map_err(|_| BackupError::Invalid)?;
+        let intent_hash = Sha256::digest(intent);
         let audit = AuditLog::new(db.clone())?;
         let now = db.clock().millis();
         db.write(|c| {
@@ -100,6 +126,18 @@ impl Backups {
             if let Some((hash, json)) = prior {
                 if hash != intent_hash.as_slice() { return Ok(Err(BackupError::IdempotencyConflict)); }
                 return Ok(serde_json::from_str(&json).map_err(|_| BackupError::State));
+            }
+            if let Some(expected) = expected {
+                let history = match inner.engine.history() {
+                    Ok(history) => history,
+                    Err(error) => return Ok(Err(engine_error(error))),
+                };
+                let Some(point) = history.points.into_iter().find(|point| point.id == id) else {
+                    return Ok(Err(BackupError::UnknownSnapshot));
+                };
+                if point.metadata_revision() != expected {
+                    return Ok(Err(BackupError::PointConflict));
+                }
             }
             c.execute("DELETE FROM management_permission_receipts WHERE completed_at<?", [now.saturating_sub(90 * 24 * 60 * 60 * 1000)])?;
             let count: i64 = c.query_row("SELECT count(*) FROM management_permission_receipts", [], |r| r.get(0))?;
