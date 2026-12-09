@@ -1169,6 +1169,167 @@ reply carries the new `revision`.
 
 The old routes keep working.
 
+## Content, automations and notifications
+
+The Host advertises `server-content-v1`, `server-automation-v1` and
+`server-notifications-v1` in `GET /v1/host`. All paths are under
+`/v1/servers/{id}`. Lists are `{items, next}`. A stranger gets
+`404 server_not_found` and a role without the permission gets
+`403 management_forbidden`. Changes are held while a Host update cuts over,
+as on the old routes.
+
+### Content
+
+Content is mods, plugins, resource packs, shaders and datapacks. An item is
+named by its path, percent-encoded as one segment (`itemId`
+`mods%2Fsodium.jar`). Every call needs `content.install`; a change also
+needs the file permission it uses on that path.
+
+- `GET content?view=&limit=&cursor=` returns `{items, next,
+  minecraftVersion, software, deferredWrites, needsRestart, truncated,
+  capabilities}` with a strong `ETag`. An item is `{itemId, kind, path,
+  filename, size, enabled, sha256, provider, displayProvider, declared,
+  modpackOwned, pending, pendingOperationId, pendingError}`. `view=summary`
+  skips hashing and archive metadata (fast first paint); the default is
+  `full`. `limit` is 1 to 500 (default 200). A file added, removed or
+  renamed between pages makes the cursor `409 cursor_stale`.
+- `GET content/{itemId}` returns one item in full; its `ETag` is the
+  item's SHA-256.
+- `POST content {kind?, provider, projectId, versionId}` with an
+  `Idempotency-Key` downloads a provider's file and adds it.
+- `PATCH content/{itemId} {enabled}` with `If-Match: "<sha256>"` and an
+  `Idempotency-Key` renames a file to or from `.disabled`. Datapacks are
+  toggled through the world (`409 content_datapack_toggle_requires_world`);
+  asking for the state it is already in is `409 content_unchanged`.
+- `DELETE content/{itemId}` with `If-Match: "<sha256>"` and an
+  `Idempotency-Key` moves the file to the trash (`result.trashId`; Undo is
+  `POST trash/{trashId}/restore`) or a datapack folder to `content-trash/`
+  (`result.trashPath`). Audited as `content.remove`.
+- `POST content/{itemId}/identify` returns `{itemId, provider}` (`null` when
+  no provider knows the file).
+- Without `If-Match` a change is `428 precondition_required`; a stale hash
+  is `412 precondition_failed` with `currentSha256`. The hash is checked
+  before anything is staged. The same request sent again with the same
+  key returns the first result.
+
+Each change is one operation, `content-<changeId>` (kind `content.install`,
+`content.update`, `content.remove`, `content.enable` or `content.disable`).
+While the game is stopped it applies at once and the reply is `200` with
+the operation (`state` `succeeded`). While the game runs it waits for the
+game to stop: `202` with the operation (`state` `queued`) and its
+`Location`. `POST operations/{id}/cancel` drops a waiting change; once
+applied, cancelling answers `200` with nothing to stop. A waiting change
+whose last try failed stays `queued` with `outcome.code` and is tried again
+at the next stop. Content changes keep no timestamps (`createdAtMs` is
+`null`). `GET operations?kind=content` (or one of the kinds above) lists
+them with the usual `state`, `actor=me`, `order` and `cursor` filters.
+
+#### Updates: POST content/plans, then POST content/plans/{planId}/apply
+
+`POST content/plans {updates: [{itemId, sha256, provider, projectId,
+versionId}]}` (1 to 32 items) changes nothing. It returns `201 {planId,
+digest, expiresAt, changes: [{itemId, path, contentKind, from: {sha256},
+to: {provider, projectId, versionId, filename, size}}]}` with the digest as
+its `ETag`. An item whose hash is not `sha256` is `412 precondition_failed`
+with `itemId` and `currentSha256`. The launcher shows `changes` as the
+review; the review is the confirmation.
+
+`POST content/plans/{planId}/apply` with `If-Match: "<digest>"` updates
+exactly the reviewed items, each as a `content.update` operation, and
+returns `{planId, operations}` (`202` if any waits for the game to stop,
+else `200`). It is audited as `content.update`. Without `If-Match` it is
+`428`; another digest is `412 precondition_failed`; an item changed since
+the review is `412 plan_stale`. A plan lasts 10 minutes; after that it is
+`410 plan_expired` for 30 more, then `404 plan_not_found`. Only its maker
+can apply it. Applying again returns the same operations. Plans live in
+the Agent's memory: at most 4 per caller and 32 per server, lost on
+restart.
+
+### Automations
+
+- `GET automations?limit=&cursor=` returns `{items, next}`, each
+  `{automationId, name, enabled, executionPrincipalId, trigger,
+  createdAtMs, updatedAtMs, revision, links}`. Needs `automation.view`.
+- `GET automations/{id}` adds `definition`; its `ETag` is the revision.
+- `POST automations {name, executionPrincipalId, definition, enabled?}`
+  with an `Idempotency-Key` returns `201` with the automation and its
+  `Location`.
+- `PATCH automations/{id}` with `If-Match: "<revision>"` changes any of
+  `{name, executionPrincipalId, definition, enabled}` in one change.
+  Sending the same change under the same revision again answers the same.
+- `DELETE automations/{id}` with `If-Match: "<revision>"` returns `204`.
+  It is audited as `automation.delete`; its runs stay in the operations
+  collection.
+- `POST automations/{id}/run` with an `Idempotency-Key` starts a manual
+  automation: `202` with the run and its `Location`. A paused or
+  non-manual automation is `409 automation_conflict`; one whose last run is
+  still going is `409 automation_run_skipped`.
+- Changes need `automation.manage`. A stale revision is
+  `412 precondition_failed`; without `If-Match` it is `428`.
+
+A definition is the same schema as before with camelCase member names
+(`utcOffsetMinutes`, `missedPolicy`, `timeoutSecs`, `retries.maxRetries`,
+`retries.backoffSecs`, `onSuccess`, `onFailure`, `stepId`, `thenStep`).
+Values (such as `kind` names) are unchanged, and script `params` and a
+branch's `value` pass through as given. A snake_case member name is `400`.
+
+Runs are operations, `automation-<runId>`, kind `automation`:
+`GET operations?kind=automation&workflow=<automationId>` lists them
+(`actor=me` means runs that act as the caller). The summary carries
+`automationId`, `automationRevision`, `trigger`, `currentStep`, `attempt`
+and `nextWakeAtMs`; reading one run adds `details.definition`, the
+definition it ran. `GET operations/{id}/steps?limit=&cursor=` returns the
+step attempts `{index, attempt, state, operationReference, output,
+errorCode, startedAtMs, finishedAtMs}`. A suspended run is
+`recovery_required` with `recovery.choices: ["discard"]`;
+`POST operations/{id}/resolve {"choice": "discard"}` drops it (audited as
+`automation.discard`). A run cannot be cancelled part-way
+(`409 operation_not_cancellable`); once it has finished, cancelling answers
+`200`.
+
+### Notifications
+
+- `GET notifications?unread=&limit=&cursor=` returns `{items, next, resume,
+  unreadCount, oldestCursor}`, oldest first. An item is `{id, cursor,
+  createdAtMs, severity, title, body, source, read, acknowledged}`.
+  `next` continues a full page; ask with `cursor=<resume>` later for newer
+  entries. `oldestCursor` above an item you last saw means retention
+  removed some. `unread=true` lists only unread ones. Needs
+  `notifications.view`.
+- `POST notifications/read {upTo}` marks everything up to and including
+  that item `cursor` read for the caller, on all their devices, and
+  returns `{upTo, unreadCount}`. Sending it again changes nothing.
+- `GET notifications/settings` returns `{configurable: false, delivery}`:
+  how external alerts are being delivered. Alert sinks are set up on the
+  Host itself, so there is no `PATCH` (`405`, `Allow: GET`).
+- Notifications are made by the Agent and by automation `notify` steps;
+  there is no route to post one.
+
+### Old routes
+
+| old `manage/` route | v1 |
+|---|---|
+| `GET content` | `GET content` (paged, camelCase) |
+| `POST content/install` | `POST content` |
+| `POST content/update {path, expected_sha256, ...}` | `POST content/plans`, then `POST content/plans/{planId}/apply` |
+| `POST content/mutate {action: enable, disable}` | `PATCH content/{itemId} {enabled}` with `If-Match` |
+| `POST content/mutate {action: remove}` | `DELETE content/{itemId}` with `If-Match` |
+| `POST content/cancel {id}` | `POST operations/content-<id>/cancel` |
+| `POST content/identify {path}` | `POST content/{itemId}/identify` |
+| `automation/workflows` | `GET`/`POST automations` |
+| `PUT`/`DELETE automation/workflows/{id}` (`expected_revision`) | `PATCH`/`DELETE automations/{id}` with `If-Match` |
+| `POST automation/workflows/{id}/enabled` | `PATCH automations/{id} {enabled}` |
+| `POST automation/workflows/{id}/run` | `POST automations/{id}/run` |
+| `automation/runs`, `automation/workflows/{id}/runs` | `GET operations?kind=automation[&workflow=]` |
+| `automation/runs/{id}`, `automation/runs/{id}/steps` | `GET operations/automation-<id>`, `GET operations/automation-<id>/steps` |
+| `POST automation/runs/{id}/discard` | `POST operations/automation-<id>/resolve {"choice": "discard"}` |
+| `GET notifications`, `notifications/unread` | `GET notifications` (`unreadCount`, `unread=true`) |
+| `POST notifications/read {ids}` | `POST notifications/read {upTo}` |
+| `GET notifications/delivery` | `GET notifications/settings` |
+| `POST notifications/acknowledge {ids}` | not moved; stays on the old route |
+
+The old routes keep working.
+
 ## Removed servers
 
 The Host advertises `removed-servers-v1` in `GET /v1/host`. The old

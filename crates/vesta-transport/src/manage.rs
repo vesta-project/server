@@ -19,12 +19,16 @@ use vesta_control::{
 
 #[path = "manage_automation.rs"]
 mod automation;
+#[path = "manage_automation_v1.rs"]
+pub(super) mod automation_v1;
 #[path = "manage_backups_v1.rs"]
 pub(super) mod backups_v1;
 #[path = "manage_console_history.rs"]
 mod console_history;
 #[path = "manage_content.rs"]
 pub(super) mod content;
+#[path = "manage_content_v1.rs"]
+pub(super) mod content_v1;
 #[path = "manage_files.rs"]
 pub(super) mod files;
 #[path = "manage_files_v1.rs"]

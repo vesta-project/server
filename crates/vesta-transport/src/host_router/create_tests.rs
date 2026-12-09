@@ -5753,3 +5753,683 @@ fn v1_players_moderation_console_metrics_and_members() {
         std::thread::sleep(Duration::from_millis(250));
     }
 }
+
+/// v1 content, automations and notifications. Content changes and
+/// automation runs join the operations collection; changes need their
+/// precondition first; an update is planned, reviewed and applied with its
+/// digest; removal is audited and undone from the trash; a stranger finds
+/// nothing and a viewer changes nothing.
+#[test]
+fn v1_content_automations_and_notifications() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Content", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "content-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    for capability in [
+        "server-content-v1",
+        "server-automation-v1",
+        "server-notifications-v1",
+    ] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)),
+            "{capability}"
+        );
+    }
+    let base = format!("/v1/servers/{server}");
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone());
+        }
+    };
+    let as_user = |auth: &str, method: &str, path: &str, headers: &str, body: Value| {
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        };
+        send(auth, method, path, headers, &bytes)
+    };
+    let owner = host.owner.clone();
+    let json = |method: &str, path: &str, headers: &str, body: Value| {
+        as_user(&owner, method, path, headers, body)
+    };
+    let keyed = |key: &str| format!("Idempotency-Key: {key}\r\n");
+    let matching = |tag: &str| format!("If-Match: \"{tag}\"\r\n");
+    let code = |value: &Value| value["code"].as_str().unwrap_or_default().to_owned();
+    let sha = |bytes: &[u8]| {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(bytes))
+    };
+    let audited = |action: &str| {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .iter()
+            .any(|call| call.action == action)
+    };
+
+    // The inventory, paged. Items are named by their path as one segment.
+    let game = host.temp.path().join("servers").join(&server).join("game");
+    std::fs::create_dir_all(game.join("resourcepacks")).unwrap();
+    std::fs::write(game.join("resourcepacks/one.zip"), b"pack one").unwrap();
+    std::fs::write(game.join("resourcepacks/two.zip"), b"pack two").unwrap();
+    let one = "resourcepacks%2Fone.zip";
+    let two = "resourcepacks%2Ftwo.zip";
+    let content = format!("{base}/content");
+    let (status, page, headers) = json("GET", &content, "", Value::Null);
+    assert_eq!(status, 200, "{page}");
+    assert!(headers.contains_key("etag"));
+    let listed = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["itemId"] == one)
+        .cloned()
+        .unwrap_or_else(|| panic!("{page}"));
+    assert_eq!(
+        (&listed["kind"], &listed["enabled"], &listed["path"]),
+        (
+            &json!("resource_pack"),
+            &json!(true),
+            &json!("resourcepacks/one.zip")
+        )
+    );
+    assert_eq!(listed["sha256"], sha(b"pack one"));
+    let (status, first, _) = json("GET", &format!("{content}?limit=1"), "", Value::Null);
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    let cursor = first["next"].as_str().unwrap().to_owned();
+    let (status, second, _) = json(
+        "GET",
+        &format!("{content}?limit=1&cursor={cursor}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{second}");
+    assert_ne!(second["items"][0]["itemId"], first["items"][0]["itemId"]);
+    // A file added between pages makes the cursor stale.
+    std::fs::write(game.join("resourcepacks/three.zip"), b"pack three").unwrap();
+    let (status, problem, headers) = json(
+        "GET",
+        &format!("{content}?limit=1&cursor={cursor}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, code(&problem)), (409, "cursor_stale".into()));
+    assert_eq!(headers["content-type"], "application/problem+json");
+    std::fs::remove_file(game.join("resourcepacks/three.zip")).unwrap();
+    let (status, _, _) = json(
+        "GET",
+        &format!("{content}?view=everything"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 400);
+    let (status, summary, _) = json("GET", &format!("{content}?view=summary"), "", Value::Null);
+    assert_eq!(status, 200, "{summary}");
+    let item = format!("{content}/{one}");
+    let (status, read, headers) = json("GET", &item, "", Value::Null);
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(headers["etag"], format!("\"{}\"", sha(b"pack one")));
+    let (status, problem, _) = json(
+        "GET",
+        &format!("{content}/resourcepacks%2Fmissing.zip"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, code(&problem)), (404, "content_not_found".into()));
+
+    // Disable: the precondition is checked before anything is staged; the
+    // game is stopped, so it applies at once.
+    let off = json!({"enabled": false});
+    let key = keyed("content-disable-one-01");
+    let (status, problem, _) = json("PATCH", &item, &key, off.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let stale = format!("{key}{}", matching(&"0".repeat(64)));
+    let (status, problem, _) = json("PATCH", &item, &stale, off.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentSha256"], sha(b"pack one"));
+    let (status, problem, _) = json("PATCH", &item, &matching(&sha(b"pack one")), off.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let fresh = format!("{key}{}", matching(&sha(b"pack one")));
+    let (status, disabled, _) = json("PATCH", &item, &fresh, off.clone());
+    assert_eq!(status, 200, "{disabled}");
+    assert_eq!(
+        (
+            &disabled["kind"],
+            &disabled["state"],
+            &disabled["result"]["itemId"]
+        ),
+        (
+            &json!("content.disable"),
+            &json!("succeeded"),
+            &json!("resourcepacks%2Fone.zip.disabled")
+        )
+    );
+    assert!(game.join("resourcepacks/one.zip.disabled").is_file());
+    // A lost reply retried: the same change, not a second one.
+    let (status, again, _) = json("PATCH", &item, &fresh, off.clone());
+    assert_eq!(
+        (status, &again["operationId"]),
+        (200, &disabled["operationId"])
+    );
+    let principal = disabled["actor"]["principalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let disabled_item = format!("{content}/resourcepacks%2Fone.zip.disabled");
+    let (status, problem, _) = json(
+        "PATCH",
+        &disabled_item,
+        &format!(
+            "{}{}",
+            keyed("content-disable-one-02"),
+            matching(&sha(b"pack one"))
+        ),
+        off,
+    );
+    assert_eq!((status, code(&problem)), (409, "content_unchanged".into()));
+
+    // Remove: audited, to the trash; Undo restores it from there.
+    let (status, problem, _) = json(
+        "DELETE",
+        &disabled_item,
+        &keyed("content-remove-one-01"),
+        Value::Null,
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, removed, _) = json(
+        "DELETE",
+        &disabled_item,
+        &format!(
+            "{}{}",
+            keyed("content-remove-one-01"),
+            matching(&sha(b"pack one"))
+        ),
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{removed}");
+    assert_eq!(removed["kind"], "content.remove");
+    assert!(audited("content.remove"));
+    assert!(!game.join("resourcepacks/one.zip.disabled").exists());
+    let trash = removed["result"]["trashId"].as_str().unwrap().to_owned();
+    let (status, restored, _) = json(
+        "POST",
+        &format!("{base}/trash/{trash}/restore"),
+        &keyed("content-undo-remove-01"),
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{restored}");
+    assert!(game.join("resourcepacks/one.zip.disabled").is_file());
+
+    // Content changes join the operations collection.
+    let operations = format!("{base}/operations");
+    let removed_id = removed["operationId"].as_str().unwrap().to_owned();
+    let (status, all, _) = json(
+        "GET",
+        &format!("{operations}?kind=content"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(all["items"].as_array().unwrap().len(), 2, "{all}");
+    let (status, only, _) = json(
+        "GET",
+        &format!("{operations}?kind=content.remove&state=succeeded"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{only}");
+    assert_eq!(only["items"][0]["operationId"], removed_id.as_str());
+    assert_eq!(only["items"].as_array().unwrap().len(), 1);
+    for state in ["active", "running", "failed"] {
+        let (status, none, _) = json(
+            "GET",
+            &format!("{operations}?kind=content&state={state}"),
+            "",
+            Value::Null,
+        );
+        assert_eq!((status, &none["items"]), (200, &json!([])), "{state}");
+    }
+    let (status, _, _) = json(
+        "GET",
+        &format!("{operations}?kind=content&state=bogus"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 400);
+    let (status, page, _) = json(
+        "GET",
+        &format!("{operations}?kind=content&actor=me&order=newest&limit=1"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["items"][0]["operationId"], removed_id.as_str());
+    let (status, rest, _) = json(
+        "GET",
+        &format!(
+            "{operations}?kind=content&actor=me&order=newest&limit=1&cursor={}",
+            page["next"].as_str().unwrap()
+        ),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{rest}");
+    assert_eq!(rest["items"][0]["operationId"], disabled["operationId"]);
+    let op = format!("{operations}/{removed_id}");
+    let (status, read, _) = json("GET", &op, "", Value::Null);
+    assert_eq!((status, &read["state"]), (200, &json!("succeeded")));
+    let (status, read, _) = json("POST", &format!("{op}/cancel"), "", Value::Null);
+    assert_eq!((status, &read["state"]), (200, &json!("succeeded")));
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{op}/resolve"),
+        "",
+        json!({"choice": "anything"}),
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (409, "operation_not_recoverable".into())
+    );
+    let (status, problem, _) = json("GET", &format!("{op}/steps"), "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (404, "operation_not_found".into())
+    );
+
+    // Update plans: nothing changes until the reviewed digest is applied.
+    crate::manage::content_v1::TEST_SOURCES.store(true, Ordering::SeqCst);
+    let plans = format!("{content}/plans");
+    let update = |sha256: &str| {
+        json!({"updates": [{
+            "itemId": two, "sha256": sha256, "provider": "modrinth",
+            "projectId": "proj", "versionId": "ver",
+        }]})
+    };
+    let (status, problem, _) = json("POST", &plans, "", update(&"0".repeat(64)));
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentSha256"], sha(b"pack two"));
+    let mut wrong = update(&sha(b"pack two"));
+    wrong["updates"][0]["provider"] = json!("elsewhere");
+    let (status, _, _) = json("POST", &plans, "", wrong);
+    assert_eq!(status, 400);
+    let (status, plan, headers) = json("POST", &plans, "", update(&sha(b"pack two")));
+    assert_eq!(status, 201, "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{digest}\""));
+    assert_eq!(plan["changes"][0]["from"]["sha256"], sha(b"pack two"));
+    assert_eq!(plan["changes"][0]["to"]["filename"], "proj-ver.zip");
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let (status, problem, _) = json("POST", &apply, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("POST", &apply, &matching("not-the-digest"), Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{plans}/{}/apply", Uuid::new_v4()),
+        &matching(&digest),
+        Value::Null,
+    );
+    assert_eq!((status, code(&problem)), (404, "plan_not_found".into()));
+    // The item changed after review: the plan no longer applies.
+    std::fs::write(game.join("resourcepacks/two.zip"), b"pack two, edited").unwrap();
+    let (status, problem, _) = json("POST", &apply, &matching(&digest), Value::Null);
+    assert_eq!((status, code(&problem)), (412, "plan_stale".into()));
+    assert!(audited("content.update"));
+    crate::manage::content_v1::TEST_SOURCES.store(false, Ordering::SeqCst);
+
+    // Automations: a manual one that leaves a note in the inbox.
+    let automations = format!("{base}/automations");
+    let definition = json!({
+        "trigger": {"kind": "manual"},
+        "steps": [{
+            "id": "hello",
+            "action": {"kind": "notify", "severity": "info", "title": "Hello", "body": "From an automation"},
+            "timeoutSecs": 30,
+        }],
+    });
+    let create = json!({
+        "name": "Greeter", "executionPrincipalId": principal,
+        "definition": definition, "enabled": true,
+    });
+    let (status, problem, _) = json("POST", &automations, "", create.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let mut snake = create.clone();
+    snake["definition"]["steps"][0] = json!({
+        "id": "hello", "action": {"kind": "start"}, "timeout_secs": 30,
+    });
+    let (status, _, _) = json("POST", &automations, &keyed("automation-snake-01"), snake);
+    assert_eq!(status, 400);
+    let (status, made, headers) = json(
+        "POST",
+        &automations,
+        &keyed("automation-create-01"),
+        create.clone(),
+    );
+    assert_eq!(status, 201, "{made}");
+    assert!(headers.contains_key("location"));
+    assert_eq!(made["definition"]["steps"][0]["timeoutSecs"], 30);
+    let automation = made["automationId"].as_str().unwrap().to_owned();
+    let (status, again, _) = json("POST", &automations, &keyed("automation-create-01"), create);
+    assert_eq!(
+        (status, &again["automationId"]),
+        (201, &made["automationId"])
+    );
+    let (status, list, _) = json("GET", &automations, "", Value::Null);
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert!(list["items"][0].get("definition").is_none());
+    let one_automation = format!("{automations}/{automation}");
+    let (status, read, headers) = json("GET", &one_automation, "", Value::Null);
+    assert_eq!(status, 200, "{read}");
+    let revision = read["revision"].to_string();
+    assert_eq!(headers["etag"], format!("\"{revision}\""));
+    let rename = json!({"name": "Greeter 2"});
+    let (status, problem, _) = json("PATCH", &one_automation, "", rename.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PATCH", &one_automation, &matching("999"), rename.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    let (status, renamed, _) = json(
+        "PATCH",
+        &one_automation,
+        &matching(&revision),
+        rename.clone(),
+    );
+    assert_eq!(status, 200, "{renamed}");
+    assert_eq!(renamed["name"], "Greeter 2");
+    // Sent again under the same revision: the same change.
+    let (status, again, _) = json("PATCH", &one_automation, &matching(&revision), rename);
+    assert_eq!((status, &again["revision"]), (200, &renamed["revision"]));
+    let (status, paused, _) = json(
+        "PATCH",
+        &one_automation,
+        &matching(&renamed["revision"].to_string()),
+        json!({"enabled": false}),
+    );
+    assert_eq!(
+        (status, &paused["enabled"]),
+        (200, &json!(false)),
+        "{paused}"
+    );
+    let run = format!("{one_automation}/run");
+    let (status, problem, _) = json("POST", &run, &keyed("automation-run-paused"), Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (409, "automation_conflict".into())
+    );
+    let (status, resumed, _) = json(
+        "PATCH",
+        &one_automation,
+        &matching(&paused["revision"].to_string()),
+        json!({"enabled": true}),
+    );
+    assert_eq!(status, 200, "{resumed}");
+    let (status, problem, _) = json("POST", &run, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let (status, started, headers) = json("POST", &run, &keyed("automation-run-01"), Value::Null);
+    assert_eq!(status, 202, "{started}");
+    assert_eq!(started["kind"], "automation");
+    assert!(headers.contains_key("location"));
+    let run_op = format!("{operations}/{}", started["operationId"].as_str().unwrap());
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let finished = loop {
+        let (status, read, _) = json("GET", &run_op, "", Value::Null);
+        assert_eq!(status, 200, "{read}");
+        if read["finishedAtMs"].is_number() {
+            break read;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "run did not finish: {read}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(finished["state"], "succeeded", "{finished}");
+    assert_eq!(
+        finished["details"]["definition"]["steps"][0]["timeoutSecs"],
+        30
+    );
+    let (status, steps, _) = json("GET", &format!("{run_op}/steps"), "", Value::Null);
+    assert_eq!(status, 200, "{steps}");
+    assert_eq!(steps["items"][0]["state"], "succeeded", "{steps}");
+    let (status, runs, _) = json(
+        "GET",
+        &format!("{operations}?kind=automation&workflow={automation}&state=finished"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{runs}");
+    assert_eq!(runs["items"][0]["operationId"], started["operationId"]);
+    let (status, none, _) = json(
+        "GET",
+        &format!("{operations}?kind=automation&state=recovery_required"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, &none["items"]), (200, &json!([])));
+    let (status, read, _) = json("POST", &format!("{run_op}/cancel"), "", Value::Null);
+    assert_eq!((status, &read["state"]), (200, &json!("succeeded")));
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{run_op}/resolve"),
+        "",
+        json!({"choice": "discard"}),
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (409, "operation_not_recoverable".into())
+    );
+
+    // The inbox: the run's note is unread until marked read up to it.
+    let notifications = format!("{base}/notifications");
+    let (status, unread, _) = json(
+        "GET",
+        &format!("{notifications}?unread=true"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{unread}");
+    let note = unread["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["title"] == "Hello")
+        .cloned()
+        .unwrap_or_else(|| panic!("{unread}"));
+    assert!(unread["unreadCount"].as_u64().unwrap() >= 1);
+    let up_to = unread["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["cursor"].as_i64())
+        .max()
+        .unwrap();
+    assert!(note["cursor"].as_i64().unwrap() <= up_to);
+    for _ in 0..2 {
+        let (status, read, _) = json(
+            "POST",
+            &format!("{notifications}/read"),
+            "",
+            json!({"upTo": up_to}),
+        );
+        assert_eq!(status, 200, "{read}");
+        assert_eq!(read["unreadCount"], 0, "{read}");
+    }
+    let (status, unread, _) = json(
+        "GET",
+        &format!("{notifications}?unread=true"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, &unread["items"]), (200, &json!([])));
+    let (status, all, _) = json("GET", &notifications, "", Value::Null);
+    assert_eq!(status, 200, "{all}");
+    assert!(all["resume"].is_string(), "{all}");
+    let (status, settings, _) = json("GET", &format!("{notifications}/settings"), "", Value::Null);
+    assert_eq!((status, &settings["configurable"]), (200, &json!(false)));
+    let (status, _, headers) = json("PATCH", &format!("{notifications}/settings"), "", json!({}));
+    assert_eq!((status, headers["allow"].to_str().unwrap()), (405, "GET"));
+
+    // Deleting an automation is audited; its runs stay in the collection.
+    let (_, read, _) = json("GET", &one_automation, "", Value::Null);
+    let (status, problem, _) = json("DELETE", &one_automation, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, _, _) = json(
+        "DELETE",
+        &one_automation,
+        &matching(&read["revision"].to_string()),
+        Value::Null,
+    );
+    assert_eq!(status, 204);
+    assert!(audited("automation.delete"));
+    let (status, problem, _) = json("GET", &one_automation, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (404, "automation_not_found".into())
+    );
+    let (status, _, _) = json("GET", &run_op, "", Value::Null);
+    assert_eq!(status, 200);
+
+    // A stranger finds nothing; a viewer reads none of it and changes nothing.
+    for path in [
+        content.clone(),
+        automations.clone(),
+        notifications.clone(),
+        format!("{operations}?kind=content"),
+    ] {
+        let (status, problem, _) = as_user(&host.stranger, "GET", &path, "", Value::Null);
+        assert_eq!(
+            (status, code(&problem)),
+            (404, "server_not_found".into()),
+            "{path}"
+        );
+    }
+    let members = format!("{base}/members");
+    let (_, page, _) = json("GET", &members, "", Value::Null);
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let grant = format!("{members}/{stranger}/roles");
+    let (status, row, _) = json(
+        "PUT",
+        &grant,
+        &matching(page["revision"].as_str().unwrap()),
+        json!({"add": ["viewer"], "remove": []}),
+    );
+    assert_eq!(status, 200, "{row}");
+    for (method, path, headers, body) in [
+        ("GET", content.clone(), String::new(), Value::Null),
+        ("GET", automations.clone(), String::new(), Value::Null),
+        ("GET", notifications.clone(), String::new(), Value::Null),
+        (
+            "GET",
+            format!("{operations}?kind=content"),
+            String::new(),
+            Value::Null,
+        ),
+        (
+            "GET",
+            format!("{operations}?kind=automation"),
+            String::new(),
+            Value::Null,
+        ),
+        (
+            "POST",
+            automations.clone(),
+            keyed("automation-viewer-01"),
+            json!({"name": "x", "executionPrincipalId": principal, "definition": definition}),
+        ),
+        (
+            "DELETE",
+            format!("{content}/{two}"),
+            format!(
+                "{}{}",
+                keyed("content-viewer-rm-01"),
+                matching(&sha(b"pack two, edited"))
+            ),
+            Value::Null,
+        ),
+        (
+            "POST",
+            plans.clone(),
+            String::new(),
+            update(&sha(b"pack two, edited")),
+        ),
+    ] {
+        let (status, problem, _) = as_user(&host.stranger, method, &path, &headers, body);
+        assert_eq!(status, 403, "{method} {path}: {problem}");
+    }
+    let (_, page, _) = json("GET", &members, "", Value::Null);
+    let (status, row, _) = json(
+        "PUT",
+        &grant,
+        &matching(page["revision"].as_str().unwrap()),
+        json!({"add": [], "remove": ["viewer"]}),
+    );
+    assert_eq!(status, 200, "{row}");
+}

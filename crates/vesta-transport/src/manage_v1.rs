@@ -33,6 +33,61 @@ pub(crate) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
     match (method, segments.as_slice()) {
         (&Method::POST, ["power"]) if query.is_none() => power(host, server, idempotency_key, body),
         (&Method::GET, ["operations"]) if body.is_empty() => list(host, server, query),
+        // Content changes (`content-…`) and automation runs (`automation-…`).
+        (&Method::GET, ["operations", id, "steps"]) if body.is_empty() => {
+            match super::automation_v1::owns(id) {
+                Some(run) => super::automation_v1::steps(host, run, query),
+                // Only automation runs have steps.
+                None => error(StatusCode::NOT_FOUND, "operation_not_found"),
+            }
+        }
+        (&Method::GET, ["operations", id])
+            if query.is_none()
+                && body.is_empty()
+                && (super::content_v1::owns(id).is_some()
+                    || super::automation_v1::owns(id).is_some()) =>
+        {
+            match super::content_v1::owns(id) {
+                Some(change) => super::content_v1::get_operation(host, server, change),
+                None => super::automation_v1::get_operation(
+                    host,
+                    server,
+                    super::automation_v1::owns(id).unwrap_or_default(),
+                ),
+            }
+        }
+        (&Method::POST, ["operations", id, "cancel"])
+            if query.is_none()
+                && (super::content_v1::owns(id).is_some()
+                    || super::automation_v1::owns(id).is_some()) =>
+        {
+            if !body.is_empty() && decode::<Empty>(body).is_none() {
+                return error(StatusCode::BAD_REQUEST, "invalid_request");
+            }
+            match super::content_v1::owns(id) {
+                Some(change) => super::content_v1::cancel_operation(host, server, change),
+                None => super::automation_v1::cancel_operation(
+                    host,
+                    server,
+                    super::automation_v1::owns(id).unwrap_or_default(),
+                ),
+            }
+        }
+        (&Method::POST, ["operations", id, "resolve"])
+            if query.is_none()
+                && (super::content_v1::owns(id).is_some()
+                    || super::automation_v1::owns(id).is_some()) =>
+        {
+            match super::content_v1::owns(id) {
+                Some(change) => super::content_v1::resolve_operation(host, change),
+                None => super::automation_v1::resolve_operation(
+                    host,
+                    server,
+                    super::automation_v1::owns(id).unwrap_or_default(),
+                    body,
+                ),
+            }
+        }
         (&Method::GET, ["operations", id])
             if query.is_none() && body.is_empty() && super::resource_packs_v1::owns(id) =>
         {
@@ -341,6 +396,21 @@ fn tasks_subject(host: &NetworkHost) -> Result<vesta_control::identity::Subject,
 
 /// `GET /v1/servers/{id}/operations?state=&kind=&actor=me&limit=&cursor=`.
 fn list(host: &NetworkHost, server: Uuid, query: Option<&str>) -> Reply {
+    // Content changes need `content.install` and automation runs
+    // `automation.view`; each lists from its own store.
+    let kind = query.and_then(|query| {
+        query
+            .split('&')
+            .find_map(|field| field.strip_prefix("kind="))
+    });
+    if let Some(kind) = kind {
+        if super::content_v1::stored_kinds(kind).is_some() {
+            return super::content_v1::list_operations(host, server, query.unwrap_or_default());
+        }
+        if super::automation_v1::is_kind(kind) {
+            return super::automation_v1::list_operations(host, server, query.unwrap_or_default());
+        }
+    }
     // Backup jobs need `backups.view`, not `tasks.view`: `kind=backup…`
     // lists them from their own journal.
     let backup_kinds = query.and_then(|query| {

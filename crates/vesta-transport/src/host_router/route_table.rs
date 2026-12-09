@@ -115,6 +115,12 @@ pub(super) enum Handler {
     /// The hosted resource pack: draft, builds, activation plans
     /// (`server-resource-packs-v1`). Not the anonymous player download.
     ServerResourcePacks,
+    /// Content: inventory, installs, toggles, removal and update plans
+    /// (`server-content-v1`).
+    ServerContent,
+    /// Automations (`server-automation-v1`) and the notification inbox
+    /// (`server-notifications-v1`).
+    ServerAutomation,
     /// Settings documents answered by the server's worker: appearance, MOTD,
     /// sleep, EULA, properties, Java, SFTP and the audit record
     /// (`server-appearance-v1`, `server-motd-v1`, ... `server-audit-v1`).
@@ -219,6 +225,8 @@ impl Route {
                 | Handler::ServerSoftware
                 | Handler::ServerPack
                 | Handler::ServerResourcePacks
+                | Handler::ServerContent
+                | Handler::ServerAutomation
                 | Handler::ServerDocuments
                 | Handler::ServerStorageV1
                 | Handler::ServerPlayers
@@ -233,7 +241,10 @@ impl Route {
     /// The audit action for this call. Some rows decide from the body: power
     /// only when it force stops the game, a restore only when it overwrites
     /// the server's files (in place, or by resolving a recovery that way).
-    pub fn destructive_for(&self, body: &[u8]) -> Option<&'static str> {
+    /// Resolving an operation is audited by what the operation is (`path` is
+    /// the request path): restoring a backup's safety snapshot, or dropping
+    /// a suspended automation run. Keeping current files is not audited.
+    pub fn destructive_for(&self, path: &str, body: &[u8]) -> Option<&'static str> {
         let member = |name: &str| {
             serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
@@ -248,8 +259,15 @@ impl Route {
                 (member("mode").as_deref() != Some("asNew")).then_some("backups.restore_in_place")
             }
             Handler::ServerOperations if self.path.ends_with("/resolve") => {
-                (member("choice").as_deref() != Some("keepCurrent"))
-                    .then_some("backups.restore_in_place")
+                let operation = path.rsplit('/').nth(1).unwrap_or_default();
+                if operation.starts_with("backup-") {
+                    (member("choice").as_deref() != Some("keepCurrent"))
+                        .then_some("backups.restore_in_place")
+                } else if operation.starts_with("automation-") {
+                    (member("choice").as_deref() == Some("discard")).then_some("automation.discard")
+                } else {
+                    None
+                }
             }
             _ => self.destructive,
         }
@@ -617,6 +635,21 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/servers/{id}/operations/{id}/resolve",
         H::NativeMethod("POST"),
     ),
+    // An automation run's steps.
+    Route {
+        pool: Pool::Read,
+        query: true,
+        ..row(
+            V::Get,
+            "/v1/servers/{id}/operations/{id}/steps",
+            H::ServerOperations,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/operations/{id}/steps",
+        H::NativeMethod("GET"),
+    ),
     // Backups. Reads run in the read pool; every change is refused while an
     // update prepares. Restore in place is audited (`Route::destructive_for`);
     // deleting a backup is irreversible. Fixed names come before `{id}`.
@@ -776,6 +809,145 @@ pub(super) static ROUTES: &[Route] = &[
         V::Any,
         "/v1/servers/{id}/software/plans/{id}/apply",
         H::NativeMethod("POST"),
+    ),
+    // Content (mods, plugins, packs, shaders, datapacks). Changes keep the
+    // fence of the old `manage/content` routes (held at cutover). Removing
+    // an item and applying an update plan replace files the server loads:
+    // both are audited before they run. Fixed names come before `{id}`.
+    v1_read("/v1/servers/{id}/content", H::ServerContent, true, true),
+    row(V::Post, "/v1/servers/{id}/content", H::ServerContent),
+    row(
+        V::Any,
+        "/v1/servers/{id}/content",
+        H::NativeMethod("GET, POST"),
+    ),
+    row(V::Post, "/v1/servers/{id}/content/plans", H::ServerContent),
+    row(
+        V::Any,
+        "/v1/servers/{id}/content/plans",
+        H::NativeMethod("POST"),
+    ),
+    Route {
+        destructive: Some("content.update"),
+        ..row(
+            V::Post,
+            "/v1/servers/{id}/content/plans/{id}/apply",
+            H::ServerContent,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/content/plans/{id}/apply",
+        H::NativeMethod("POST"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/content/{id}",
+        H::ServerContent,
+        false,
+        false,
+    ),
+    row(V::Patch, "/v1/servers/{id}/content/{id}", H::ServerContent),
+    Route {
+        destructive: Some("content.remove"),
+        ..row(V::Delete, "/v1/servers/{id}/content/{id}", H::ServerContent)
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/content/{id}",
+        H::NativeMethod("GET, PATCH, DELETE"),
+    ),
+    row(
+        V::Post,
+        "/v1/servers/{id}/content/{id}/identify",
+        H::ServerContent,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/content/{id}/identify",
+        H::NativeMethod("POST"),
+    ),
+    // Automations and the notification inbox. Changes keep the fence of the
+    // old `manage/automation` and `manage/notifications` routes (held at
+    // cutover). Deleting an automation cannot be undone: audited. Runs are
+    // operations (`kind=automation`).
+    v1_read(
+        "/v1/servers/{id}/automations",
+        H::ServerAutomation,
+        true,
+        false,
+    ),
+    row(V::Post, "/v1/servers/{id}/automations", H::ServerAutomation),
+    row(
+        V::Any,
+        "/v1/servers/{id}/automations",
+        H::NativeMethod("GET, POST"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/automations/{id}",
+        H::ServerAutomation,
+        false,
+        false,
+    ),
+    row(
+        V::Patch,
+        "/v1/servers/{id}/automations/{id}",
+        H::ServerAutomation,
+    ),
+    Route {
+        destructive: Some("automation.delete"),
+        ..row(
+            V::Delete,
+            "/v1/servers/{id}/automations/{id}",
+            H::ServerAutomation,
+        )
+    },
+    row(
+        V::Any,
+        "/v1/servers/{id}/automations/{id}",
+        H::NativeMethod("GET, PATCH, DELETE"),
+    ),
+    row(
+        V::Post,
+        "/v1/servers/{id}/automations/{id}/run",
+        H::ServerAutomation,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/automations/{id}/run",
+        H::NativeMethod("POST"),
+    ),
+    v1_read(
+        "/v1/servers/{id}/notifications",
+        H::ServerAutomation,
+        true,
+        false,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/notifications",
+        H::NativeMethod("GET"),
+    ),
+    row(
+        V::Post,
+        "/v1/servers/{id}/notifications/read",
+        H::ServerAutomation,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/notifications/read",
+        H::NativeMethod("POST"),
+    ),
+    // Alert sinks are configured on the Host itself: read-only here.
+    v1_read(
+        "/v1/servers/{id}/notifications/settings",
+        H::ServerAutomation,
+        false,
+        false,
+    ),
+    row(
+        V::Any,
+        "/v1/servers/{id}/notifications/settings",
+        H::NativeMethod("GET"),
     ),
     // Settings documents, each with its own revision and `If-Match` on every
     // write. Reads run in the read pool. Writes keep the fence of the old
@@ -2190,28 +2362,48 @@ mod tests {
             (b"not json", true),
         ] {
             assert_eq!(
-                restore.destructive_for(body),
+                restore.destructive_for("", body),
                 audited.then_some("backups.restore_in_place"),
                 "{}",
                 String::from_utf8_lossy(body)
             );
         }
-        let resolve = lookup(
-            &Method::POST,
-            &format!("{server}/operations/backup-x/resolve"),
-        );
+        let backup_op = format!("{server}/operations/backup-x/resolve");
+        let resolve = lookup(&Method::POST, &backup_op);
         assert_eq!(
             (resolve.handler, resolve.fence),
             (Handler::ServerOperations, Fence::Preparing)
         );
         assert_eq!(
-            resolve.destructive_for(br#"{"choice":"keepCurrent"}"#),
+            resolve.destructive_for(&backup_op, br#"{"choice":"keepCurrent"}"#),
             None
         );
         assert_eq!(
-            resolve.destructive_for(br#"{"choice":"restoreSafetySnapshot"}"#),
+            resolve.destructive_for(&backup_op, br#"{"choice":"restoreSafetySnapshot"}"#),
             Some("backups.restore_in_place")
         );
+        // Only a backup's recovery restores files: resolving any other kind
+        // of operation is audited by what it does, or not at all.
+        for (operation, body, audited) in [
+            ("activation-x", &br#"{"choice":"keepCurrent"}"#[..], None),
+            ("activation-x", br#"{"choice":"other"}"#, None),
+            ("software-x", br#"{"choice":"anything"}"#, None),
+            ("content-x", br#"{"choice":"anything"}"#, None),
+            (
+                "automation-x",
+                br#"{"choice":"discard"}"#,
+                Some("automation.discard"),
+            ),
+            ("automation-x", br#"{"choice":"other"}"#, None),
+            ("op_x", br#"{"choice":"anything"}"#, None),
+        ] {
+            let path = format!("{server}/operations/{operation}/resolve");
+            assert_eq!(
+                lookup(&Method::POST, &path).destructive_for(&path, body),
+                audited,
+                "{operation}"
+            );
+        }
 
         // The old routes are unchanged.
         let old = lookup(
@@ -2281,7 +2473,7 @@ mod tests {
                 "{method} {path}"
             );
             // The apply takes no body; its audit never depends on one.
-            assert_eq!(route.destructive_for(b"{}"), destructive);
+            assert_eq!(route.destructive_for("", b"{}"), destructive);
         }
         for (method, path, allow) in [
             (Method::POST, "software".to_owned(), "GET"),
@@ -2319,6 +2511,251 @@ mod tests {
         }
         let old = lookup(&Method::GET, &format!("{server}/manage/software"));
         assert_eq!((old.handler, old.destructive), (Handler::Worker, None));
+    }
+
+    #[test]
+    fn native_content_automation_and_notification_rows() {
+        let server = "/v1/servers/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        let plan = "5d0f7a3e-2c1b-4f8a-9e6d-1a2b3c4d5e6f";
+        let item = "mods%2Fsodium.jar";
+        let content = Handler::ServerContent;
+        let automation = Handler::ServerAutomation;
+        for (method, path, handler, pool, etag, query, destructive) in [
+            (
+                Method::GET,
+                "content".to_owned(),
+                content,
+                Pool::Read,
+                true,
+                true,
+                None,
+            ),
+            (
+                Method::POST,
+                "content".to_owned(),
+                content,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                "content/plans".to_owned(),
+                content,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::POST,
+                format!("content/plans/{plan}/apply"),
+                content,
+                Pool::Default,
+                false,
+                false,
+                Some("content.update"),
+            ),
+            (
+                Method::GET,
+                format!("content/{item}"),
+                content,
+                Pool::Read,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                format!("content/{item}"),
+                content,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("content/{item}"),
+                content,
+                Pool::Default,
+                false,
+                false,
+                Some("content.remove"),
+            ),
+            (
+                Method::POST,
+                format!("content/{item}/identify"),
+                content,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "automations".to_owned(),
+                automation,
+                Pool::Read,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::POST,
+                "automations".to_owned(),
+                automation,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "automations/a1".to_owned(),
+                automation,
+                Pool::Read,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::PATCH,
+                "automations/a1".to_owned(),
+                automation,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::DELETE,
+                "automations/a1".to_owned(),
+                automation,
+                Pool::Default,
+                false,
+                false,
+                Some("automation.delete"),
+            ),
+            (
+                Method::POST,
+                "automations/a1/run".to_owned(),
+                automation,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "notifications".to_owned(),
+                automation,
+                Pool::Read,
+                false,
+                true,
+                None,
+            ),
+            (
+                Method::POST,
+                "notifications/read".to_owned(),
+                automation,
+                Pool::Default,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "notifications/settings".to_owned(),
+                automation,
+                Pool::Read,
+                false,
+                false,
+                None,
+            ),
+            (
+                Method::GET,
+                "operations/automation-r1/steps".to_owned(),
+                Handler::ServerOperations,
+                Pool::Read,
+                false,
+                true,
+                None,
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(route.handler, handler, "{method} {path}");
+            assert!(route.native() && route.server() && route.auth == Auth::Session);
+            assert_eq!(
+                route.scope,
+                Scope::Handler,
+                "the worker checks capabilities"
+            );
+            // Changes keep the old routes' fence: held at cutover.
+            assert_eq!(
+                (
+                    route.pool,
+                    route.fence,
+                    route.etag,
+                    route.query,
+                    route.destructive_for("", b"{}")
+                ),
+                (pool, Fence::Cutover, etag, query, destructive),
+                "{method} {path}"
+            );
+        }
+        for (method, path, allow) in [
+            (Method::PUT, "content".to_owned(), "GET, POST"),
+            (Method::GET, "content/plans".to_owned(), "POST"),
+            (Method::GET, format!("content/plans/{plan}/apply"), "POST"),
+            (
+                Method::POST,
+                format!("content/{item}"),
+                "GET, PATCH, DELETE",
+            ),
+            (Method::GET, format!("content/{item}/identify"), "POST"),
+            (Method::DELETE, "automations".to_owned(), "GET, POST"),
+            (
+                Method::PUT,
+                "automations/a1".to_owned(),
+                "GET, PATCH, DELETE",
+            ),
+            (Method::GET, "automations/a1/run".to_owned(), "POST"),
+            (Method::POST, "notifications".to_owned(), "GET"),
+            (Method::GET, "notifications/read".to_owned(), "POST"),
+            // Alert sinks are Host configuration: no PATCH on v1.
+            (Method::PATCH, "notifications/settings".to_owned(), "GET"),
+            (
+                Method::POST,
+                "operations/automation-r1/steps".to_owned(),
+                "GET",
+            ),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                route.handler,
+                Handler::NativeMethod(allow),
+                "{method} {path}"
+            );
+        }
+        // Old routes keep working through the worker, as before.
+        for (method, path) in [
+            (Method::GET, "manage/content"),
+            (Method::POST, "manage/content/install"),
+            (Method::POST, "manage/content/cancel"),
+            (Method::GET, "manage/automation/workflows"),
+            (Method::POST, "manage/automation/runs/r1/discard"),
+            (Method::GET, "manage/notifications"),
+            (Method::POST, "manage/notifications/read"),
+        ] {
+            let route = lookup(&method, &format!("{server}/{path}"));
+            assert_eq!(
+                (route.handler, route.fence, route.destructive),
+                (Handler::Worker, Fence::Cutover, None),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -2421,7 +2858,7 @@ mod tests {
                 (pool, fence, etag, query, destructive),
                 "{method} {path}"
             );
-            assert_eq!(route.destructive_for(b"{}"), destructive);
+            assert_eq!(route.destructive_for("", b"{}"), destructive);
         }
         for (method, path, allow) in [
             (Method::POST, "pack".to_owned(), "GET, PATCH"),
@@ -2545,7 +2982,7 @@ mod tests {
                 (pool, fence, etag, destructive),
                 "{method} {path}"
             );
-            assert_eq!(route.destructive_for(b"{}"), destructive);
+            assert_eq!(route.destructive_for("", b"{}"), destructive);
         }
         for (method, path, allow) in [
             (Method::POST, "resource-packs".to_owned(), "GET"),
@@ -2839,7 +3276,7 @@ mod tests {
                 (pool, fence, etag, query, destructive),
                 "{method} {path}"
             );
-            assert_eq!(route.destructive_for(b"{}"), destructive);
+            assert_eq!(route.destructive_for("", b"{}"), destructive);
         }
         let storage = lookup(&Method::GET, &format!("{server}/storage"));
         assert_eq!(storage.handler, Handler::ServerStorageV1);
@@ -3228,7 +3665,7 @@ mod tests {
                     route.fence,
                     route.etag,
                     route.query,
-                    route.destructive_for(b"{}")
+                    route.destructive_for("", b"{}")
                 ),
                 (pool, Fence::Cutover, etag, query, destructive),
                 "{method} {path}"

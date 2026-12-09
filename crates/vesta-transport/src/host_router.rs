@@ -1349,7 +1349,7 @@ impl Application {
         }
         // Destructive calls are recorded before they run; without the record they do not run.
         // The target is the route path only: query text is caller-supplied and never kept.
-        let audit = match route.destructive_for(bytes) {
+        let audit = match route.destructive_for(path, bytes) {
             Some(action) => match state.begin_destructive_call(
                 action,
                 device.account_id,
@@ -1443,6 +1443,8 @@ impl Application {
             | Handler::ServerSoftware
             | Handler::ServerPack
             | Handler::ServerResourcePacks
+            | Handler::ServerContent
+            | Handler::ServerAutomation
             | Handler::ServerDocuments
             | Handler::ServerStorageV1
             | Handler::ServerPlayers
@@ -1515,6 +1517,11 @@ impl Application {
                     "server-console-v1",
                     "server-metrics-v1",
                     "server-members-v1",
+                    // Content with update plans, automations (runs are
+                    // operations) and the notification inbox (slice 4e-3).
+                    "server-content-v1",
+                    "server-automation-v1",
+                    "server-notifications-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1837,6 +1844,47 @@ impl Application {
                     path: suffix,
                     query,
                     if_match: h("if-match"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerContent {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            // An install downloads on the host transport runtime, as the
+            // forwarded worker routes arrange (`worker.rs`).
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                host.sftp().set_owner_runtime(runtime);
+            }
+            return crate::manage::content_v1::dispatch(
+                &host,
+                crate::manage::content_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    idempotency_key: h("idempotency-key"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerAutomation {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::automation_v1::dispatch(
+                &host,
+                crate::manage::automation_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    idempotency_key: h("idempotency-key"),
                     body: bytes,
                 },
             );
