@@ -208,8 +208,9 @@ fn fixture_listener(base: &Path) -> TlsListener {
         include_bytes!("../../tests/fixtures/test-only-server-key.pem"),
     )
     .unwrap();
-    // The registry end-to-end scenario sends over 60 requests from one
-    // loopback peer. Give it enough permits to run without timed refills.
+    // The registry end-to-end scenario sends well over 120 requests from one
+    // loopback peer (each v1 slice adds to it). Give it enough permits to run
+    // without timed refills, so the result never depends on machine speed.
     let document = format!(
         "{FIXTURE_CONFIG}[listener]
 mode = 'tls'
@@ -220,7 +221,7 @@ private-key = 'key.pem'
 max-connections = 64
 max-request-bytes = 1048576
 request-timeout-seconds = 30
-peer-requests-per-minute = 120
+peer-requests-per-minute = 1000
 "
     );
     let config =
