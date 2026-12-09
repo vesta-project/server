@@ -817,6 +817,18 @@ pub(super) static ROUTES: &[Route] = &[
         false,
         true,
     ),
+    v1_read(
+        "/v1/servers/{id}/backups/{id}/metadata",
+        H::ServerBackups,
+        false,
+        false,
+    ),
+    backups_write(V::Patch, "/v1/servers/{id}/backups/{id}/metadata", None),
+    row(
+        V::Any,
+        "/v1/servers/{id}/backups/{id}/metadata",
+        H::NativeMethod("GET, PATCH"),
+    ),
     backups_write(
         V::Delete,
         "/v1/servers/{id}/backups/{id}",
@@ -1130,6 +1142,19 @@ pub(super) static ROUTES: &[Route] = &[
     },
     doc_write(V::Put, "/v1/servers/{id}/java"),
     row(V::Any, "/v1/servers/{id}/java", H::NativeMethod("GET, PUT")),
+    doc_write(V::Post, "/v1/servers/{id}/java/download"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/java/download",
+        H::NativeMethod("POST"),
+    ),
+    doc_read("/v1/servers/{id}/access-sources"),
+    doc_write(V::Patch, "/v1/servers/{id}/access-sources"),
+    row(
+        V::Any,
+        "/v1/servers/{id}/access-sources",
+        H::NativeMethod("GET, PATCH"),
+    ),
     doc_read("/v1/servers/{id}/sftp"),
     Route {
         fence: Fence::Preparing,

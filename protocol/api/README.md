@@ -328,6 +328,11 @@ taken by the Host before an in-place restore.
   without backups answers `200` with `configured: false` and no items.
   A cursor whose point is gone is `409 cursor_stale`.
 - `GET backups/{backupId}` returns one point, or `404 backup_not_found`.
+- `GET backups/{backupId}/metadata` returns `{id, time, profile, safety,
+  parentId, label, kept}` with a strong `ETag` over that document.
+- `PATCH backups/{backupId}/metadata` `{label?, kept?}` with `If-Match`
+  renames or keeps a point. Missing `If-Match` is `428`; a stale validator
+  is `412 precondition_failed`. Needs `backups.restore`.
 - `POST backups` `{profile?}` backs up now (the profile may be left out
   when the server has one). `202` with the operation and `Location`.
 - `POST backups/{backupId}/verify` checks that point's data: `202`.
@@ -994,9 +999,15 @@ applies in one request, and the launcher warns while it is being edited.
   `{major}` picks the installed managed runtime of that version, or
   downloads one first. The reply is
   `202` with an operation (`software-<jobId>`, kind `software.javaSelect`
-  or `software.javaDownload`) that downloads, then selects. Java belongs to
-  the Host owner with `content.install`. A server whose launch Vesta
-  doesn't manage answers `503 software_runtime_unavailable`.
+  or `software.javaDownload`) that downloads, then selects. `POST
+  java/download {major}` queues the same managed download without changing
+  the selected runtime (`Idempotency-Key` required; kind
+  `software.javaDownload`). Java belongs to the Host owner with
+  `content.install`. A server whose launch Vesta doesn't manage answers
+  `503 software_runtime_unavailable`.
+- `GET access-sources` returns the auto-whitelist document with its
+  `revision` (and `ETag`). `PATCH access-sources` with `If-Match` changes
+  only the fields sent. Needs `access-sources.manage`.
 - `GET audit?cursor=&limit=` returns `{items: [{atMs, action, outcome,
   actor, target}], next}`. `limit` is 1 to 200 (default 50). Actors and
   targets are redacted as on the old route.
@@ -1022,7 +1033,8 @@ still recorded as `sftp.key.revoke`, and so is the old route's.
 | `sleep/policy` | `GET`/`PATCH sleep` (startup stays in the server settings) |
 | `GET eula`, `POST eula` | `GET eula`, `PUT eula` |
 | `config/server-properties` | `GET`/`PATCH properties` (no confirmation token) |
-| `java`, `java/select`, `java/download` | `GET java`, `PUT java {runtime}` |
+| `java`, `java/select`, `java/download` | `GET java`, `PUT java {runtime}`, `POST java/download {major}` |
+| `access-sources` | `GET`/`PATCH access-sources` with `If-Match` |
 | `sftp`, `sftp/keys`, `sftp/keys/{id}` | same paths; Host-owned, refused through a Host |
 | `audit` | `GET audit` |
 | `storage` | `GET storage` |
@@ -1188,7 +1200,7 @@ reply carries the new `revision`.
 | `roles`, `roles/capabilities`, `roles/{id}`, `roles/{id}/reset` | same paths; `If-Match` instead of `expected_version` |
 | `invitations`, `invitations/{id}` | same paths, camelCase bodies |
 | `devices`, `users/{id}/devices` | `devices`, `members/{id}/devices` |
-| `access-sources` | not moved yet; stays on the old route |
+| `access-sources` | `GET`/`PATCH access-sources` with `If-Match` (revision) |
 
 The old routes keep working.
 

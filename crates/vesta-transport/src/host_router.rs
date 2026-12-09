@@ -2181,6 +2181,7 @@ impl Application {
                     method,
                     path: suffix,
                     query,
+                    idempotency_key: h("idempotency-key"),
                     if_match: h("if-match"),
                     if_none_match: h("if-none-match"),
                     body: bytes,

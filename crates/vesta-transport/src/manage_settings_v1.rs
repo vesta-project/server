@@ -24,7 +24,7 @@ use vesta_control::{
     identity::{
         Subject,
         management::permissions::{
-            PermissionError, PermissionMutation, PermissionQuery,
+            AccessPatch, PermissionError, PermissionMutation, PermissionQuery,
             branding::{IconSource, MAX_ICON_BYTES, ServerPatch, icon_etag},
         },
     },
@@ -42,6 +42,7 @@ pub(crate) struct Request<'a> {
     /// The path after `/v1/servers/{id}/`.
     pub path: &'a str,
     pub query: Option<&'a str>,
+    pub idempotency_key: Option<&'a str>,
     pub if_match: Option<&'a str>,
     pub if_none_match: Option<&'a str>,
     pub body: &'a [u8],
@@ -88,8 +89,11 @@ pub(crate) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
         (&Method::PUT, ["eula"]) => call.eula_put(),
         (&Method::GET, ["properties"]) if empty => call.properties(),
         (&Method::PATCH, ["properties"]) => call.properties_patch(),
+        (&Method::GET, ["access-sources"]) if empty => call.access_sources(),
+        (&Method::PATCH, ["access-sources"]) => call.patch_access_sources(),
         (&Method::GET, ["java"]) if empty => call.java(),
         (&Method::PUT, ["java"]) => call.java_put(),
+        (&Method::POST, ["java", "download"]) => call.java_download(),
         // SFTP belongs to the Host, as on the old route: a worker never
         // exposes its own listener or keys, whoever asks.
         (_, ["sftp", ..]) => error(StatusCode::FORBIDDEN, "management_forbidden"),
@@ -828,6 +832,61 @@ impl Call<'_> {
         }
     }
 
+    fn access_document(&self, mut value: Value) -> Reply {
+        let mut settings = camel(value["settings"].take());
+        settings["revision"] = value["version"].take();
+        document(settings)
+    }
+
+    fn access_sources(&self) -> Reply {
+        match self
+            .host
+            .management()
+            .permission_query(TRUSTED, PermissionQuery::Access)
+        {
+            Ok(value) => self.access_document(value),
+            Err(error) => permission_problem(error),
+        }
+    }
+
+    fn patch_access_sources(&self) -> Reply {
+        if let Err(reply) = self.authorize(Capability::AccessSourcesManage) {
+            return reply;
+        }
+        let expected = match self.if_match() {
+            Ok(revision) => revision,
+            Err(reply) => return reply,
+        };
+        let Some(Value::Object(body)) = decode::<Value>(self.request.body) else {
+            return invalid();
+        };
+        if body.contains_key("expectedVersion") || body.contains_key("expected_version") {
+            return invalid();
+        }
+        let Some(mut patch) = snake(Value::Object(body)) else {
+            return invalid();
+        };
+        patch["expected_version"] = json!(expected);
+        let Ok(patch) = serde_json::from_value::<AccessPatch>(patch) else {
+            return invalid();
+        };
+        let key = match self.derived_key("access-sources") {
+            Ok(key) => key,
+            Err(reply) => return reply,
+        };
+        let service = self.host.management();
+        match service.permission_mutate(TRUSTED, &key, PermissionMutation::Access(patch)) {
+            Ok(value) => self.access_document(value),
+            Err(PermissionError::PreconditionFailed) => stale(
+                service
+                    .permission_query(TRUSTED, PermissionQuery::Access)
+                    .ok()
+                    .and_then(|value| value["version"].as_str().map(str::to_owned)),
+            ),
+            Err(error) => permission_problem(error),
+        }
+    }
+
     // ---- Java -----------------------------------------------------------------
 
     fn java_service(&self) -> Result<&vesta_control::software::SoftwareHandle, Reply> {
@@ -840,6 +899,54 @@ impl Call<'_> {
                 "software_runtime_unavailable",
             )
         })
+    }
+
+    /// Queue the managed runtime download without changing the selected Java.
+    fn java_download(&self) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Download {
+            major: u32,
+        }
+        let Some(input) =
+            decode::<Download>(self.request.body).filter(|input| (8..=99).contains(&input.major))
+        else {
+            return invalid();
+        };
+        if self.request.if_match.is_some() {
+            return invalid();
+        }
+        let service = match self.java_service() {
+            Ok(service) => service,
+            Err(reply) => return reply,
+        };
+        let Some(key) = self.request.idempotency_key else {
+            return error(StatusCode::BAD_REQUEST, "idempotency_key_required");
+        };
+        if !(16..=128).contains(&key.len()) {
+            return invalid();
+        }
+        let Some(key) = super::key(
+            Some(key),
+            self.host.management().server_id(),
+            self.subject.device.as_str(),
+            "/v1/servers/java/download",
+        ) else {
+            return invalid();
+        };
+        match service.java_job(
+            self.subject,
+            None,
+            Some((self.host.configuration().clone(), input.major)),
+            &key,
+        ) {
+            Ok(job) => super::software_v1::accepted(
+                self.request.server,
+                &job,
+                self.subject.principal.as_str(),
+            ),
+            Err(error) => software_problem(error),
+        }
     }
     /// `GET java`: the runtimes on the Host, the selected one, and the
     /// software `revision` that `PUT java` takes in `If-Match`.

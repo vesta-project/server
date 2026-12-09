@@ -184,6 +184,7 @@ pub(super) fn backup_failure(value: BackupError) -> Reply {
         | BackupError::UnknownSnapshot => StatusCode::NOT_FOUND,
         BackupError::Forbidden => StatusCode::FORBIDDEN,
         BackupError::Invalid => StatusCode::BAD_REQUEST,
+        BackupError::PointConflict => StatusCode::PRECONDITION_FAILED,
         BackupError::Busy
         | BackupError::IdempotencyConflict
         | BackupError::ConfirmationInvalid

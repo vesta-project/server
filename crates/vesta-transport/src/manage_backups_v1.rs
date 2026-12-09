@@ -59,6 +59,8 @@ pub(crate) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
         (&Method::GET, ["backups", "storage"]) => call.storage(),
         (&Method::GET | &Method::POST, ["backups", "export"]) => call.export(),
         (&Method::GET, ["backups", id]) => call.get(id),
+        (&Method::GET, ["backups", id, "metadata"]) => call.get_metadata(id),
+        (&Method::PATCH, ["backups", id, "metadata"]) => call.patch_metadata(id),
         (&Method::DELETE, ["backups", id]) => call.delete(id),
         (&Method::POST, ["backups", id, "verify"]) => call.verify(id),
         (&Method::POST, ["backups", id, "restore"]) => call.restore(id),
@@ -244,6 +246,7 @@ pub(super) fn operation(host: &NetworkHost, server: Uuid, job: &Job) -> Value {
         "cancelRequested": false,
         "cancellable": false,
         "createdAtMs": job.created_at,
+        "startedAtMs": job.started_at,
         "updatedAtMs": updated,
         "finishedAtMs": job.finished_at,
         "actor": {"principalId": job.requested_by},
@@ -319,6 +322,16 @@ fn point(value: &vesta_control::backups::engine::BackupPoint, head: bool, pinned
         "pinned": pinned,
         "head": head,
     })
+}
+
+fn metadata(value: &vesta_control::backups::engine::BackupPoint) -> Reply {
+    let mut reply = response(StatusCode::OK, value.metadata_bytes(), "application/json");
+    reply.headers_mut().insert(
+        http::header::ETAG,
+        http::HeaderValue::from_str(&format!("\"{}\"", value.metadata_revision()))
+            .expect("hex metadata ETag"),
+    );
+    reply
 }
 
 impl Call<'_> {
@@ -479,6 +492,67 @@ impl Call<'_> {
             StatusCode::OK,
             point(&found, head.as_deref() == Some(id), pinned),
         )
+    }
+
+    fn get_metadata(&self, id: &str) -> Reply {
+        if !self.plain() || !self.request.body.is_empty() {
+            return invalid();
+        }
+        if let Err(reply) = self.authorize(Capability::BackupsView) {
+            return reply;
+        }
+        match self.backups().and_then(|backups| self.find(backups, id)) {
+            Ok(value) => metadata(&value),
+            Err(reply) => reply,
+        }
+    }
+
+    fn patch_metadata(&self, id: &str) -> Reply {
+        if self.request.query.is_some() {
+            return invalid();
+        }
+        if !vesta_control::backups::engine::valid_snapshot_id(id) {
+            return problem(BackupError::UnknownSnapshot);
+        }
+        if let Err(reply) = self.authorize(Capability::BackupsRestore) {
+            return reply;
+        }
+        let Some(tag) = self.request.if_match else {
+            return error(StatusCode::PRECONDITION_REQUIRED, "precondition_required");
+        };
+        let Some(expected) = tag
+            .strip_prefix('"')
+            .and_then(|tag| tag.strip_suffix('"'))
+            .filter(|tag| super::files::hash(tag))
+        else {
+            return problem(BackupError::PointConflict);
+        };
+        let update = match self.json::<vesta_control::backups::engine::PointUpdate>() {
+            Ok(update) if update.label.is_some() || update.kept.is_some() => update,
+            Ok(_) => return invalid(),
+            Err(reply) => return reply,
+        };
+        let backups = match self.backups() {
+            Ok(backups) => backups,
+            Err(reply) => return reply,
+        };
+        let mut hash = Sha256::new();
+        hash.update(expected);
+        hash.update(self.request.body);
+        let fallback = format!("metadata:{:x}", hash.finalize());
+        let key = match backup_key(
+            self.host,
+            self.subject,
+            self.request.idempotency_key.or(Some(&fallback)),
+            &format!("metadata:{id}"),
+        ) {
+            Ok(key) => key,
+            Err(reply) => return reply,
+        };
+        match backups.point_update_checked(self.subject, id, &update, &key, expected) {
+            Ok(value) => metadata(&value),
+            Err(error) => problem(error),
+        }
     }
 
     /// `DELETE backups/{id}`: irreversible. A backup id names immutable
