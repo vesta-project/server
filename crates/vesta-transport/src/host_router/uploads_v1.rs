@@ -4,9 +4,9 @@
 //! stages a chunk, `GET` resumes, `DELETE` discards) over the one consumer
 //! that exists today: a server pack archive for `POST /v1/servers` with
 //! `source: "upload"` (`purpose: "serverCreate"`). Chunks stream straight into
-//! the same Host-private file, 2 GiB cap and disk headroom checks as the old
-//! single-request `POST /v1/host/creates/uploads`; a finished upload is the
-//! same durable, owner-bound, 24-hour record.
+//! the same Host-private file, 2 GiB cap and disk headroom checks as the
+//! retired single-request `POST /v1/host/creates/uploads`; a finished upload is
+//! a durable, owner-bound, 24-hour record.
 use super::*;
 use std::collections::HashMap;
 use vesta_control::machine::imports::jobs::{CreateUpload, UPLOAD_MAX_BYTES};

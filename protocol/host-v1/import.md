@@ -1,5 +1,7 @@
 # Host folders and import v1
 
+> Retired: the `/v1/host/...` routes on this page answer `410 legacy_endpoint_removed`. Import with `POST /v1/servers` and browse with `GET /v1/host/folders`; see "Creating and importing servers" in `protocol/api/README.md`.
+
 Only current primary owner/owner can call these HTTPS routes. Server Admin file access is confined to managed server storage and cannot reach them. No browser-local file picker: paths refer to the host, e.g. the Linux machine at 192.168.1.67. Host response paths are informational; opaque tokens identify admitted directories. No unrestricted file-read API is introduced.
 
 ## Browse and candidates

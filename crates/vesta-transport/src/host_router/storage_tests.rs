@@ -65,28 +65,18 @@ fn display_name_repairs_legacy_host_views_without_a_worker() {
     assert_eq!(host.servers()[0]["name"], "Year 13 Server");
     let (_, storage) = host.call("GET", storage_path, Value::Null, &host.owner);
     assert_eq!(storage["servers"][0]["name"], "Year 13 Server");
-    let remove_path = format!("/v1/host/servers/{id}");
-    let request = |name| json!({"confirmName":name,"idempotencyKey":Uuid::new_v4()});
+    // No typed name in v1: the removal records the name the server shows.
+    let remove_path = format!("/v1/servers/{id}");
     assert_eq!(
-        host.call("DELETE", &remove_path, request("Minecraft"), &host.owner)
+        host.call("DELETE", &remove_path, Value::Null, &host.owner)
             .0,
-        422
-    );
-    assert_eq!(
-        host.call(
-            "DELETE",
-            &remove_path,
-            request("Year 13 Server"),
-            &host.owner
-        )
-        .0,
         200
     );
-    let (_, removed) = host.call("GET", "/v1/host/servers/removed", Value::Null, &host.owner);
-    assert_eq!(removed["servers"][0]["name"], "Year 13 Server");
+    let (_, removed) = host.call("GET", "/v1/removed-servers", Value::Null, &host.owner);
+    assert_eq!(removed["items"][0]["name"], "Year 13 Server");
     let (status, restored) = host.call(
         "POST",
-        &format!("/v1/host/servers/removed/{id}/restore"),
+        &format!("/v1/removed-servers/{id}/restore"),
         json!({}),
         &format!("{}\r\nIdempotency-Key: {}", host.owner, Uuid::new_v4()),
     );
@@ -174,13 +164,39 @@ fn host_storage_is_owner_only_and_reads_background_measurements() {
         host.call("GET", path, Value::Null, &host.owner).1["servers"][0]["bytes"],
         79
     );
-    let permanent = json!({
-        "confirmName":"Measured","idempotencyKey":Uuid::new_v4(),"permanently":true
-    });
-    let server_path = format!("/v1/host/servers/{id}");
-    let (status, receipt) = host.call("DELETE", &server_path, permanent.clone(), &host.owner);
+    // Removal is soft; the purge is its own call and carries the reviewed size.
+    let (status, removal) = host.call(
+        "DELETE",
+        &format!("/v1/servers/{id}"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{removal}");
+    let purge_path = format!("/v1/removed-servers/{id}");
+    // The removed server's size is measured in the background; the purge
+    // receipt carries what was measured.
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    let measured = loop {
+        let (_, page) = host.call("GET", "/v1/removed-servers", Value::Null, &host.owner);
+        if let Some(bytes) = page["items"][0]["bytes"].as_u64() {
+            break bytes;
+        }
+        assert!(std::time::Instant::now() < deadline, "{page}");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert!(measured >= 141, "{measured}");
+    let (status, receipt) = host.call(
+        "DELETE",
+        &purge_path,
+        Value::Null,
+        &format!(
+            "{}\r\nIf-Match: \"{}\"",
+            host.owner,
+            removal["revision"].as_str().unwrap()
+        ),
+    );
     assert_eq!(status, 202, "{receipt}");
-    assert_eq!(receipt["bytes"], 79);
+    assert_eq!(receipt["bytes"], measured);
     let deadline = std::time::Instant::now() + Duration::from_secs(25);
     loop {
         let (_, snapshot) = host.call("GET", path, Value::Null, &host.owner);
@@ -190,10 +206,6 @@ fn host_storage_is_owner_only_and_reads_background_measurements() {
         assert!(std::time::Instant::now() < deadline, "{snapshot}");
         std::thread::sleep(Duration::from_millis(250));
     }
-    assert_eq!(
-        host.call("DELETE", &server_path, permanent, &host.owner),
-        (202, receipt)
-    );
     assert!(matches!(
         host.call("POST", &format!("{path}/measure"), json!({}), &host.owner)
             .0,
@@ -202,7 +214,7 @@ fn host_storage_is_owner_only_and_reads_background_measurements() {
 }
 
 #[test]
-fn storage_cleanup_previews_then_queues_removed_servers_and_replays_receipt() {
+fn storage_cleanup_plan_skips_owned_caches_and_keeps_backups_of_cleaned_servers() {
     let host = create_host(Arc::new(FakeInstaller::default()));
     let owner = host.state.snapshot().unwrap().primary_account_id.unwrap();
     let root = host.router.imports().unwrap().servers_root();
@@ -227,53 +239,58 @@ fn storage_cleanup_previews_then_queues_removed_servers_and_replays_receipt() {
     std::fs::write(dir.join("backups/repository/marker"), b"backup").unwrap();
     std::fs::create_dir_all(root.join(".staging")).unwrap();
     std::fs::write(root.join(".staging/owned"), b"skip").unwrap();
-    assert_eq!(
-        host.call(
-            "DELETE",
-            &format!("/v1/host/servers/{server}"),
-            json!({
-                "confirmName":"Cleanup","idempotencyKey":Uuid::new_v4()
-            }),
-            &host.owner
-        )
-        .0,
-        200
-    );
-    let path = "/v1/host/storage/cleanup";
-    let mut payload = json!({"dryRun":true,"targets":[
-        {"kind":"removed","serverId":server,"confirmName":"Cleanup"},
-        {"kind":"cache","cache":"temp"}
-    ]});
-    assert_eq!(
-        host.call("POST", path, payload.clone(), &host.stranger).0,
-        403
-    );
-    let (status, mut preview) = host.call("POST", path, payload.clone(), &host.owner);
-    assert_eq!(status, 200, "{preview}");
-    assert_eq!(preview["items"][1]["skipped"], "in_use");
-    assert!(preview["bytes"].as_u64().is_some_and(|bytes| bytes >= 4));
-    let removed = host
-        .call("GET", "/v1/host/servers/removed", Value::Null, &host.owner)
-        .1;
-    assert_eq!(removed["servers"][0]["state"], "restorable");
-    payload["dryRun"] = json!(false);
-    assert_eq!(host.call("POST", path, payload.clone(), &host.owner).0, 400);
-    let key = Uuid::new_v4();
-    let call = |body: &Value| {
-        let headers = format!(
-            "Authorization: {}\r\nContent-Type: application/json\r\nIdempotency-Key: {key}\r\n",
-            host.owner
+    let call = |method: &str, path: &str, auth: &str, extra: &str, body: &[u8]| {
+        let (status, bytes, _) = host.wire().raw(
+            method,
+            path,
+            &format!("Authorization: {auth}\r\nContent-Type: application/json\r\n{extra}"),
+            body,
         );
-        let (status, bytes, _) =
-            host.wire()
-                .raw("POST", path, &headers, &serde_json::to_vec(body).unwrap());
-        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
     };
-    preview["dryRun"] = json!(false);
-    assert_eq!(call(&payload), (200, preview.clone()));
-    assert_eq!(call(&payload), (200, preview));
-    payload["targets"][0]["confirmName"] = json!("Wrong");
-    assert_eq!(call(&payload).0, 409);
+    let (status, removal) = call(
+        "DELETE",
+        &format!("/v1/servers/{server}"),
+        &host.owner,
+        "",
+        b"",
+    );
+    assert_eq!(status, 200, "{removal}");
+
+    // The old one-call cleanup is gone; the plan and its apply replace it.
+    let payload = json!({"dryRun":true,"targets":[{"kind":"cache","cache":"temp"}]});
+    let body = serde_json::to_vec(&payload).unwrap();
+    for auth in [&host.owner, &host.stranger] {
+        let (status, gone) = call("POST", "/v1/host/storage/cleanup", auth, "", &body);
+        assert_eq!(
+            (status, &gone["code"]),
+            (410, &json!("legacy_endpoint_removed"))
+        );
+    }
+
+    let plans = "/v1/host/storage/plans";
+    let request = serde_json::to_vec(&json!({"targets":[
+        {"kind":"removed","serverId":server},
+        {"kind":"cache","cache":"temp"}
+    ]}))
+    .unwrap();
+    assert_eq!(call("POST", plans, &host.stranger, "", &request).0, 403);
+    let (status, plan) = call("POST", plans, &host.owner, "", &request);
+    assert_eq!(status, 201, "{plan}");
+    assert_eq!(plan["changes"][1]["skipped"], "inUse");
+    assert!(plan["bytes"].as_u64().is_some_and(|bytes| bytes >= 4));
+    // Planning removes nothing.
+    let (_, removed) = call("GET", "/v1/removed-servers", &host.owner, "", b"");
+    assert_eq!(removed["items"][0]["state"], "restorable");
+
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let tag = format!("If-Match: \"{}\"\r\n", plan["digest"].as_str().unwrap());
+    let (status, result) = call("POST", &apply, &host.owner, &tag, b"");
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(call("POST", &apply, &host.owner, &tag, b""), (200, result));
     assert!(root.join(".staging/owned").is_file());
     let backup = root
         .with_file_name("retained-backups")

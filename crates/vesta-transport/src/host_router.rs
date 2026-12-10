@@ -26,7 +26,6 @@ mod create_v1;
 mod creates;
 mod enablement;
 mod events_v1;
-mod host_access;
 mod imports;
 mod owners;
 mod people_v1;
@@ -328,37 +327,6 @@ impl HostRouter {
         self.add_worker(Arc::new(handle.clone()));
         owned.push(worker);
         Ok(handle)
-    }
-    /// Owner/role-filtered server cards: registry facts plus the software
-    /// recorded by the job that created or imported the server, the Minecraft
-    /// version its software runs now (else the recorded one), and the branding icon ETag observed from its worker. Unknown
-    /// values are null.
-    fn server_cards(
-        &self,
-        entries: Vec<(vesta_control::machine::registry::ServerEntry, EffectiveRole)>,
-    ) -> Vec<serde_json::Value> {
-        let facts = self
-            .imports()
-            .and_then(|jobs| jobs.server_facts().ok())
-            .unwrap_or_default();
-        let workers = self.workers.lock().map(|w| w.clone()).unwrap_or_default();
-        entries
-            .into_iter()
-            .map(|(e, r)| {
-                let fact = facts.get(&e.server_id).cloned().unwrap_or_default();
-                let worker = workers.iter().find(|w| w.server_id() == e.server_id);
-                let name = self.branding_name(e.server_id, worker.map(Arc::as_ref)).unwrap_or(e.name);
-                let icon = worker.and_then(|w| w.icon_etag());
-                let game_icon = worker.and_then(|w| w.game_icon_etag());
-                let icon_source = worker.map(|w| w.icon_source()).unwrap_or_default();
-                // What the server runs now; the create fact only knows what it started as.
-                let minecraft = worker.and_then(|w| w.minecraft_version()).or(fact.minecraft_version);
-                json!({"serverId":e.server_id,"name":name,"gamePort":e.game_port,
-                    "state":format!("{:?}",e.state).to_lowercase(),"enabled":e.state != vesta_control::machine::registry::ServerState::Disabled,"role":role_name(r),
-                    "software":fact.software.map(|(kind,version)|json!({"kind":kind,"version":version})),
-                    "minecraftVersion":minecraft,"iconEtag":icon,"gameIconEtag":game_icon,"iconSource":icon_source})
-            })
-            .collect()
     }
 
     fn branding_name(&self, id: Uuid, worker: Option<&dyn ServerWorker>) -> Option<String> {
@@ -926,9 +894,6 @@ impl Application {
             }
             // Server pack uploads stream to a host-private file (up to 2 GiB)
             // instead of the bounded in-memory request body.
-            Handler::CreateUpload if request.uri().query().is_none() => {
-                return self.create_upload(route, request).await;
-            }
             // So do the chunks of a `/v1/host/uploads` upload.
             Handler::HostUploadChunk => return self.host_upload_chunk(route, request).await,
             Handler::Stream(_) if !route.query && request.uri().query().is_some() => {
@@ -1018,156 +983,6 @@ impl Application {
             conditional_read(route, &method, &headers, reply)
         })
         .await
-    }
-    /// `POST /v1/host/creates/uploads`: owner-only raw server pack archive.
-    async fn create_upload(
-        self: &Arc<Self>,
-        route: &'static Route,
-        request: Request<Incoming>,
-    ) -> Reply {
-        let headers = request.headers();
-        if headers.get_all("authorization").iter().count() > 1 {
-            return failure(StatusCode::UNAUTHORIZED, "invalid_session");
-        }
-        let Some(token) = routes::bearer(headers) else {
-            return failure(StatusCode::UNAUTHORIZED, "invalid_session");
-        };
-        let token = zeroize::Zeroizing::new(token.to_owned());
-        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-        let valid_type = header("content-type") == Some("application/octet-stream");
-        let kind = header("x-upload-kind").map(str::to_owned);
-        let too_large = hyper::body::Body::size_hint(request.body()).lower()
-            > vesta_control::machine::imports::jobs::UPLOAD_MAX_BYTES;
-        let (send, receive) = tokio::sync::mpsc::channel(2);
-        let app = self.clone();
-        let job = self.upload_jobs.run(move || {
-            app.create_upload_sync(
-                route,
-                &token,
-                valid_type,
-                kind.as_deref(),
-                too_large,
-                receive,
-            )
-        });
-        tokio::pin!(job);
-        let feed = async move {
-            let mut body = request.into_body();
-            while let Some(frame) = body.frame().await {
-                let Ok(frame) = frame else {
-                    return;
-                };
-                if let Ok(data) = frame.into_data()
-                    && send.send(Some(data)).await.is_err()
-                {
-                    return;
-                }
-            }
-            let _ = send.send(None).await;
-        };
-        let result = tokio::select! {
-            reply = &mut job => reply,
-            () = feed => job.await,
-        };
-        result.unwrap_or_else(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "transport_busy"))
-    }
-
-    fn create_upload_sync(
-        &self,
-        route: &Route,
-        token: &str,
-        valid_type: bool,
-        kind: Option<&str>,
-        too_large: bool,
-        mut chunks: tokio::sync::mpsc::Receiver<Option<Bytes>>,
-    ) -> Reply {
-        let identity = &self.router.identity;
-        let Ok(device) = identity.authenticate(token) else {
-            return failure(StatusCode::UNAUTHORIZED, "invalid_session");
-        };
-        if let Err(reply) = self.check_device_rate(device.device_id) {
-            return reply;
-        }
-        let owner = identity.state.host_role(device.account_id).ok().flatten();
-        let delegated = match route.scope {
-            Scope::OwnerOr(_) => identity
-                .state
-                .host_capabilities(Actor::Account(device.account_id))
-                .unwrap_or_default(),
-            _ => Default::default(),
-        };
-        if !scope_allows(route.scope, owner, &delegated) {
-            return failure(StatusCode::FORBIDDEN, "forbidden");
-        }
-        if !valid_type {
-            return failure(StatusCode::BAD_REQUEST, "invalid_request");
-        }
-        let Some(kind) = kind else {
-            return failure(StatusCode::BAD_REQUEST, "invalid_request");
-        };
-        if too_large {
-            return failure(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
-        }
-        let (Some(jobs), Some(_)) = (self.router.imports(), self.router.creator.as_ref()) else {
-            return failure(StatusCode::SERVICE_UNAVAILABLE, "creates_unavailable");
-        };
-        let Ok(snapshot) = identity.state.snapshot() else {
-            return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-        };
-        let binding = OwnerBinding {
-            host_id: snapshot.host_id.to_string(),
-            account_id: device.account_id.to_string(),
-            device_id: device.device_id.to_string(),
-        };
-        let mut upload = match jobs.begin_create_upload(&binding, kind) {
-            Ok(upload) => upload,
-            Err(e) if e.code() == "create_jobs_saturated" => {
-                let reply = failure(StatusCode::SERVICE_UNAVAILABLE, e.code());
-                return match jobs.create_upload_retry_after().ok().flatten() {
-                    Some(wait) => with_retry_after(reply, wait),
-                    None => reply,
-                };
-            }
-            Err(e) => {
-                return failure(
-                    match e.code() {
-                        "not_supported_yet" => StatusCode::NOT_IMPLEMENTED,
-                        "invalid_request" => StatusCode::BAD_REQUEST,
-                        "forbidden" => StatusCode::FORBIDDEN,
-                        _ => StatusCode::SERVICE_UNAVAILABLE,
-                    },
-                    e.code(),
-                );
-            }
-        };
-        loop {
-            let data = match chunks.blocking_recv() {
-                Some(Some(data)) => data,
-                Some(None) => break,
-                None => return failure(StatusCode::BAD_REQUEST, "invalid_request"),
-            };
-            if let Err(e) = upload.write(&data) {
-                return match e.code() {
-                    "request_too_large" => failure(StatusCode::PAYLOAD_TOO_LARGE, e.code()),
-                    "insufficient_space" => failure(StatusCode::SERVICE_UNAVAILABLE, e.code()),
-                    _ => failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-                };
-            }
-        }
-        match upload.finish() {
-            Ok(accepted) => {
-                let mut reply = routes::json(json!({
-                    "uploadId": accepted.upload_id,
-                    "expiresAt": chrono::DateTime::from_timestamp_millis(accepted.expires_at as i64)
-                        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-                }));
-                *reply.status_mut() = StatusCode::CREATED;
-                reply
-            }
-            Err(e) if e == JobError::INVALID => failure(StatusCode::BAD_REQUEST, "invalid_request"),
-            Err(e) if e == JobError::FORBIDDEN => failure(StatusCode::FORBIDDEN, "forbidden"),
-            Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        }
     }
     #[allow(clippy::too_many_arguments)]
     fn dispatch_sync(
@@ -1447,27 +1262,6 @@ impl Application {
                 return self.router.cards(device);
             }
             Handler::ServerSummary => return self.router.server_summary(device, path),
-            Handler::ServerList => {
-                self.router.refresh_server_states();
-                return match state.visible_servers(device.account_id) {
-                    Ok(entries) => routes::json(
-                        json!({"servers":self.router.server_cards(entries),"nextCursor":null}),
-                    ),
-                    Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
-                };
-            }
-            Handler::RemovedServers => {
-                return removed::removed_routes(
-                    &self.router,
-                    device,
-                    method,
-                    path,
-                    query,
-                    headers,
-                    bytes,
-                );
-            }
-            Handler::RemoveServer => return removed::dispatch(&self.router, device, path, bytes),
             Handler::ServerSettings => {
                 return server_settings::patch(self, device, path, headers, bytes);
             }
@@ -1499,25 +1293,6 @@ impl Application {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
                 );
-            }
-            Handler::HostAccess => {
-                let actor = Actor::Account(device.account_id);
-                let suffix = path.strip_prefix("/v1/host/manage/").unwrap_or_default();
-                if method == Method::GET {
-                    return host_access::dispatch(
-                        &self.router,
-                        actor,
-                        method,
-                        suffix,
-                        query,
-                        bytes,
-                    );
-                }
-                let _admission = match self.router.removal_lock.lock() {
-                    Ok(lock) => lock,
-                    Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-                };
-                return host_access::dispatch(&self.router, actor, method, suffix, query, bytes);
             }
             _ => {}
         }
@@ -1628,9 +1403,6 @@ impl Application {
             return failure(StatusCode::FORBIDDEN, "forbidden");
         }
         match route.handler {
-            Handler::StorageCleanup => {
-                storage::cleanup(&self.router, device, query, headers, bytes)
-            }
             Handler::StoragePlans => {
                 storage::plans(&self.router, device, path, query, headers, bytes)
             }
@@ -1641,9 +1413,6 @@ impl Application {
                 removed::removed_v1(&self.router, device, method, path, query, headers, bytes)
             }
             Handler::Storage => storage::dispatch(&self.router, method, path, bytes),
-            Handler::Creates => {
-                creates::dispatch(&self.router, device, method, path, query, headers, bytes)
-            }
             Handler::CreateServerV1 => {
                 create_v1::create(&self.router, device, query, headers, bytes)
             }
@@ -1693,9 +1462,6 @@ impl Application {
                 .ownership
                 .dispatch(&self.router, device, method, path, headers, bytes)
                 .unwrap_or_else(|| failure(StatusCode::NOT_FOUND, "not_found")),
-            Handler::Imports => {
-                imports::dispatch(&self.router, device, method, path, headers, bytes)
-            }
             Handler::Devices => match state.devices(actor) {
                 Ok(devices) => routes::json(
                     json!({"items":devices.into_iter().map(|d|json!({"deviceId":d.device_id,"accountId":d.account_id,"name":d.name,"revoked":d.revoked_at_ms.is_some(),"createdAt":chrono::DateTime::from_timestamp_millis(d.created_at_ms).map(|d|d.to_rfc3339())})).collect::<Vec<_>>(),"next":null}),

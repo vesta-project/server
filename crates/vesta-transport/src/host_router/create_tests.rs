@@ -318,13 +318,62 @@ fn test_port(port: u16) -> u16 {
     PORTS.with(|ports| *ports.borrow_mut().entry(port).or_insert_with(free_port))
 }
 
+/// The `POST /v1/servers` body for a create described with the older
+/// `kind`-first shape these tests were written in: the same facts, the v1
+/// field names. Unknown fields pass through (they must be refused), and an
+/// `eulaAccepted` is dropped: the EULA is part of apply, never of the request.
+fn server_body(old: &Value) -> Value {
+    let mut body = serde_json::Map::new();
+    let Some(fields) = old.as_object() else {
+        return old.clone();
+    };
+    for (name, value) in fields {
+        match name.as_str() {
+            "kind" | "source" | "eulaAccepted" => {}
+            _ => {
+                body.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    let kind = old["kind"].as_str().unwrap_or_default();
+    let source = &old["source"];
+    match (kind, source["kind"].as_str()) {
+        ("modpack", Some("upload")) => {
+            body.insert("source".into(), json!("upload"));
+            body.insert("uploadId".into(), source["uploadId"].clone());
+        }
+        ("modpack", Some("provider")) => {
+            body.insert("source".into(), json!("modpack"));
+            for (to, from) in [
+                ("provider", "provider"),
+                ("projectId", "projectId"),
+                ("versionId", "versionId"),
+            ] {
+                body.insert(to.into(), source[from].clone());
+            }
+        }
+        ("restore", Some("snapshot")) => {
+            body.insert("source".into(), json!("restore"));
+            body.insert("sourceId".into(), source["sourceId"].clone());
+        }
+        ("restore", Some(other)) => {
+            body.insert("source".into(), json!(format!("restore-{other}")));
+        }
+        _ => {
+            body.insert("source".into(), json!(kind));
+        }
+    }
+    Value::Object(body)
+}
+
 impl Host {
-    fn create_wait(&self, job: &str, timeout: Duration, done: impl Fn(&Value) -> bool) -> Value {
+    /// Poll one create operation (`create-<id>`) until `done` holds.
+    fn create_wait(&self, op: &str, timeout: Duration, done: impl Fn(&Value) -> bool) -> Value {
         let until = std::time::Instant::now() + timeout;
         loop {
             let (status, value) = self.call_until(
                 "GET",
-                &format!("/v1/host/creates/jobs/{job}"),
+                &format!("/v1/host/operations/{op}"),
                 Value::Null,
                 &self.owner,
                 until,
@@ -335,13 +384,25 @@ impl Host {
             }
             assert!(
                 std::time::Instant::now() < until,
-                "job did not settle: {value}"
+                "operation did not settle: {value}"
             );
             std::thread::sleep(
                 Duration::from_secs(1)
                     .min(until.saturating_duration_since(std::time::Instant::now())),
             );
         }
+    }
+
+    /// `POST /v1/servers` as `auth`, once, under a key of its own.
+    fn create_start(&self, auth: &str, body: &Value) -> (u16, Value) {
+        static STARTS: AtomicU64 = AtomicU64::new(0);
+        let key = idem(&format!("start-{}", STARTS.fetch_add(1, Ordering::SeqCst)));
+        self.call(
+            "POST",
+            "/v1/servers",
+            server_body(body),
+            &format!("{auth}\r\nIdempotency-Key: {key}"),
+        )
     }
 
     fn create_plan(&self, mut body: Value) -> Value {
@@ -354,42 +415,88 @@ impl Host {
         } else if body["gamePort"].is_null() {
             body["gamePort"] = json!(free_port());
         }
-        let (status, accepted) = self.call("POST", "/v1/host/creates/plan", body, &self.owner);
+        // Each plan is its own request: a key shared by two would replay one.
+        static PLANS: AtomicU64 = AtomicU64::new(0);
+        let key = idem(&format!("plan-{}", PLANS.fetch_add(1, Ordering::SeqCst)));
+        let (status, accepted) = self.call(
+            "POST",
+            "/v1/servers",
+            server_body(&body),
+            &format!("{}\r\nIdempotency-Key: {key}", self.owner),
+        );
         assert_eq!(status, 202, "{accepted}");
         assert_eq!(accepted["state"], "planning");
-        let id = accepted["jobId"].as_str().unwrap().to_owned();
+        let id = accepted["operationId"].as_str().unwrap().to_owned();
         self.create_wait(&id, Duration::from_secs(120), |j| j["state"] != "planning")
     }
+    /// Apply what `job` reviewed. `extra` overrides body members; a
+    /// `confirmation` is sent as the `If-Match` digest.
     fn create_apply(&self, job: &Value, key: &str, extra: Value) -> (u16, Value) {
         // `eulaAccepted` only records consent for this fake inert server. It
         // never launches Minecraft, so nothing is actually agreed to.
         let review = &job["review"];
-        let mut body = json!({"planId":review["planId"],"confirmation":review["confirmation"],"acknowledgedWarnings":review["warnings"],"eulaAccepted":true});
+        let mut body = json!({"acknowledgedWarnings":review["warnings"],"eulaAccepted":true});
+        let mut digest = review["digest"].as_str().unwrap_or("none").to_owned();
         for (k, v) in extra.as_object().unwrap() {
-            body[k] = v.clone();
+            if k == "confirmation" {
+                digest = v.as_str().unwrap().to_owned();
+            } else {
+                body[k] = v.clone();
+            }
         }
         self.call(
             "POST",
-            "/v1/host/creates/apply",
+            &format!(
+                "/v1/host/operations/{}/apply",
+                job["operationId"].as_str().unwrap()
+            ),
             body,
-            &format!("{}\r\nIdempotency-Key: {key}", self.owner),
+            &format!(
+                "{}\r\nIdempotency-Key: {}\r\nIf-Match: \"{digest}\"",
+                self.owner,
+                idem(key)
+            ),
         )
     }
+    /// `cancel`, `resume` (the `resume` recovery choice) or `start`.
     fn job_action(&self, id: &str, action: &str) -> (u16, Value) {
+        let (action, body) = match action {
+            "resume" => ("resolve", json!({"choice":"resume"})),
+            other => (other, Value::Null),
+        };
         self.call(
             "POST",
-            &format!("/v1/host/creates/jobs/{id}/{action}"),
-            Value::Null,
+            &format!("/v1/host/operations/{id}/{action}"),
+            body,
             &self.owner,
         )
     }
-    /// Raw server pack upload with `X-Upload-Kind`.
+    /// A server pack archive staged through `/v1/host/uploads` in one chunk:
+    /// the reply to the chunk, or to the reservation when that is refused.
+    /// `kind` is the upload purpose; `modpack`, as the old upload header named
+    /// a server pack archive, is `serverCreate`.
     fn upload(&self, auth: &str, kind: &str, body: &[u8]) -> (u16, Value) {
-        let (status, bytes, _) = self.wire().raw(
+        let purpose = if kind == "modpack" {
+            "serverCreate"
+        } else {
+            kind
+        };
+        let (status, begun) = self.call(
             "POST",
-            "/v1/host/creates/uploads",
+            "/v1/host/uploads",
+            json!({"purpose":purpose,"size":body.len()}),
+            auth,
+        );
+        if status != 201 {
+            return (status, begun);
+        }
+        let (status, bytes, _) = self.wire().raw(
+            "PUT",
+            &format!("/v1/host/uploads/{}", begun["uploadId"].as_str().unwrap()),
             &format!(
-                "Content-Type: application/octet-stream\r\nX-Upload-Kind: {kind}\r\nAuthorization: {auth}\r\n"
+                "Authorization: {auth}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-{}/{}\r\n",
+                body.len() - 1,
+                body.len()
             ),
             body,
         );
@@ -399,9 +506,9 @@ impl Host {
         )
     }
     fn servers(&self) -> Vec<Value> {
-        let (status, list) = self.call("GET", "/v1/host/servers", Value::Null, &self.owner);
+        let (status, list) = self.call("GET", "/v1/servers", Value::Null, &self.owner);
         assert_eq!(status, 200, "{list}");
-        list["servers"].as_array().unwrap().clone()
+        list["items"].as_array().unwrap().clone()
     }
 }
 
@@ -437,9 +544,9 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     assert_eq!(job["state"], "review", "{job}");
     assert_eq!(job["phase"], "resolving");
     assert!(job["serverId"].is_null());
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let review = &job["review"];
-    assert!(review["confirmation"].is_string());
+    assert!(review["digest"].is_string() && review.get("confirmation").is_none());
     assert!(review["expiresAt"].as_str().unwrap().ends_with('Z'));
     assert_eq!(review["blockers"], json!([]));
     // Mojang's SHA-1-only objects are accepted by the host, not the owner.
@@ -473,19 +580,21 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     );
 
     // Apply needs a key, the EULA and every warning acknowledged.
+    let apply = format!("/v1/host/operations/{id}/apply");
+    let digest = review["digest"].as_str().unwrap();
     let (status, error) = host.call(
         "POST",
-        "/v1/host/creates/apply",
-        json!({"planId":review["planId"],"confirmation":review["confirmation"],"acknowledgedWarnings":review["warnings"],"eulaAccepted":true}),
-        &host.owner,
+        &apply,
+        json!({"acknowledgedWarnings":review["warnings"],"eulaAccepted":true}),
+        &format!("{}\r\nIf-Match: \"{digest}\"", host.owner),
     );
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("idempotency_key_required"))
     );
     let (status, error) = host.create_apply(&job, "eula-key", json!({"eulaAccepted":false}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("eula_required"))
     );
     let (status, error) = host.create_apply(
@@ -494,22 +603,37 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
         json!({"acknowledgedWarnings":["legacy_checksum"]}),
     );
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("warnings_unacknowledged"))
     );
     let (status, error) =
         host.create_apply(&job, "confirm-key", json!({"confirmation":"not-the-token"}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
-        (409, json!("confirmation_invalid"))
+        (status, error["code"].clone()),
+        (412, json!("precondition_failed"))
     );
     let (status, accepted) = host.create_apply(&job, "create-key-1", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    assert_eq!(accepted, json!({"jobId":id,"serverId":server}));
-    // Exact replay returns the same reply; another body with the key conflicts.
     assert_eq!(
-        host.create_apply(&job, "create-key-1", json!({})),
-        (202, accepted.clone())
+        (
+            accepted["operationId"].as_str(),
+            accepted["serverId"].as_str()
+        ),
+        (Some(id.as_str()), Some(server.as_str()))
+    );
+    // Exact replay is the same apply; another body with the key conflicts.
+    let (status, replay) = host.create_apply(&job, "create-key-1", json!({}));
+    assert_eq!(
+        (
+            status,
+            replay["operationId"].clone(),
+            replay["serverId"].clone()
+        ),
+        (
+            202,
+            accepted["operationId"].clone(),
+            accepted["serverId"].clone()
+        )
     );
     let (status, error) = host.create_apply(
         &job,
@@ -517,7 +641,7 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
         json!({"acknowledgedWarnings":["other"]}),
     );
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (409, json!("idempotency_conflict"))
     );
     // A second key cannot apply the same plan again.
@@ -529,7 +653,7 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     });
     assert_eq!(downloading["state"], "applying");
     assert_eq!(downloading["progress"]["bytesTotal"], 1024);
-    assert!(downloading["review"]["confirmation"].is_null());
+    assert!(downloading["review"]["digest"].is_null());
     installer.hold.store(false, Ordering::SeqCst);
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
@@ -627,6 +751,7 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
         etag,
         vesta_control::identity::management::permissions::branding::icon_etag(&png)
     );
+    host.router.refresh_card_icons();
     assert_eq!(host.servers()[0]["iconEtag"], etag);
 
     // Console command, then a stop through the mapped lifecycle route.
@@ -677,69 +802,74 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
 fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
     let host = create_host(Arc::new(FakeInstaller::default()));
     let job = host.create_plan(new_body("Owned", None, None));
-    let id = job["jobId"].as_str().unwrap();
+    let id = job["operationId"].as_str().unwrap();
+    // Someone who may not create servers cannot start, read or act on one.
+    let keyed = format!("{}\r\nIdempotency-Key: {}", host.stranger, idem("stranger"));
     for (method, path, body) in [
         (
             "POST",
-            "/v1/host/creates/plan".to_owned(),
-            new_body("x", None, None),
+            "/v1/servers".to_owned(),
+            server_body(&new_body("x", None, None)),
         ),
-        ("POST", "/v1/host/creates/apply".to_owned(), json!({})),
-        ("GET", format!("/v1/host/creates/jobs/{id}"), Value::Null),
         (
             "POST",
-            format!("/v1/host/creates/jobs/{id}/cancel"),
+            format!("/v1/host/operations/{id}/apply"),
+            json!({"eulaAccepted":true}),
+        ),
+        ("GET", format!("/v1/host/operations/{id}"), Value::Null),
+        (
+            "POST",
+            format!("/v1/host/operations/{id}/cancel"),
             Value::Null,
         ),
         (
             "POST",
-            format!("/v1/host/creates/jobs/{id}/resume"),
-            Value::Null,
+            format!("/v1/host/operations/{id}/resolve"),
+            json!({"choice":"resume"}),
         ),
         (
             "POST",
-            format!("/v1/host/creates/jobs/{id}/start"),
+            format!("/v1/host/operations/{id}/start"),
             Value::Null,
         ),
         (
             "GET",
-            "/v1/host/creates/restore-sources".to_owned(),
+            "/v1/catalogue/restore-sources".to_owned(),
             Value::Null,
         ),
-        ("POST", "/v1/host/creates/uploads".to_owned(), Value::Null),
     ] {
-        let (status, value) = host.call(method, &path, body, &host.stranger);
+        let (status, value) = host.call(method, &path, body, &keyed);
         assert_eq!(
-            (status, value["error"]["code"].clone()),
+            (status, value["code"].clone()),
             (403, json!("forbidden")),
             "{method} {path}"
         );
     }
+    // Uploads before a server exists stay with Host owners.
+    assert_eq!(host.upload(&host.stranger, "serverCreate", b"PK").0, 403);
     // Restore is built: a malformed source id is refused, the listing works.
-    let (status, value) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        json!({"kind":"restore","name":"Back","source":{"kind":"snapshot","sourceId":"s"},"gamePort":25566,"memoryMiB":4096,"eulaAccepted":false}),
+    let (status, value) = host.create_start(
         &host.owner,
+        &json!({"kind":"restore","name":"Back","source":{"kind":"snapshot","sourceId":"s"},"gamePort":25566,"memoryMiB":4096,"eulaAccepted":false}),
     );
     assert_eq!(
-        (status, value["error"]["code"].clone()),
+        (status, value["code"].clone()),
         (400, json!("invalid_request"))
     );
     let (status, value) = host.call(
         "GET",
-        "/v1/host/creates/restore-sources",
+        "/v1/catalogue/restore-sources",
         Value::Null,
         &host.owner,
     );
-    assert_eq!((status, value), (200, json!({"sources":[]})));
-    // Uploaded recovery exports remain 501.
+    assert_eq!((status, value), (200, json!({"items":[],"next":null})));
+    // Uploaded recovery exports are not an upload purpose.
     let (status, value) = host.upload(&host.owner, "restore", b"PK");
     assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (501, json!("not_supported_yet"))
+        (status, value["code"].clone()),
+        (400, json!("upload_purpose_unsupported"))
     );
-    // Invalid shapes are 400; unknown jobs 404 with the create code.
+    // Invalid shapes are 400; unknown operations 404.
     for body in [
         json!({"kind":"other"}),
         json!({"kind":"new"}),
@@ -749,28 +879,26 @@ fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
         json!({"kind":"new","name":"x","minecraftVersion":"../x","software":{"kind":"vanilla","build":null,"loaderVersion":null},"gamePort":null,"memoryMiB":null}),
         json!({"kind":"new","name":"x","minecraftVersion":"26.1","software":{"kind":"vanilla","build":null,"loaderVersion":null},"gamePort":null,"memoryMiB":null,"javaPath":"/bin/sh"}),
     ] {
-        let (status, value) = host.call("POST", "/v1/host/creates/plan", body.clone(), &host.owner);
+        let (status, value) = host.create_start(&host.owner, &body);
         assert_eq!(status, 400, "{body}: {value}");
     }
     let (status, value) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{}", Uuid::new_v4()),
+        &format!("/v1/host/operations/create-{}", Uuid::new_v4()),
         Value::Null,
         &host.owner,
     );
     assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (404, json!("create_job_not_found"))
+        (status, value["code"].clone()),
+        (404, json!("operation_not_found"))
     );
-    // Jobs of one flow are unknown to the other's routes.
+    // A create's id is not an import operation.
+    let as_import = format!(
+        "/v1/host/operations/import-{}",
+        id.trim_start_matches("create-")
+    );
     assert_eq!(
-        host.call(
-            "GET",
-            &format!("/v1/host/imports/jobs/{id}"),
-            Value::Null,
-            &host.owner
-        )
-        .0,
+        host.call("GET", &as_import, Value::Null, &host.owner).0,
         404
     );
     // A Minecraft version the catalogue does not offer, or a provider outage,
@@ -782,7 +910,7 @@ fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
         unknown["review"]["blockers"],
         json!(["software_unresolved"])
     );
-    assert!(unknown["review"]["confirmation"].is_null());
+    assert!(unknown["review"]["digest"].is_null());
     let outage = host.create_plan(json!({"kind":"new","name":"Plugins","minecraftVersion":"26.1",
         "software":{"kind":"spigot","build":null,"loaderVersion":null},"gamePort":null,"memoryMiB":null}));
     assert_eq!(
@@ -791,7 +919,7 @@ fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
     );
     let (status, error) = host.create_apply(&outage, "blocked-key", json!({"confirmation":"none"}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (409, json!("plan_blocked"))
     );
     // Legacy digests from a source other than Mojang still need acknowledging.
@@ -809,7 +937,7 @@ fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
     assert_eq!(snapshot["review"]["summary"]["software"]["version"], "42");
     // Cancelling a review keeps nothing.
     let (status, cancelled) = host.job_action(id, "cancel");
-    assert_eq!((status, cancelled), (200, json!({"state":"cancelled"})));
+    assert_eq!((status, &cancelled["state"]), (200, &json!("cancelled")));
     assert_eq!(host.create_apply(&job, "cancelled-key", json!({})).0, 409);
     assert!(host.servers().is_empty());
 }
@@ -820,7 +948,7 @@ fn cancel_mid_install_releases_the_reservation_and_destination() {
     installer.hold.store(true, Ordering::SeqCst);
     let host = create_host(installer.clone());
     let job = host.create_plan(new_body("Survival", Some(25570), Some(2048)));
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "cancel-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let server = accepted["serverId"].as_str().unwrap().to_owned();
@@ -835,7 +963,7 @@ fn cancel_mid_install_releases_the_reservation_and_destination() {
         json!(["game_port_in_use", "name_in_use"])
     );
     let (status, requested) = host.job_action(&id, "cancel");
-    assert_eq!((status, requested), (200, json!({"state":"applying"})));
+    assert_eq!((status, &requested["state"]), (200, &json!("applying")));
     let done = host.create_wait(&id, Duration::from_secs(30), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -846,10 +974,7 @@ fn cancel_mid_install_releases_the_reservation_and_destination() {
     installer.hold.store(false, Ordering::SeqCst);
     let again = host.create_plan(new_body("Survival", Some(25570), Some(2048)));
     assert_eq!(again["state"], "review", "{again}");
-    assert_eq!(
-        host.job_action(&id, "cancel").1,
-        json!({"state":"cancelled"})
-    );
+    assert_eq!(host.job_action(&id, "cancel").1["state"], "cancelled");
 }
 
 #[test]
@@ -858,7 +983,7 @@ fn back_to_back_creates_get_distinct_resources_and_survive_a_restart() {
     let mut created = Vec::new();
     for key in ["first-key", "second-key"] {
         let (status, defaults) =
-            host.call("GET", "/v1/host/creates/defaults", Value::Null, &host.owner);
+            host.call("GET", "/v1/catalogue/defaults", Value::Null, &host.owner);
         assert_eq!(status, 200, "{defaults}");
         let job = host.create_plan(new_body(
             defaults["name"].as_str().unwrap(),
@@ -868,7 +993,7 @@ fn back_to_back_creates_get_distinct_resources_and_survive_a_restart() {
         assert_eq!(job["state"], "review", "{job}");
         let (status, accepted) = host.create_apply(&job, key, json!({}));
         assert_eq!(status, 202, "{accepted}");
-        let id = accepted["jobId"].as_str().unwrap().to_owned();
+        let id = accepted["operationId"].as_str().unwrap().to_owned();
         let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
             !matches!(j["state"].as_str(), Some("applying" | "starting"))
         });
@@ -890,7 +1015,7 @@ fn back_to_back_creates_get_distinct_resources_and_survive_a_restart() {
     assert_eq!(third["review"]["blockers"], json!([]));
     assert_eq!(third["review"]["warnings"], json!(["memory_overcommitted"]));
     assert_eq!(
-        host.call("GET", "/v1/host/creates/defaults", Value::Null, &host.owner)
+        host.call("GET", "/v1/catalogue/defaults", Value::Null, &host.owner)
             .0,
         200
     );
@@ -949,7 +1074,7 @@ fn running_servers_come_back_after_a_restart_and_stopped_ones_stay_stopped() {
         let job = host.create_plan(new_body(name, Some(port), Some(1024)));
         let (status, accepted) = host.create_apply(&job, &format!("{name}-key"), json!({}));
         assert_eq!(status, 202, "{accepted}");
-        let id = accepted["jobId"].as_str().unwrap().to_owned();
+        let id = accepted["operationId"].as_str().unwrap().to_owned();
         let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
             !matches!(j["state"].as_str(), Some("applying" | "starting"))
         });
@@ -1045,7 +1170,7 @@ fn racing_plans_for_one_port_cannot_both_apply() {
     assert_eq!(host.create_apply(&a, "race-a", json!({})).0, 202);
     let (status, error) = host.create_apply(&b, "race-b", json!({}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (409, json!("game_port_in_use"))
     );
     let c = host.create_plan(new_body("alpha", Some(25581), Some(1024)));
@@ -1060,7 +1185,7 @@ fn interrupted_create_resumes_after_a_restart_without_duplicates() {
     hanging.hang.store(true, Ordering::SeqCst);
     let host = create_host(hanging);
     let job = host.create_plan(new_body("Phoenix", Some(25590), Some(1024)));
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "phoenix-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     host.create_wait(&id, Duration::from_secs(30), |j| {
@@ -1071,7 +1196,7 @@ fn interrupted_create_resumes_after_a_restart_without_duplicates() {
     let host = host.restart(Arc::new(FakeEnv::default()), Some(installer.clone()));
     let (status, job) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{id}"),
+        &format!("/v1/host/operations/{id}"),
         Value::Null,
         &host.owner,
     );
@@ -1118,12 +1243,7 @@ fn real_vanilla_and_fabric_creates_run_together() {
     let live =
         Arc::new(vesta_control::machine::creates::LiveCatalogue::open(scratch.path()).unwrap());
     let host = Host::start(temp, env, Some(installer), None, Some(live));
-    let (status, catalogue) = host.call(
-        "GET",
-        "/v1/host/catalogue/minecraft",
-        Value::Null,
-        &host.owner,
-    );
+    let (status, catalogue) = host.call("GET", "/v1/catalogue/minecraft", Value::Null, &host.owner);
     assert_eq!(status, 200, "{catalogue}");
     let latest = catalogue["latestStable"].as_str().unwrap().to_owned();
 
@@ -1134,7 +1254,7 @@ fn real_vanilla_and_fabric_creates_run_together() {
             "software":{"kind":kind,"build":null,"loaderVersion":null},
             "gamePort":port,"memoryMiB":1024,"eulaAccepted":false}));
         assert_eq!(job["state"], "review", "{job}");
-        let id = job["jobId"].as_str().unwrap().to_owned();
+        let id = job["operationId"].as_str().unwrap().to_owned();
         let (status, accepted) = host.create_apply(&job, &format!("real-{kind}"), json!({}));
         assert_eq!(status, 202, "{accepted}");
         let server = accepted["serverId"].as_str().unwrap().to_owned();
@@ -1249,7 +1369,10 @@ fn vanilla_plan_has_no_warnings_and_the_host_accepts_mojang_sha1() {
     let (status, accepted) = host.create_apply(&job, "plain-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     // The automatic acceptance is recorded in the host audit log.
-    let id = accepted["jobId"].as_str().unwrap();
+    let id = accepted["operationId"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("create-");
     let recorded: i64 = host
         .state
         .read(|c| {
@@ -1278,7 +1401,7 @@ fn mojang_sha1_is_accepted_only_when_mojang_publishes_exactly_those_objects() {
     let job = host.create_plan(new_body("Mismatch", Some(25602), Some(1024)));
     assert_eq!(job["state"], "blocked", "{job}");
     assert_eq!(job["review"]["blockers"], json!(["integrity_conflict"]));
-    assert!(job["review"]["confirmation"].is_null());
+    assert!(job["review"]["digest"].is_null());
 
     // Unreachable: never silent acceptance, the owner tries again.
     *installer.mojang.lock().unwrap() = Some("provider_unavailable");
@@ -1288,7 +1411,7 @@ fn mojang_sha1_is_accepted_only_when_mojang_publishes_exactly_those_objects() {
     let (status, error) =
         host.create_apply(&job, "offline-key", json!({"confirmation":"anything"}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (409, json!("plan_blocked"))
     );
     assert_eq!(installer.mojang_checks.load(Ordering::SeqCst), 3);
@@ -1319,7 +1442,7 @@ fn bukkit_without_git_blocks_at_planning_and_with_git_plans_a_managed_jdk() {
     let job = host.create_plan(body.clone());
     assert_eq!(job["state"], "blocked", "{job}");
     assert_eq!(job["review"]["blockers"], json!(["requires_git"]));
-    assert!(job["review"]["confirmation"].is_null());
+    assert!(job["review"]["digest"].is_null());
     // Nothing was resolved or installed: it never fails late.
     assert!(job["review"]["summary"]["software"]["version"].is_null());
     assert_eq!(installer.installs.load(Ordering::SeqCst), 0);
@@ -1362,9 +1485,9 @@ fn provider_modpack_reviews_installs_its_content_and_reaches_online() {
     // Minecraft version and loader come from the pack, never the client.
     let mut guessed = modpack_body("Adventure", "pack", port);
     guessed["minecraftVersion"] = json!("1.20.1");
-    let (status, error) = host.call("POST", "/v1/host/creates/plan", guessed, &host.owner);
+    let (status, error) = host.create_start(&host.owner, &guessed);
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("invalid_request"))
     );
 
@@ -1391,7 +1514,7 @@ fn provider_modpack_reviews_installs_its_content_and_reaches_online() {
 
     let (status, accepted) = host.create_apply(&job, "modpack-key-1", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let server = accepted["serverId"].as_str().unwrap().to_owned();
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
@@ -1471,7 +1594,7 @@ fn client_only_and_unreadable_packs_are_blocked() {
     let job = host.create_plan(modpack_body("Client", "client-only", 25620));
     assert_eq!(job["state"], "blocked", "{job}");
     assert_eq!(job["review"]["blockers"], json!(["pack_client_only"]));
-    assert!(job["review"]["confirmation"].is_null());
+    assert!(job["review"]["digest"].is_null());
     assert_eq!(job["review"]["summary"]["pack"]["name"], "Fixture Pack");
 
     let job = host.create_plan(modpack_body("Offline", "offline", 25621));
@@ -1495,7 +1618,7 @@ fn pack_review_issues_are_surfaced_verbatim() {
     // The owner must acknowledge the pack notices.
     let (status, error) = host.create_apply(&job, "notice-key", json!({"acknowledgedWarnings":[]}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("warnings_unacknowledged"))
     );
 
@@ -1520,11 +1643,18 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     assert_eq!(host.upload(&host.stranger, "modpack", &pack).0, 403);
     assert_eq!(host.upload(&host.owner, "other", &pack).0, 400);
     assert_eq!(host.upload(&host.owner, "modpack", b"").0, 400);
-    let (status, _, _) = host.wire().raw(
+    // A chunk names the range it carries.
+    let (_, begun) = host.call(
         "POST",
-        "/v1/host/creates/uploads",
+        "/v1/host/uploads",
+        json!({"purpose":"serverCreate","size":pack.len()}),
+        &host.owner,
+    );
+    let (status, _, _) = host.wire().raw(
+        "PUT",
+        &format!("/v1/host/uploads/{}", begun["uploadId"].as_str().unwrap()),
         &format!(
-            "Content-Type: application/json\r\nX-Upload-Kind: modpack\r\nAuthorization: {}\r\n",
+            "Content-Type: application/octet-stream\r\nAuthorization: {}\r\n",
             host.owner
         ),
         &pack,
@@ -1532,9 +1662,10 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     assert_eq!(status, 400);
 
     let (status, accepted) = host.upload(&host.owner, "modpack", &pack);
-    assert_eq!(status, 201, "{accepted}");
+    assert_eq!(status, 200, "{accepted}");
+    assert_eq!(accepted["complete"], true);
     let upload = accepted["uploadId"].as_str().unwrap().to_owned();
-    assert!(accepted["expiresAt"].as_str().unwrap().ends_with('Z'));
+    assert!(accepted["expiresAt"].as_i64().unwrap() > 0);
     let body = |name: &str, port: u16, id: &str| {
         json!({"kind":"modpack","name":name,"source":{"kind":"upload","uploadId":id},
             "gamePort":port,"memoryMiB":1024,"eulaAccepted":false})
@@ -1545,11 +1676,9 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     assert_eq!(pack_summary["name"], "Uploaded Pack");
     assert!(pack_summary["provider"].is_null() && pack_summary["projectId"].is_null());
     // Unknown upload ids are refused.
-    let (status, _) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        body("Unknown", 25631, &Uuid::new_v4().to_string()),
+    let (status, _) = host.create_start(
         &host.owner,
+        &body("Unknown", 25631, &Uuid::new_v4().to_string()),
     );
     assert_eq!(status, 400);
 
@@ -1583,7 +1712,7 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     let (status, accepted) = host.create_apply(&reviewed, "expiring-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let failed = host.create_wait(
-        accepted["jobId"].as_str().unwrap(),
+        accepted["operationId"].as_str().unwrap(),
         Duration::from_secs(60),
         |j| !matches!(j["state"].as_str(), Some("applying" | "starting")),
     );
@@ -1593,12 +1722,7 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     assert!(!host.temp.path().join("servers").join(server).exists());
     assert!(host.servers().iter().all(|s| s["serverId"] != server));
     // Expired uploads cannot be planned again.
-    let (status, _) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        body("Again", 25635, &upload),
-        &host.owner,
-    );
+    let (status, _) = host.create_start(&host.owner, &body("Again", 25635, &upload));
     assert_eq!(status, 400);
     assert!(installer.pack_installs.lock().unwrap().is_empty());
 }
@@ -1607,12 +1731,33 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
 fn oversized_uploads_are_refused_before_reading_the_body() {
     use std::io::{BufRead, Write};
     let host = create_host(Arc::new(FakeInstaller::default()));
+    // An archive over the cap is refused when it is reserved.
+    let (status, error) = host.call(
+        "POST",
+        "/v1/host/uploads",
+        json!({"purpose":"serverCreate","size":vesta_control::machine::imports::jobs::UPLOAD_MAX_BYTES + 1}),
+        &host.owner,
+    );
+    assert_eq!(
+        (status, error["code"].clone()),
+        (413, json!("request_too_large"))
+    );
+    // So is a chunk that declares more than a chunk, before its body is read.
+    let (_, begun) = host.call(
+        "POST",
+        "/v1/host/uploads",
+        json!({"purpose":"serverCreate","size":uploads_v1::CHUNK_BYTES + 2}),
+        &host.owner,
+    );
     let mut wire = host.wire();
     write!(
         wire.0.get_mut(),
-        "POST /v1/host/creates/uploads HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nX-Upload-Kind: modpack\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n",
+        "PUT /v1/host/uploads/{} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-{}/{}\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n",
+        begun["uploadId"].as_str().unwrap(),
+        uploads_v1::CHUNK_BYTES,
+        uploads_v1::CHUNK_BYTES + 2,
         host.owner,
-        vesta_control::machine::imports::jobs::UPLOAD_MAX_BYTES + 1
+        uploads_v1::CHUNK_BYTES + 1
     )
     .unwrap();
     wire.0.get_mut().flush().unwrap();
@@ -1626,11 +1771,19 @@ fn interrupted_create_upload_releases_staging_and_leaves_host_reads_available() 
     use std::io::Write;
 
     let host = create_host(Arc::new(FakeInstaller::default()));
+    let (status, begun) = host.call(
+        "POST",
+        "/v1/host/uploads",
+        json!({"purpose":"serverCreate","size":1024}),
+        &host.owner,
+    );
+    assert_eq!(status, 201, "{begun}");
+    let id = begun["uploadId"].as_str().unwrap().to_owned();
     let mut upload = host.wire();
     let mut reads = host.wire();
     write!(
         upload.0.get_mut(),
-        "POST /v1/host/creates/uploads HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nX-Upload-Kind: modpack\r\nAuthorization: {}\r\nContent-Length: 1024\r\n\r\npartial",
+        "PUT /v1/host/uploads/{id} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-1023/1024\r\nAuthorization: {}\r\nContent-Length: 1024\r\n\r\npartial",
         host.owner,
     ).unwrap();
     upload.0.get_mut().flush().unwrap();
@@ -1649,15 +1802,31 @@ fn interrupted_create_upload_releases_staging_and_leaves_host_reads_available() 
     );
     drop(upload);
 
+    // What arrived stays staged for a resume, once the dropped chunk ended.
+    let path = format!("/v1/host/uploads/{id}");
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, view) = host.call("GET", &path, Value::Null, &host.owner);
+        if (status, view["received"].as_u64()) == (200, Some(7)) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "interrupted chunk never settled: {status} {view}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Discarding releases the staging file.
+    assert_eq!(host.call("DELETE", &path, Value::Null, &host.owner).0, 204);
     let until = std::time::Instant::now() + Duration::from_secs(5);
     while std::fs::read_dir(&staged).unwrap().count() != 0 {
         assert!(
             std::time::Instant::now() < until,
-            "cancelled upload left an artifact"
+            "discarded upload left an artifact"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(host.upload(&host.owner, "modpack", b"pack").0, 201);
+    assert_eq!(host.upload(&host.owner, "modpack", b"pack").0, 200);
 }
 
 #[test]
@@ -1674,22 +1843,28 @@ fn create_upload_respects_disk_headroom_and_reports_durable_slot_expiry() {
     );
     let (status, error) = low_disk.upload(&low_disk.owner, "modpack", b"pack");
     assert_eq!(status, 503);
-    assert_eq!(error["error"]["code"], "insufficient_space");
-    assert_eq!(
+    assert_eq!(error["code"], "insufficient_space");
+    // The reservation (resumable, discardable) holds no bytes.
+    assert!(
         std::fs::read_dir(low_disk.temp.path().join("servers/.create-uploads"))
             .unwrap()
-            .count(),
-        0
+            .all(|entry| entry.unwrap().metadata().unwrap().len() == 0)
     );
 
     let host = create_host(Arc::new(FakeInstaller::default()));
     for _ in 0..16 {
-        assert_eq!(host.upload(&host.owner, "modpack", b"pack").0, 201);
+        assert_eq!(host.upload(&host.owner, "modpack", b"pack").0, 200);
     }
     let mut wire = host.wire();
-    let (status, _, _) = wire.raw("POST", "/v1/host/creates/uploads",
-        &format!("Authorization: {}\r\nContent-Type: application/octet-stream\r\nX-Upload-Kind: modpack\r\n", host.owner),
-        b"pack");
+    let (status, _, _) = wire.raw(
+        "POST",
+        "/v1/host/uploads",
+        &format!(
+            "Authorization: {}\r\nContent-Type: application/json\r\n",
+            host.owner
+        ),
+        br#"{"purpose":"serverCreate","size":4}"#,
+    );
     assert_eq!(status, 503);
     assert!((86_300..=86_400).contains(&wire.2.unwrap()));
 }
@@ -1697,22 +1872,15 @@ fn create_upload_respects_disk_headroom_and_reports_durable_slot_expiry() {
 #[test]
 fn modpack_routes_are_owner_only() {
     let host = create_host(Arc::new(FakeInstaller::default()));
-    let (status, value) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        modpack_body("Stranger", "pack", 25640),
-        &host.stranger,
-    );
-    assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (403, json!("forbidden"))
-    );
-    // A planned modpack job is not visible to other devices.
+    let (status, value) =
+        host.create_start(&host.stranger, &modpack_body("Stranger", "pack", 25640));
+    assert_eq!((status, value["code"].clone()), (403, json!("forbidden")));
+    // A planned modpack operation is not visible to other devices.
     let job = host.create_plan(modpack_body("Mine", "pack", 25641));
-    let id = job["jobId"].as_str().unwrap();
+    let id = job["operationId"].as_str().unwrap();
     let (status, _) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{id}"),
+        &format!("/v1/host/operations/{id}"),
         Value::Null,
         &host.stranger,
     );
@@ -1792,7 +1960,7 @@ fn modpack_creates_install_software_once_for_vanilla_and_loader_packs() {
         let before = installer.installs.load(Ordering::SeqCst);
         let (status, upload) =
             host.upload(&host.owner, "modpack", &mrpack(dependencies, json!([])));
-        assert_eq!(status, 201, "{upload}");
+        assert_eq!(status, 200, "{upload}");
         let job = host.create_plan(upload_body(name, free_port(), &upload));
         assert_eq!(job["state"], "review", "{job}");
         let summary = &job["review"]["summary"];
@@ -1802,7 +1970,7 @@ fn modpack_creates_install_software_once_for_vanilla_and_loader_packs() {
         assert_eq!(summary["pack"]["loader"], kind);
         let (status, accepted) = host.create_apply(&job, &format!("once-{kind}"), json!({}));
         assert_eq!(status, 202, "{accepted}");
-        let id = accepted["jobId"].as_str().unwrap();
+        let id = accepted["operationId"].as_str().unwrap();
         let ready = host.create_wait(id, Duration::from_secs(120), |j| {
             !matches!(j["state"].as_str(), Some("applying" | "starting"))
         });
@@ -1855,7 +2023,7 @@ fn loader_less_packs_with_mods_are_blocked_at_planning() {
     let job = host.create_plan(upload_body("Mods", 25650, &upload));
     assert_eq!(job["state"], "blocked", "{job}");
     assert_eq!(job["review"]["blockers"], json!(["pack_loader_missing"]));
-    assert!(job["review"]["confirmation"].is_null());
+    assert!(job["review"]["digest"].is_null());
     assert_eq!(installer.installs.load(Ordering::SeqCst), 0);
 }
 
@@ -1877,7 +2045,7 @@ fn cancel_during_pack_install_releases_everything() {
     assert_eq!(job["state"], "review", "{job}");
     let (status, accepted) = host.create_apply(&job, "halted-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let server = accepted["serverId"].as_str().unwrap().to_owned();
     // The base software is installed; the pack install is under way.
     host.create_wait(&id, Duration::from_secs(60), |j| {
@@ -1892,7 +2060,7 @@ fn cancel_during_pack_install_releases_everything() {
             .exists()
     );
     let (status, requested) = host.job_action(&id, "cancel");
-    assert_eq!((status, requested), (200, json!({"state":"applying"})));
+    assert_eq!((status, &requested["state"]), (200, &json!("applying")));
     let done = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -1938,7 +2106,7 @@ fn real_modrinth_fabric_modpack_create_reaches_online() {
     assert_eq!(summary["software"]["kind"], "fabric");
     assert_eq!(summary["pack"]["minecraftVersion"], "1.21.11");
     assert_eq!(summary["pack"]["loader"], "fabric");
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "real-modpack", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let server = accepted["serverId"].as_str().unwrap().to_owned();
@@ -2009,7 +2177,7 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
     let job = host.create_plan(new_body("Projected", Some(25660), Some(1024)));
     let (status, accepted) = host.create_apply(&job, "projected-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap();
+    let id = accepted["operationId"].as_str().unwrap();
     let ready = host.create_wait(id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -2286,12 +2454,12 @@ fn restore_body(name: &str, source: &str, port: u16) -> Value {
 fn restore_sources(host: &Host) -> Vec<Value> {
     let (status, list) = host.call(
         "GET",
-        "/v1/host/creates/restore-sources",
+        "/v1/catalogue/restore-sources",
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{list}");
-    list["sources"].as_array().unwrap().clone()
+    list["items"].as_array().unwrap().clone()
 }
 
 /// Restore sources are backups of deleted servers and of folders no server
@@ -2306,7 +2474,7 @@ fn restore_lists_detached_backups_and_restores_one_as_a_new_server() {
     let (status, accepted) = host.create_apply(&job, "live-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let ready = host.create_wait(
-        accepted["jobId"].as_str().unwrap(),
+        accepted["operationId"].as_str().unwrap(),
         Duration::from_secs(60),
         |j| !matches!(j["state"].as_str(), Some("applying" | "starting")),
     );
@@ -2370,7 +2538,7 @@ fn restore_lists_detached_backups_and_restores_one_as_a_new_server() {
     assert_eq!(known["review"]["summary"]["software"]["kind"], "vanilla");
     assert_eq!(known["review"]["summary"]["minecraftVersion"], "26.1");
     assert_eq!(
-        host.job_action(known["jobId"].as_str().unwrap(), "cancel")
+        host.job_action(known["operationId"].as_str().unwrap(), "cancel")
             .0,
         200
     );
@@ -2395,12 +2563,12 @@ fn restore_lists_detached_backups_and_restores_one_as_a_new_server() {
     let (status, error) =
         host.create_apply(&job, "restore-key", json!({"acknowledgedWarnings":[]}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("warnings_unacknowledged"))
     );
     let (status, accepted) = host.create_apply(&job, "restore-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap();
+    let id = accepted["operationId"].as_str().unwrap();
     let ready = host.create_wait(id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -2494,7 +2662,7 @@ fn restore_of_a_created_server_reinstalls_its_software_and_reaches_online() {
     let (status, accepted) = host.create_apply(&job, "original-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let ready = host.create_wait(
-        accepted["jobId"].as_str().unwrap(),
+        accepted["operationId"].as_str().unwrap(),
         Duration::from_secs(60),
         |j| !matches!(j["state"].as_str(), Some("applying" | "starting")),
     );
@@ -2542,7 +2710,7 @@ fn restore_of_a_created_server_reinstalls_its_software_and_reaches_online() {
         summary["restore"],
         json!({"sourceId":source["sourceId"],"label":"Original","createdAt":source["createdAt"],"installSoftware":true})
     );
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "reborn-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
@@ -2612,7 +2780,7 @@ fn corrupted_snapshots_are_refused_before_anything_is_published() {
     let (status, accepted) = host.create_apply(&job, "damaged-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let done = host.create_wait(
-        accepted["jobId"].as_str().unwrap(),
+        accepted["operationId"].as_str().unwrap(),
         Duration::from_secs(60),
         |j| !matches!(j["state"].as_str(), Some("applying" | "starting")),
     );
@@ -2638,49 +2806,36 @@ fn restore_routes_are_owner_only_and_uploads_are_not_supported_yet() {
         .to_owned();
     let (status, value) = host.call(
         "GET",
-        "/v1/host/creates/restore-sources",
+        "/v1/catalogue/restore-sources",
         Value::Null,
         &host.stranger,
     );
-    assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (403, json!("forbidden"))
-    );
-    let (status, value) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        restore_body("Mine", &source, 25690),
-        &host.stranger,
-    );
-    assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (403, json!("forbidden"))
-    );
+    assert_eq!((status, value["code"].clone()), (403, json!("forbidden")));
+    let (status, value) = host.create_start(&host.stranger, &restore_body("Mine", &source, 25690));
+    assert_eq!((status, value["code"].clone()), (403, json!("forbidden")));
     let job = host.create_plan(restore_body("Mine", &source, 25690));
     let (status, _) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{}", job["jobId"].as_str().unwrap()),
+        &format!(
+            "/v1/host/operations/{}",
+            job["operationId"].as_str().unwrap()
+        ),
         Value::Null,
         &host.stranger,
     );
     assert_eq!(status, 403);
-    let (status, value) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        json!({"kind":"restore","name":"Up","source":{"kind":"upload","uploadId":Uuid::new_v4()},"gamePort":25691,"memoryMiB":1024}),
+    // A restore source is a snapshot; an uploaded recovery export is neither a
+    // source of `POST /v1/servers` nor an upload purpose.
+    let (status, value) = host.create_start(
         &host.owner,
+        &json!({"kind":"restore","name":"Up","source":{"kind":"upload","uploadId":Uuid::new_v4()},"gamePort":25691,"memoryMiB":1024}),
     );
     assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (501, json!("not_supported_yet"))
+        (status, value["code"].clone()),
+        (400, json!("invalid_request"))
     );
-    assert_eq!(host.upload(&host.owner, "restore", b"PK").0, 501);
-    let (status, _) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        restore_body("Bad", "nothex", 25692),
-        &host.owner,
-    );
+    assert_eq!(host.upload(&host.owner, "restore", b"PK").0, 400);
+    let (status, _) = host.create_start(&host.owner, &restore_body("Bad", "nothex", 25692));
     assert_eq!(status, 400);
     // Well-formed but unknown: planned and blocked.
     let unknown = host.create_plan(restore_body("Gone", &"0".repeat(64), 25693));
@@ -2713,13 +2868,13 @@ fn restore_cancel_and_resume_leave_no_duplicates() {
     let job = host.create_plan(restore_body("Paused", &source, 25700));
     let (status, accepted) = host.create_apply(&job, "paused-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let server = accepted["serverId"].as_str().unwrap().to_owned();
     host.create_wait(&id, Duration::from_secs(30), |j| {
         j["phase"] == "downloading_java"
     });
     let (status, requested) = host.job_action(&id, "cancel");
-    assert_eq!((status, requested), (200, json!({"state":"applying"})));
+    assert_eq!((status, &requested["state"]), (200, &json!("applying")));
     env.java_gate.store(false, Ordering::SeqCst);
     let done = host.create_wait(&id, Duration::from_secs(30), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
@@ -2734,14 +2889,14 @@ fn restore_cancel_and_resume_leave_no_duplicates() {
     assert_eq!(job["state"], "review", "{job}");
     let (status, accepted) = host.create_apply(&job, "resume-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     host.create_wait(&id, Duration::from_secs(30), |j| {
         j["phase"] == "downloading_java"
     });
     let host = host.restart(fake_env(), Some(Arc::new(FakeInstaller::default())));
     let (_, interrupted) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{id}"),
+        &format!("/v1/host/operations/{id}"),
         Value::Null,
         &host.owner,
     );
@@ -2819,12 +2974,7 @@ fn real_vanilla_backup_restores_as_a_new_server_and_reaches_online() {
     let live =
         Arc::new(vesta_control::machine::creates::LiveCatalogue::open(scratch.path()).unwrap());
     let host = Host::start(temp, env, Some(installer), None, Some(live));
-    let (_, catalogue) = host.call(
-        "GET",
-        "/v1/host/catalogue/minecraft",
-        Value::Null,
-        &host.owner,
-    );
+    let (_, catalogue) = host.call("GET", "/v1/catalogue/minecraft", Value::Null, &host.owner);
     let latest = catalogue["latestStable"].as_str().unwrap().to_owned();
     let job = host.create_plan(
         json!({"kind":"new","name":"Original","minecraftVersion":latest,
@@ -2832,7 +2982,7 @@ fn real_vanilla_backup_restores_as_a_new_server_and_reaches_online() {
         "gamePort":free_port(),"memoryMiB":1024,"eulaAccepted":false}),
     );
     assert_eq!(job["state"], "review", "{job}");
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "real-original", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let original = accepted["serverId"].as_str().unwrap().to_owned();
@@ -2903,10 +3053,11 @@ fn real_vanilla_backup_restores_as_a_new_server_and_reaches_online() {
     );
     assert_eq!(job["review"]["warnings"], new["review"]["warnings"]);
     assert_eq!(
-        host.job_action(new["jobId"].as_str().unwrap(), "cancel").0,
+        host.job_action(new["operationId"].as_str().unwrap(), "cancel")
+            .0,
         200
     );
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "real-restore", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let restored = accepted["serverId"].as_str().unwrap().to_owned();
@@ -2970,7 +3121,7 @@ fn real_loader_less_modrinth_pack_creates_on_vanilla_and_reaches_online() {
     assert_eq!(summary["software"]["kind"], "vanilla");
     assert_eq!(summary["pack"]["loader"], "vanilla");
     assert_eq!(summary["minecraftVersion"], "1.21.11");
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "real-vanilla-pack", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let server = accepted["serverId"].as_str().unwrap().to_owned();
@@ -3002,7 +3153,7 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
     for stop_first in [false, true] {
         let host = create_host(Arc::new(FakeInstaller::default()));
         let job = host.create_plan(new_body("Remove me", Some(free_port()), Some(1024)));
-        let id = job["jobId"].as_str().unwrap();
+        let id = job["operationId"].as_str().unwrap();
         let (status, accepted) = host.create_apply(&job, "remove-create", json!({}));
         assert_eq!(status, 202, "{accepted}");
         let server = accepted["serverId"].as_str().unwrap();
@@ -3056,16 +3207,18 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        let path = format!("/v1/host/servers/{server}");
-        let body = json!({"confirmName":"Remove me","idempotencyKey":Uuid::new_v4()});
+        // No body and no typed name: the removal is soft and keyed by a header.
+        let path = format!("/v1/servers/{server}");
+        let key = Uuid::new_v4();
+        let keyed = |auth: &str| format!("{auth}\r\nIdempotency-Key: {key}");
         let (status, missing) = host.call(
             "DELETE",
-            &format!("/v1/host/servers/{}", Uuid::new_v4()),
-            body.clone(),
+            &format!("/v1/servers/{}", Uuid::new_v4()),
+            Value::Null,
             &host.owner,
         );
         assert_eq!(status, 404, "{missing}");
-        assert_eq!(missing["error"]["code"], "not_found");
+        assert_eq!(missing["code"], "server_not_found");
         host.state
             .write(|c| {
                 c.execute(
@@ -3075,9 +3228,9 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
                 Ok(())
             })
             .unwrap();
-        let (status, busy) = host.call("DELETE", &path, body.clone(), &host.owner);
+        let (status, busy) = host.call("DELETE", &path, Value::Null, &keyed(&host.owner));
         assert_eq!(status, 409, "{busy}");
-        assert_eq!(busy["error"]["code"], "server_busy");
+        assert_eq!(busy["code"], "server_busy");
         host.state
             .write(|c| {
                 c.execute(
@@ -3111,20 +3264,13 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
                     host.state.snapshot().unwrap().revision,
                 )
                 .unwrap();
-            let (status, reply) = host.call("DELETE", &path, body.clone(), &host.stranger);
+            let (status, reply) = host.call("DELETE", &path, Value::Null, &keyed(&host.stranger));
             assert_eq!(status, 403, "{reply}");
         }
-        let (status, wrong) = host.call(
-            "DELETE",
-            &path,
-            json!({"confirmName":"wrong","idempotencyKey":Uuid::new_v4()}),
-            &host.owner,
-        );
-        assert_eq!(status, 422, "{wrong}");
-        let (status, removed) = host.call("DELETE", &path, body.clone(), &host.owner);
+        let (status, removed) = host.call("DELETE", &path, Value::Null, &keyed(&host.owner));
         assert_eq!(status, 200, "{removed}");
         assert!(host.servers().is_empty());
-        let (status, replay) = host.call("DELETE", &path, body, &host.owner);
+        let (status, replay) = host.call("DELETE", &path, Value::Null, &keyed(&host.owner));
         assert_eq!(status, 200, "{replay}");
         assert_eq!(removed, replay);
         assert_eq!(
@@ -3200,7 +3346,7 @@ fn v1_force_stop_is_one_request_bound_to_the_running_generation() {
     let job = host.create_plan(new_body("Power", None, Some(1024)));
     let (status, accepted) = host.create_apply(&job, "power-create-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -3264,7 +3410,11 @@ fn v1_force_stop_is_one_request_bound_to_the_running_generation() {
     let operation = killed["operationId"].as_str().unwrap().to_owned();
     let until = std::time::Instant::now() + Duration::from_secs(60);
     while card_state(&host, &server) != "stopped" {
-        assert!(std::time::Instant::now() < until, "not stopped");
+        assert!(
+            std::time::Instant::now() < until,
+            "not stopped: {}",
+            card_state(&host, &server)
+        );
         std::thread::sleep(Duration::from_millis(250));
     }
     // A lost reply is retried with the same key and body: same operation.
@@ -3362,7 +3512,7 @@ fn v1_software_plans_apply_once_with_their_digest() {
     let job = host.create_plan(new_body("Software", None, Some(1024)));
     let (status, accepted) = host.create_apply(&job, "software-create-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -3675,7 +3825,7 @@ fn v1_pack_draft_uploads_plans_and_releases() {
     let job = host.create_plan(new_body("Pack", None, Some(1024)));
     let (status, accepted) = host.create_apply(&job, "pack-create-key-0001", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -4163,7 +4313,7 @@ fn v1_resource_packs_beside_the_public_download() {
     let job = host.create_plan(new_body("Packs", None, Some(1024)));
     let (status, accepted) = host.create_apply(&job, "rp-create-key-00001", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -4759,7 +4909,7 @@ fn v1_settings_documents_take_their_revisions() {
     let job = host.create_plan(new_body("Settings", None, Some(1024)));
     let (status, accepted) = host.create_apply(&job, "settings-create-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -5253,7 +5403,7 @@ fn v1_players_moderation_console_metrics_and_members() {
     let job = host.create_plan(new_body("Players", None, Some(1024)));
     let (status, accepted) = host.create_apply(&job, "players-create-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -5824,7 +5974,7 @@ fn v1_content_automations_and_notifications() {
     let job = host.create_plan(new_body("Content", None, Some(1024)));
     let (status, accepted) = host.create_apply(&job, "content-create-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });

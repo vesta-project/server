@@ -6,7 +6,7 @@ The server paths below are relative to `/v1/servers/{serverId}/manage`. Successf
 
 GET `/v1/host` adds `hostCapabilities` with the caller's effective Host ability IDs. Its `capabilities` feature list includes `host-access`, `role-presets`, `server-enablement` and `public-access`. Owners have every Host ability. Linked accounts with a Host grant, a server membership or an applicable default server role have `host.view`. An authenticated account without any of these receives 403 `forbidden` from GET `/v1/host`.
 
-These paths start at `/v1/host/manage`. Responses use the management envelope and the same decimal-string Host version as server management.
+These paths started at `/v1/host/manage`, which is retired (`410 legacy_endpoint_removed`); `/v1/host/people` and `/v1/host/roles` replace it. Responses use the management envelope and the same decimal-string Host version as server management.
 
 | Method and path | Request and response | Authority |
 | --- | --- | --- |
@@ -105,7 +105,7 @@ Public visibility enables anonymous exact-port discovery with GET `/v1/here?port
 
 ## Host role presets
 
-These routes start at `/v1/host/manage` and require `host.presets.manage`. A preset has `{id,name,rank,capabilities:[{capability,scope:"*"}],default_for_new_servers,applicable}`.
+These routes started at `/v1/host/manage` (retired; now `/v1/host/roles`) and require `host.presets.manage`. A preset has `{id,name,rank,capabilities:[{capability,scope:"*"}],default_for_new_servers,applicable}`.
 
 | Method and path | Request and response |
 | --- | --- |

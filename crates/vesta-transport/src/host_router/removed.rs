@@ -30,118 +30,12 @@ pub(super) fn start_janitor(app: Weak<Application>) {
     });
 }
 
-pub(super) fn removed_routes(
-    router: &HostRouter,
-    device: &Device,
-    method: &Method,
-    path: &str,
-    query: Option<&str>,
-    headers: &http::HeaderMap,
-    bytes: &[u8],
-) -> Reply {
-    let state = &router.identity.state;
-    match state.host_role(device.account_id) {
-        Ok(Some(_)) => (),
-        Ok(None) => return failure(StatusCode::FORBIDDEN, "forbidden"),
-        Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
-    }
-    let Some(jobs) = router.imports() else {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-    };
-    let servers = jobs.servers_root();
-    let reply = |value| routes::json(value);
-    if *method == Method::GET && path == "/v1/host/servers/removed" {
-        let cursor = match query {
-            None => None,
-            Some(raw) => match raw.strip_prefix("cursor=").filter(|s| !s.is_empty()) {
-                Some(cursor) => Some(cursor),
-                None => return failure(StatusCode::BAD_REQUEST, "invalid_request"),
-            },
-        };
-        return match removed::list_page(state, servers, device.account_id, cursor) {
-            Ok(mut value) => {
-                decorate(router, jobs, &mut value);
-                reply(value)
-            }
-            Err(e) => error(e),
-        };
-    }
-    let Some(suffix) = path.strip_prefix("/v1/host/servers/removed/") else {
-        return failure(StatusCode::NOT_FOUND, "not_found");
-    };
-    let (id, action) = suffix.split_once('/').unwrap_or((suffix, ""));
-    // `removed/{id}/` is not another spelling of purge; only the audited row is.
-    if suffix.contains('/') && action.is_empty() {
-        return failure(StatusCode::NOT_FOUND, "not_found");
-    }
-    let Ok(id) = Uuid::parse_str(id) else {
-        return failure(StatusCode::NOT_FOUND, "not_found");
-    };
-    let headers = headers.get_all("idempotency-key");
-    let mut values = headers.iter();
-    let key = values
-        .next()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| Uuid::parse_str(v).ok());
-    let Some(key) = key.filter(|_| values.next().is_none()) else {
-        return failure(StatusCode::BAD_REQUEST, "idempotency_key_required");
-    };
-    let _guard = match router.removal_lock.lock() {
-        Ok(guard) => guard,
-        Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-    };
-    match (method, action) {
-        (&Method::POST, "restore") => {
-            let request = match parse(bytes) {
-                Ok(request) => request,
-                Err(reply) => return reply,
-            };
-            removed::restore_remote(state, servers, device.account_id, id, key, &request)
-                .map(reply)
-                .unwrap_or_else(error)
-        }
-        (&Method::DELETE, "") => {
-            let request = match parse(bytes) {
-                Ok(request) => request,
-                Err(reply) => return reply,
-            };
-            let measured = router
-                .storage
-                .removed_size(id)
-                .or_else(|| router.storage.active_size(id));
-            match removed::queue_purge(
-                state,
-                servers,
-                device.account_id,
-                id,
-                key,
-                &request,
-                measured,
-            ) {
-                Ok(value) => {
-                    router.storage.refresh();
-                    accepted(value)
-                }
-                Err(e) => error(e),
-            }
-        }
-        _ => failure(StatusCode::NOT_FOUND, "not_found"),
-    }
-}
-
 fn accepted(value: serde_json::Value) -> Reply {
     let mut reply = routes::json(value);
     *reply.status_mut() = StatusCode::ACCEPTED;
     reply
 }
 
-fn remove_reply(record: &removed::Removed) -> Reply {
-    if record.permanently {
-        accepted(record.purge_reply())
-    } else {
-        routes::json(record.reply())
-    }
-}
 fn may_remove(router: &HostRouter, device: &Device) -> bool {
     router
         .identity
@@ -151,30 +45,6 @@ fn may_remove(router: &HostRouter, device: &Device) -> bool {
             vesta_control::identity::Capability::HostServersRemove,
         )
         .is_ok_and(|allowed| allowed)
-}
-
-pub(super) fn dispatch(router: &HostRouter, device: &Device, path: &str, bytes: &[u8]) -> Reply {
-    if !may_remove(router, device) {
-        return failure(StatusCode::FORBIDDEN, "forbidden");
-    }
-    let Some(id) = path
-        .strip_prefix("/v1/host/servers/")
-        .and_then(|s| Uuid::parse_str(s).ok())
-    else {
-        return failure(StatusCode::NOT_FOUND, "not_found");
-    };
-    let req: RemoveRequest = match serde_json::from_slice(bytes) {
-        Ok(v) => v,
-        Err(_) => return failure(StatusCode::BAD_REQUEST, "invalid_request"),
-    };
-    let _lock = match router.removal_lock.lock() {
-        Ok(v) => v,
-        Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-    };
-    match remove(router, device, id, &req, true, error) {
-        Ok(record) => remove_reply(&record),
-        Err(reply) => reply,
-    }
 }
 
 /// `DELETE /v1/servers/{id}`: no body and no typed name. The removal is always

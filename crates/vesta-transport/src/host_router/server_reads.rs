@@ -117,7 +117,9 @@ impl HostRouter {
             json!({
                 "serverId": id, "role": role_name(role), "enabled": enabled,
                 "authRevision": revision.to_string(),
-                "name": worker.and_then(|w| w.branding_name()).unwrap_or(entry.name.clone()),
+                "name": self
+                    .branding_name(id, workers.get(&id).map(Arc::as_ref))
+                    .unwrap_or(entry.name.clone()),
                 "gamePort": entry.game_port, "state": format!("{:?}", entry.state).to_lowercase(),
                 "lifecycle": lifecycle(&entry, activity), "players": players(activity, status),
                 "minecraftVersion": worker.and_then(|w| w.minecraft_version()).or(fact.minecraft_version),

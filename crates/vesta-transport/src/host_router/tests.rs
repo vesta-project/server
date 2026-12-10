@@ -453,13 +453,8 @@ fn host_default_access_discovery_and_pack_bans() {
         200
     );
     state.observe_game_port(server, 25565).unwrap();
-    let (_, servers) = wire.request(
-        "GET",
-        "/v1/host/servers",
-        Value::Null,
-        Some(&stranger_token),
-    );
-    assert_eq!(servers["servers"][0]["role"], "pack-user");
+    let (_, servers) = wire.request("GET", "/v1/servers", Value::Null, Some(&stranger_token));
+    assert_eq!(servers["items"][0]["role"], "pack-user");
     assert_eq!(
         wire.request("GET", &access_path, Value::Null, Some(&stranger_token))
             .0,
@@ -1261,8 +1256,8 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
     let owner = session(&mut wire, host, device, &key);
     let owner = format!("Bearer {owner}");
     assert_eq!(
-        wire.request("GET", "/v1/host/servers", Value::Null, Some(&owner))
-            .1["servers"],
+        wire.request("GET", "/v1/servers", Value::Null, Some(&owner))
+            .1["items"],
         json!([])
     );
     let stranger_key = Ed25519KeyPair::from_seed_unchecked(&[62; 32]).unwrap();
@@ -1296,17 +1291,12 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
         .unwrap();
     let worker = fixture_worker(base, host, server);
     router.add_worker(Arc::new(worker.handle()));
-    let (status, list) = wire.request("GET", "/v1/host/servers", Value::Null, Some(&owner));
+    let (status, list) = wire.request("GET", "/v1/servers", Value::Null, Some(&owner));
     assert_eq!(status, 200);
-    assert_eq!(list["servers"][0]["serverId"], server.to_string());
+    assert_eq!(list["items"][0]["serverId"], server.to_string());
     assert_eq!(
-        wire.request(
-            "GET",
-            "/v1/host/servers",
-            Value::Null,
-            Some(&stranger_token)
-        )
-        .1["servers"],
+        wire.request("GET", "/v1/servers", Value::Null, Some(&stranger_token))
+            .1["items"],
         json!([])
     );
     let path = format!("/v1/servers/{server}/manage/server");
@@ -1335,8 +1325,8 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
     let (status, reply) = wire.request("POST", &preview_path, preview, Some(&owner));
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["data"]["preview"]["plain_lines"][0], "Year 13 Server");
-    let (_, list) = wire.request("GET", "/v1/host/servers", Value::Null, Some(&owner));
-    assert_eq!(list["servers"][0]["name"], "Year 13 Server");
+    let (_, list) = wire.request("GET", "/v1/servers", Value::Null, Some(&owner));
+    assert_eq!(list["items"][0]["name"], "Year 13 Server");
     let (status, reply) = wire.request(
         "GET",
         &format!("/v1/servers/{server}/status"),
@@ -1353,31 +1343,40 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
         (b.0, b.1["error"]["code"].clone())
     );
     assert_eq!(a.0, 404);
+    // Starting an import is owner-only, and this router has no import service.
+    let import = json!({"source":"import","name":"Old","path":"/srv/old"});
+    let keyed = |auth: &str| format!("{auth}\r\nIdempotency-Key: import-start-0000001");
     assert_eq!(
         wire.request(
             "POST",
-            "/v1/host/imports/plan",
-            json!({}),
-            Some(&stranger_token)
+            "/v1/servers",
+            import.clone(),
+            Some(&keyed(&stranger_token))
         )
         .0,
         403
     );
     assert_eq!(
-        wire.request("POST", "/v1/host/imports/plan", json!({}), Some(&owner))
+        wire.request("POST", "/v1/servers", import, Some(&keyed(&owner)))
             .0,
-        503 // this router has no import service configured
+        503
     );
     assert_eq!(wire.2, Some(2));
+    // The old plan route is retired.
+    let (status, gone) = wire.request("POST", "/v1/host/imports/plan", json!({}), Some(&owner));
+    assert_eq!(
+        (status, &gone["code"]),
+        (410, &json!("legacy_endpoint_removed"))
+    );
 
     let mut conditional = Wire::connect(transport.local_addr());
     let role_path = format!("/v1/servers/{server}/manage/roles");
     let owner_header = format!("Authorization: {owner}\r\n");
     let paths = [
-        "/v1/host/manage/capabilities".to_owned(),
-        "/v1/host/manage/people".to_owned(),
-        format!("/v1/host/manage/people/{stranger_account}/memberships"),
-        "/v1/host/manage/role-presets".to_owned(),
+        "/v1/host/roles/capabilities".to_owned(),
+        "/v1/host/people".to_owned(),
+        format!("/v1/host/people/{stranger_account}/memberships"),
+        "/v1/host/roles".to_owned(),
         role_path.clone(),
         format!("{role_path}/capabilities"),
     ];
@@ -1624,14 +1623,9 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
         .0,
         204
     );
-    let (status, reply) = wire.request(
-        "GET",
-        "/v1/host/servers",
-        Value::Null,
-        Some(&stranger_token),
-    );
+    let (status, reply) = wire.request("GET", "/v1/servers", Value::Null, Some(&stranger_token));
     assert_eq!(status, 401, "{reply}");
-    assert_eq!(reply["error"]["code"], "invalid_session");
+    assert_eq!(reply["code"], "invalid_session");
     drop(wire);
     assert!(matches!(
         transport.shutdown(Duration::from_secs(5)).unwrap(),
@@ -1777,13 +1771,8 @@ fn host_account_sign_in_enrolls_new_device_without_code() {
     assert_eq!(wire.request("POST", "/v1/host/sign-in", body, None).0, 401);
     let laptop_session = format!("Bearer {}", enrolled["session"].as_str().unwrap());
     assert_eq!(
-        wire.request(
-            "GET",
-            "/v1/host/servers",
-            Value::Null,
-            Some(&laptop_session)
-        )
-        .0,
+        wire.request("GET", "/v1/servers", Value::Null, Some(&laptop_session))
+            .0,
         200
     );
     let (status, devices) = wire.request(
@@ -1927,13 +1916,8 @@ fn host_account_sign_in_enrolls_new_device_without_code() {
         204
     );
     assert_eq!(
-        wire.request(
-            "GET",
-            "/v1/host/servers",
-            Value::Null,
-            Some(&laptop_session)
-        )
-        .0,
+        wire.request("GET", "/v1/servers", Value::Null, Some(&laptop_session))
+            .0,
         401
     );
     // Anonymous sign-in challenges are rate limited per address.

@@ -92,12 +92,11 @@ pub(super) enum Handler {
     /// PAKE, account proof, claim, link submission, invite redemption, sign-in.
     Pairing,
     Stream(StreamKind),
-    CreateUpload,
+    /// A removed path: `410 legacy_endpoint_removed`.
     Retired,
     /// `GET /v1/events`: the Host events stream (`host-events-v1`).
     Events,
     Logout,
-    ServerList,
     Cards,
     ServerSummary,
     /// 405 with this `Allow` value on a native v1 resource.
@@ -140,8 +139,6 @@ pub(super) enum Handler {
     /// Members, roles, invitations and devices, answered by the Host
     /// (`server-members-v1`).
     ServerMembers,
-    RemovedServers,
-    RemoveServer,
     /// `DELETE /v1/servers/{id}`: always soft (`removed-servers-v1`).
     RemoveServerV1,
     /// `/v1/removed-servers`: list, restore, purge (`removed-servers-v1`).
@@ -175,16 +172,12 @@ pub(super) enum Handler {
     PackSync,
     PackArtifact,
     Worker,
-    HostAccess,
     HostInfo,
     Update,
     HostSettings,
-    StorageCleanup,
     Storage,
-    Creates,
     OwnersList,
     Ownership,
-    Imports,
     Devices,
     RevokeDevice,
     LinkCodes,
@@ -375,6 +368,16 @@ const fn owner(verb: Verb, path: &'static str, handler: Handler) -> Route {
     Route {
         scope: Scope::Owner,
         ..row(verb, path, handler)
+    }
+}
+/// A removed Host path: an authenticated caller of any role gets
+/// `410 legacy_endpoint_removed`. Never owner-gated, held by an update fence or
+/// audited, and a query string is not an error: nothing here runs.
+const fn retired(verb: Verb, path: &'static str) -> Route {
+    Route {
+        fence: Fence::Exempt,
+        query: true,
+        ..row(verb, path, Handler::Retired)
     }
 }
 /// Per-server route: queries pass through to the handler or worker.
@@ -655,11 +658,11 @@ pub(super) static ROUTES: &[Route] = &[
         ..row(V::Get, "/v1/events", H::Events)
     },
     row(V::Any, "/v1/events", H::NativeMethod("GET")),
-    // Servers on this Host.
-    Route {
-        pool: Pool::Read,
-        ..row(V::Get, "/v1/host/servers", H::ServerList)
-    },
+    // Servers on this Host. The old `/v1/host/servers` family (list, remove,
+    // removed servers) is retired: `/v1/servers`, `DELETE /v1/servers/{id}` and
+    // `/v1/removed-servers` replace it.
+    retired(V::Any, "/v1/host/servers"),
+    retired(V::Any, "/v1/host/servers/*"),
     Route {
         pool: Pool::Read,
         fence: Fence::Exempt,
@@ -1690,41 +1693,6 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/removed-servers/{id}",
         H::NativeMethod("DELETE"),
     ),
-    Route {
-        query: true,
-        fence: Fence::Preparing,
-        ..row(V::Get, "/v1/host/servers/removed", H::RemovedServers)
-    },
-    Route {
-        fence: Fence::Preparing,
-        ..row(V::Any, "/v1/host/servers/removed", H::RemovedServers)
-    },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("server.purge"),
-        ..row(
-            V::Delete,
-            "/v1/host/servers/removed/{id}",
-            H::RemovedServers,
-        )
-    },
-    Route {
-        fence: Fence::Preparing,
-        ..row(V::Any, "/v1/host/servers/removed/*", H::RemovedServers)
-    },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("server.remove"),
-        ..row(V::Delete, "/v1/host/servers/{id}", H::RemoveServer)
-    },
-    Route {
-        fence: Fence::Preparing,
-        ..row(V::Delete, "/v1/host/servers/*", H::RemoveServer)
-    },
-    Route {
-        fence: Fence::Preparing,
-        ..owner(V::Any, "/v1/host/servers/*", H::NotFound)
-    },
     // One server, answered by the host.
     access_read("/v1/servers/{id}/manage/roles", H::ServerAccess),
     access_read(
@@ -2143,36 +2111,10 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/catalogue/restore-sources",
         H::NativeMethod("GET"),
     ),
-    // Host people and role presets: each handler checks host access itself.
-    Route {
-        pool: Pool::Read,
-        etag: true,
-        ..row(V::Get, "/v1/host/manage/capabilities", H::HostAccess)
-    },
-    Route {
-        pool: Pool::Read,
-        etag: true,
-        ..row(V::Get, "/v1/host/manage/people", H::HostAccess)
-    },
-    Route {
-        pool: Pool::Read,
-        etag: true,
-        ..row(V::Get, "/v1/host/manage/role-presets", H::HostAccess)
-    },
-    Route {
-        pool: Pool::Read,
-        etag: true,
-        ..row(
-            V::Get,
-            "/v1/host/manage/people/{id}/memberships",
-            H::HostAccess,
-        )
-    },
-    Route {
-        pool: Pool::Read,
-        ..row(V::Get, "/v1/host/manage/*", H::HostAccess)
-    },
-    row(V::Any, "/v1/host/manage/*", H::HostAccess),
+    // The old `/v1/host/manage/*` family (capabilities, people, role presets,
+    // memberships) is retired: `/v1/host/people` and `/v1/host/roles` replace it.
+    retired(V::Any, "/v1/host/manage"),
+    retired(V::Any, "/v1/host/manage/*"),
     // The Host itself.
     Route {
         pool: Pool::Read,
@@ -2182,6 +2124,9 @@ pub(super) static ROUTES: &[Route] = &[
         fence: Fence::Exempt,
         ..row(V::Any, "/v1/host/update", H::Update)
     },
+    // The per-update SSE stream is retired: `host.update` arrives on
+    // `GET /v1/events`. Ahead of the wildcard below.
+    retired(V::Any, "/v1/host/update/events"),
     Route {
         fence: Fence::Exempt,
         ..row(V::Any, "/v1/host/update/*", H::Update)
@@ -2190,15 +2135,8 @@ pub(super) static ROUTES: &[Route] = &[
         scope: Scope::OwnerOr(&[Capability::HostSettingsEdit]),
         ..row(V::Patch, "/v1/host", H::HostSettings)
     },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("storage.cleanup"),
-        ..owner(V::Post, "/v1/host/storage/cleanup", H::StorageCleanup)
-    },
-    Route {
-        fence: Fence::Preparing,
-        ..owner(V::Any, "/v1/host/storage/cleanup", H::Storage)
-    },
+    // The old live `storage/cleanup` is retired; cleanup is plan then apply.
+    retired(V::Any, "/v1/host/storage/cleanup"),
     // Cleanup, plan then apply: the apply runs exactly the reviewed plan and is
     // audited like the old live run.
     Route {
@@ -2222,24 +2160,17 @@ pub(super) static ROUTES: &[Route] = &[
     ),
     owner(V::Any, "/v1/host/storage", H::Storage),
     owner(V::Any, "/v1/host/storage/*", H::Storage),
-    Route {
-        query: true,
-        scope: Scope::OwnerOr(SERVERS_CREATE),
-        ..row(V::Any, "/v1/host/catalogue/software", H::Creates)
-    },
-    Route {
-        scope: Scope::OwnerOr(SERVERS_CREATE),
-        ..row(V::Any, "/v1/host/catalogue/*", H::Creates)
-    },
-    Route {
-        fence: Fence::Exempt,
-        ..owner(V::Post, "/v1/host/creates/uploads", H::CreateUpload)
-    },
-    Route {
-        fence: Fence::Preparing,
-        scope: Scope::OwnerOr(SERVERS_CREATE),
-        ..row(V::Any, "/v1/host/creates/*", H::Creates)
-    },
+    // The old create, import, folder and catalogue wrappers are retired:
+    // `POST /v1/servers`, `/v1/host/operations`, `/v1/host/uploads`,
+    // `/v1/catalogue/*` and `/v1/host/folders` replace them. The canonical
+    // folders rows are above, so these aliases never shadow them.
+    retired(V::Any, "/v1/host/catalogue"),
+    retired(V::Any, "/v1/host/catalogue/*"),
+    retired(V::Any, "/v1/host/creates"),
+    retired(V::Any, "/v1/host/creates/*"),
+    retired(V::Any, "/v1/host/imports"),
+    retired(V::Any, "/v1/host/imports/*"),
+    retired(V::Any, "/v1/host/folders/*"),
     owner(V::Get, "/v1/host/owners", H::OwnersList),
     owner(V::Any, "/v1/host/ownership/challenge", H::Ownership),
     Route {
@@ -2252,11 +2183,6 @@ pub(super) static ROUTES: &[Route] = &[
         ..owner(V::Delete, "/v1/host/owners/{id}", H::Ownership)
     },
     owner(V::Any, "/v1/host/owners/*", H::Ownership),
-    owner(V::Any, "/v1/host/folders/*", H::Imports),
-    Route {
-        fence: Fence::Preparing,
-        ..owner(V::Any, "/v1/host/imports/*", H::Imports)
-    },
     Route {
         scope: Scope::OwnerOr(&[Capability::HostAccessManage, Capability::DevicesRevoke]),
         ..row(V::Get, "/v1/host/devices", H::Devices)
@@ -2535,17 +2461,19 @@ mod tests {
             (slash.handler, slash.destructive),
             (Handler::NotFound, None)
         );
-        // The old routes are unchanged.
-        let old = lookup(&Method::DELETE, &format!("/v1/host/servers/removed/{id}"));
-        assert_eq!(
-            (old.handler, old.destructive),
-            (Handler::RemovedServers, Some("server.purge"))
-        );
-        let old = lookup(&Method::POST, "/v1/host/storage/cleanup");
-        assert_eq!(
-            (old.handler, old.destructive),
-            (Handler::StorageCleanup, Some("storage.cleanup"))
-        );
+        // The old routes are retired: not audited, not fenced, not gated.
+        for (method, path) in [
+            (Method::DELETE, format!("/v1/host/servers/removed/{id}")),
+            (Method::DELETE, format!("/v1/host/servers/{id}")),
+            (Method::POST, "/v1/host/storage/cleanup".to_owned()),
+        ] {
+            let old = lookup(&method, &path);
+            assert_eq!(
+                (old.handler, old.destructive, old.fence, old.scope),
+                (Handler::Retired, None, Fence::Exempt, Scope::Handler),
+                "{method} {path}"
+            );
+        }
     }
 
     #[test]
@@ -4517,22 +4445,69 @@ mod tests {
                 "{method} {path}"
             );
         }
-        // The old routes are unchanged until the launcher moves.
+        // The old wrappers answer `410 legacy_endpoint_removed`, never 404 or
+        // a handler, whatever the method.
+        for (method, path) in [
+            (Method::GET, "/v1/host/update/events"),
+            (Method::POST, "/v1/host/creates/uploads"),
+            (Method::POST, "/v1/host/creates/plan"),
+            (Method::GET, "/v1/host/creates/defaults"),
+            (Method::GET, "/v1/host/catalogue/minecraft"),
+            (Method::GET, "/v1/host/catalogue/software"),
+            (Method::GET, "/v1/host/manage/capabilities"),
+            (Method::GET, "/v1/host/manage/people"),
+            (Method::GET, "/v1/host/manage/role-presets"),
+            (Method::GET, "/v1/host/manage/people/x/memberships"),
+            (Method::PUT, "/v1/host/manage/roles/x"),
+            (Method::GET, "/v1/host/folders/roots"),
+            (Method::POST, "/v1/host/folders/resolve"),
+            (Method::POST, "/v1/host/imports/plan"),
+            (Method::GET, "/v1/host/servers"),
+            (Method::GET, "/v1/host/servers/removed"),
+            (Method::POST, "/v1/host/servers/removed/x/restore"),
+            (Method::DELETE, "/v1/host/servers/x"),
+            (Method::POST, "/v1/host/storage/cleanup"),
+            (Method::GET, "/v1/host/storage/cleanup"),
+        ] {
+            assert_eq!(
+                lookup(&method, path).handler,
+                Handler::Retired,
+                "{method} {path}"
+            );
+        }
+        // The retired aliases do not shadow what stays.
         for (method, path, handler) in [
-            (
-                Method::POST,
-                "/v1/host/creates/uploads",
-                Handler::CreateUpload,
-            ),
-            (Method::POST, "/v1/host/creates/plan", Handler::Creates),
+            (Method::GET, "/v1/host/update", Handler::Update),
+            (Method::POST, "/v1/host/update/check", Handler::Update),
+            (Method::GET, "/v1/host/folders", Handler::HostFoldersV1),
             (
                 Method::GET,
-                "/v1/host/catalogue/minecraft",
-                Handler::Creates,
+                "/v1/host/folders/candidates",
+                Handler::HostFoldersV1,
             ),
-            (Method::GET, "/v1/host/manage/people", Handler::HostAccess),
-            (Method::GET, "/v1/host/folders/roots", Handler::Imports),
-            (Method::POST, "/v1/host/imports/plan", Handler::Imports),
+            (
+                Method::GET,
+                "/v1/host/folders/inspection",
+                Handler::HostFoldersV1,
+            ),
+            (Method::GET, "/v1/catalogue/minecraft", Handler::CatalogueV1),
+            (Method::GET, "/v1/host/people", Handler::HostPeopleV1),
+            (Method::GET, "/v1/host/roles", Handler::HostPeopleV1),
+            (Method::GET, "/v1/servers", Handler::Cards),
+            (Method::POST, "/v1/servers", Handler::CreateServerV1),
+            (Method::DELETE, "/v1/servers/x", Handler::RemoveServerV1),
+            (
+                Method::GET,
+                "/v1/removed-servers",
+                Handler::RemovedServersV1,
+            ),
+            (
+                Method::POST,
+                "/v1/host/storage/plans",
+                Handler::StoragePlans,
+            ),
+            (Method::GET, "/v1/host/storage", Handler::Storage),
+            (Method::GET, "/v1/events", Handler::Events),
         ] {
             assert_eq!(lookup(&method, path).handler, handler, "{method} {path}");
         }

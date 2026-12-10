@@ -39,8 +39,7 @@ and `version`), and `iconEtag`, `gameIconEtag`, `iconSource`. Icon
 validators reflect the Host's latest sample. `lifecycle` is the latest
 public game state or null. `players` contains `online` and `max`. Counts
 are null when unknown or when the caller lacks `status.view`. Zero is
-an observed count. The transitional `GET /v1/host/servers` keeps its
-existing `servers` and `nextCursor` fields.
+an observed count. The old `GET /v1/host/servers` is retired (`410 legacy_endpoint_removed`).
 
 ### GET /v1/servers/{id}
 
@@ -1383,7 +1382,7 @@ The old routes keep working.
 
 The Host advertises `removed-servers-v1` in `GET /v1/host`. The old
 `DELETE /v1/host/servers/{id}` (with `confirmName` and `permanently`) and
-`/v1/host/servers/removed*` routes stay until older launchers are retired.
+`/v1/host/servers/removed*` routes are retired (`410 legacy_endpoint_removed`).
 Errors are problem details.
 
 ### DELETE /v1/servers/{id}
@@ -1447,9 +1446,9 @@ happened.
 The Host advertises `storage-cleanup-v1` in `GET /v1/host`. Host owners only.
 `GET /v1/host/storage` (usage from the last background measurement) and
 `POST /v1/host/storage/measure` are unchanged. The old
-`POST /v1/host/storage/cleanup` dry run and live run stay until older
-launchers are retired; its live run measured again and cleaned whatever was
-there then. v1 applies the plan that was reviewed.
+`POST /v1/host/storage/cleanup` is retired (`410 legacy_endpoint_removed`): its live run
+measured again and cleaned whatever was there then, while v1 applies the plan
+that was reviewed.
 
 ### POST /v1/host/storage/plans
 
@@ -1488,7 +1487,7 @@ before the reply. Audited as `storage.cleanup` before it runs.
 The Host advertises `server-create-v1` in `GET /v1/host` when it can import
 folders, and `catalogue-v1` when it can also create servers. The old
 `/v1/host/creates/*`, `/v1/host/imports/*`, `/v1/host/folders/{roots,resolve,list,check}`
-and `/v1/host/catalogue/*` routes stay until older launchers are retired.
+and `/v1/host/catalogue/*` routes are retired (`410 legacy_endpoint_removed`).
 Errors are problem details. The EULA is never part of a create request: it
 is accepted, or not, when the reviewed operation is applied.
 
@@ -1683,8 +1682,8 @@ The Host advertises `host-events-v1`. One Server-Sent Events stream per Host
 session carries small change facts so a launcher can keep its snapshot (card
 list, workspace summary, operations) fresh without polling. It replaces the
 `/v1/host/realtime` stub (now `410 legacy_endpoint_removed`). The older
-`GET /v1/host/update/events` stays until old routes retire; its notices also
-arrive here as `host.update`. Console, file-follow and metrics samples stay on
+`GET /v1/host/update/events` is retired (`410 legacy_endpoint_removed`); its
+notices arrive here as `host.update`. Console, file-follow and metrics samples stay on
 their per-server streams.
 
 Request: `GET /v1/events` with a Host session bearer, no query and no body,
@@ -1755,6 +1754,6 @@ dropped instead of buffered. A Host shutdown ends every stream.
 | old | v1 |
 |---|---|
 | `GET /v1/host/realtime` (501) | `GET /v1/events` |
-| `GET /v1/host/update/events` | `host.update` on `GET /v1/events` (old path kept until step 6) |
+| `GET /v1/host/update/events` | `host.update` on `GET /v1/events` (old path retired: `410 legacy_endpoint_removed`) |
 | polling `GET /v1/servers` and `GET /v1/servers/{id}` for status | `server.state`, with polling as the fallback |
 | per-server `resources.changed` notices | `resource.changed` |
