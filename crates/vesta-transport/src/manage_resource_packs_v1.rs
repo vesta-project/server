@@ -303,6 +303,18 @@ impl Call<'_> {
             Ok(status) => status.draft,
             Err(e) => return hosting_error(e),
         };
+        let staged_uploads = match fields.get("layers") {
+            Some(layers) => match self.layers_still_staged(layers) {
+                Ok(staged) => staged,
+                Err(reply) => return reply,
+            },
+            None => false,
+        };
+        // Stale revision with an unused upload must not consume it. A replay
+        // after a successful save finds uploads already finished and continues.
+        if current.revision != expected && staged_uploads {
+            return error(StatusCode::PRECONDITION_FAILED, "precondition_failed");
+        }
         // Merge onto the draft as it is now. A retried request merges onto
         // its own result, so it names the same settings and replays.
         let mut settings = match current
@@ -315,6 +327,24 @@ impl Call<'_> {
             Ok(_) => serde_json::Map::new(),
             Err(_) => return invalid(),
         };
+        // Validate the combined document before finishing any staged upload.
+        if staged_uploads {
+            let mut trial = settings.clone();
+            for (name, member) in &fields {
+                let member = if name == "layers" {
+                    match self.layers_placeholders(member.clone()) {
+                        Ok(layers) => layers,
+                        Err(reply) => return reply,
+                    }
+                } else {
+                    snake(member.clone())
+                };
+                trial.insert(snake_key(name), member);
+            }
+            if serde_json::from_value::<hosting::Settings>(Value::Object(trial)).is_err() {
+                return invalid();
+            }
+        }
         for (name, member) in fields {
             let member = if name == "layers" {
                 match self.layers(member) {
@@ -352,9 +382,36 @@ impl Call<'_> {
             Err(e) => hosting_error(e),
         }
     }
+    /// True when a layers patch still names a staged upload that finish would consume.
+    fn layers_still_staged(&self, layers: &Value) -> Result<bool, Reply> {
+        let Value::Array(layers) = layers else {
+            return Err(invalid());
+        };
+        for layer in layers {
+            let layer = snake(layer.clone());
+            let Some(source) = layer.get("source").and_then(Value::as_object) else {
+                return Err(invalid());
+            };
+            if let Some(id) = source.get("upload_id").and_then(Value::as_str) {
+                match status_of(self.host, self.subject, id) {
+                    Ok(_) => return Ok(true),
+                    Err(reply) if reply.status() == StatusCode::NOT_FOUND => {}
+                    Err(reply) => return Err(reply),
+                }
+            }
+        }
+        Ok(false)
+    }
+    /// Shape-check layers without finishing uploads (placeholder SHA-256).
+    fn layers_placeholders(&self, layers: Value) -> Result<Value, Reply> {
+        self.layers_map(layers, false)
+    }
     /// v1 layers to the domain's: a `{type:"upload", uploadId}` source takes
     /// a complete `resourcePack` upload and names its bytes by SHA-256.
     fn layers(&self, layers: Value) -> Result<Value, Reply> {
+        self.layers_map(layers, true)
+    }
+    fn layers_map(&self, layers: Value, finish: bool) -> Result<Value, Reply> {
         let Value::Array(layers) = layers else {
             return Err(invalid());
         };
@@ -372,7 +429,11 @@ impl Call<'_> {
                 {
                     return Err(invalid());
                 }
-                let sha = finish_upload(self.host, self.subject, id)?;
+                let sha = if finish {
+                    finish_upload(self.host, self.subject, id)?
+                } else {
+                    "0".repeat(64)
+                };
                 source.insert("sha256".into(), json!(sha));
             }
             out.push(layer);

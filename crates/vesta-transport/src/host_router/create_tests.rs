@@ -4822,6 +4822,107 @@ fn v1_resource_packs_beside_the_public_download() {
     assert_eq!(format!("{:x}", Sha256::digest(&again)), release_sha);
 }
 
+/// A stale or invalid resource-pack draft PATCH must not consume a staged upload.
+#[test]
+fn v1_resource_pack_draft_refuses_before_consuming_upload() {
+    use sha2::{Digest, Sha256};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("RpStale", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "rp-stale-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+
+    let root = format!("/v1/servers/{server}");
+    let draft_path = format!("{root}/resource-packs/draft");
+    let uploads = format!("{root}/uploads");
+    let send = |method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {}\r\n{headers}", host.owner),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return (status, value);
+        }
+    };
+    let if_match = |tag: &str| format!("If-Match: \"{tag}\"\r\n");
+
+    let (status, draft) = send("GET", &draft_path, "", b"");
+    assert_eq!(status, 200, "{draft}");
+    let r0 = draft["revision"].as_str().unwrap().to_owned();
+
+    let archive = resource_pack_zip();
+    let sha = format!("{:x}", Sha256::digest(&archive));
+    let begin = json!({"purpose":"resourcePack","size":archive.len(),"sha256":sha}).to_string();
+    let (status, upload) = send(
+        "POST",
+        &uploads,
+        "Idempotency-Key: rp-stale-upload-0001\r\n",
+        begin.as_bytes(),
+    );
+    assert_eq!(status, 201, "{upload}");
+    let upload_id = upload["uploadId"].as_str().unwrap().to_owned();
+    let staged = format!("{uploads}/{upload_id}");
+    let range = format!(
+        "Content-Range: bytes 0-{}/{}\r\n",
+        archive.len() - 1,
+        archive.len()
+    );
+    let (status, progress) = send("PUT", &staged, &range, &archive);
+    assert_eq!(status, 200, "{progress}");
+
+    let settings = json!({
+        "publicOrigin": "https://packs.example.invalid",
+        "minecraftVersion": "26.1",
+        "format": {"major": 46, "minor": 0},
+        "description": "Stale",
+        "required": false,
+        "prompt": "",
+        "layers": [{"id": "base", "source": {"type": "upload", "uploadId": upload_id}}],
+    })
+    .to_string();
+    let (status, problem) = send("PATCH", &draft_path, &if_match("99"), settings.as_bytes());
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (412, Some("precondition_failed")),
+        "{problem}"
+    );
+    let (status, still) = send("GET", &staged, "", b"");
+    assert_eq!(status, 200, "{still}");
+    assert_eq!(still["received"], archive.len());
+
+    let invalid = json!({
+        "publicOrigin": "https://packs.example.invalid",
+        "minecraftVersion": "26.1",
+        "format": {"major": -1, "minor": 0},
+        "description": "Bad",
+        "required": false,
+        "prompt": "",
+        "layers": [{"id": "base", "source": {"type": "upload", "uploadId": upload_id}}],
+    })
+    .to_string();
+    let (status, problem) = send("PATCH", &draft_path, &if_match(&r0), invalid.as_bytes());
+    assert_eq!(status, 400, "{problem}");
+    let (status, still) = send("GET", &staged, "", b"");
+    assert_eq!(status, 200, "{still}");
+    assert_eq!(still["uploadId"], upload_id);
+}
+
 /// The first file named `name` under `dir`.
 fn walk_for(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
