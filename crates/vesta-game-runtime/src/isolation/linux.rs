@@ -3,7 +3,7 @@
 
 use super::{RuntimeError, overlaps};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs, io,
     os::unix::{ffi::OsStringExt, fs::MetadataExt, process::CommandExt},
@@ -107,34 +107,74 @@ pub(super) fn validate_roots(
     // Directory binds are recursive. Reject nested mounts and binds of host
     // subtrees that lexically disjoint paths could otherwise bring into view.
     let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|_| UNAVAILABLE)?;
+    validate_mounts(&mounts, game, runtimes, system)?;
+    validate_tree(game, None).map_err(|_| UNAVAILABLE)?;
+    for runtime in runtimes {
+        validate_tree(runtime, Some(0)).map_err(|_| UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
+fn validate_mounts(
+    mountinfo: &str,
+    game: &Path,
+    runtimes: &[PathBuf],
+    system: &[PathBuf],
+) -> Result<(), RuntimeError> {
+    struct Mount<'a> {
+        parent: &'a str,
+        device: &'a str,
+        root: PathBuf,
+        target: PathBuf,
+    }
+
     let mut filesystems = HashSet::new();
     let mut repeated_roots = HashSet::new();
-    for line in mounts.lines() {
-        let mut fields = line.split_ascii_whitespace().skip(2);
+    let mut mounts = HashMap::new();
+    for line in mountinfo.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let id = fields.next().ok_or(UNAVAILABLE)?;
+        let parent = fields.next().ok_or(UNAVAILABLE)?;
         let device = fields.next().ok_or(UNAVAILABLE)?;
-        let root = fields.next().ok_or(UNAVAILABLE)?;
-        if root == "/" && !filesystems.insert(device) {
+        let root = mount_path(fields.next().ok_or(UNAVAILABLE)?).ok_or(UNAVAILABLE)?;
+        let target = mount_path(fields.next().ok_or(UNAVAILABLE)?).ok_or(UNAVAILABLE)?;
+        if root == Path::new("/") && !filesystems.insert(device) {
             repeated_roots.insert(device);
         }
+        mounts.insert(
+            id,
+            Mount {
+                parent,
+                device,
+                root,
+                target,
+            },
+        );
     }
-    for line in mounts.lines() {
-        let mut fields = line.split_ascii_whitespace().skip(2);
-        let device = fields.next().ok_or(UNAVAILABLE)?;
-        let root = fields.next().ok_or(UNAVAILABLE)?;
-        let mount = mount_path(fields.next().ok_or(UNAVAILABLE)?).ok_or(UNAVAILABLE)?;
-        let alias = root != "/" || repeated_roots.contains(device);
-        if application_paths()
-            .any(|path| mount.starts_with(path) || (alias && path.starts_with(&mount)))
+    for mount in mounts.values() {
+        let target = &mount.target;
+        let alias = mount.root != Path::new("/") || repeated_roots.contains(mount.device);
+        // ReadWritePaths can bind a service's data ancestor to itself. Its source
+        // must be exactly the path that was visible through the parent mount.
+        let game_ancestor_alias = alias
+            && game.starts_with(target)
+            && !mounts.get(mount.parent).is_some_and(|parent| {
+                mount.device == parent.device
+                    && target.strip_prefix(&parent.target).is_ok_and(|suffix| {
+                        !suffix.as_os_str().is_empty() && mount.root == parent.root.join(suffix)
+                    })
+            });
+        if target.starts_with(game)
+            || game_ancestor_alias
+            || runtimes
+                .iter()
+                .any(|path| target.starts_with(path) || (alias && path.starts_with(target)))
             || system.iter().any(|path| {
-                (mount != *path && mount.starts_with(path)) || (alias && path.starts_with(&mount))
+                (target != path && target.starts_with(path)) || (alias && path.starts_with(target))
             })
         {
             return Err(UNAVAILABLE);
         }
-    }
-    validate_tree(game, None).map_err(|_| UNAVAILABLE)?;
-    for runtime in runtimes {
-        validate_tree(runtime, Some(0)).map_err(|_| UNAVAILABLE)?;
     }
     Ok(())
 }
@@ -246,5 +286,38 @@ pub(super) fn close_ambient_descriptors(command: &mut Command) {
                 Err(io::Error::last_os_error())
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systemd_same_path_binds_are_allowed_only_above_the_game() {
+        let mountinfo = "543 220 8:32 / / ro - ext4 /dev/sdc rw\n\
+            655 543 8:32 /home /home rw - ext4 /dev/sdc rw\n\
+            656 655 8:32 /home/service/data /home/service/data rw - ext4 /dev/sdc rw\n";
+        let game = Path::new("/home/service/data/servers/fixture/game");
+        assert!(validate_mounts(mountinfo, game, &[], &[]).is_ok());
+
+        let wrong_source = mountinfo.replace(
+            "/home/service/data /home/service/data",
+            "/home/other/data /home/service/data",
+        );
+        assert!(validate_mounts(&wrong_source, game, &[], &[]).is_err());
+        let wrong_device = mountinfo.replace("656 655 8:32", "656 655 8:33");
+        assert!(validate_mounts(&wrong_device, game, &[], &[]).is_err());
+
+        for path in [game.to_path_buf(), game.join("world")] {
+            let nested = format!(
+                "{mountinfo}657 656 8:32 {0} {0} rw - ext4 /dev/sdc rw\n",
+                path.display()
+            );
+            assert!(validate_mounts(&nested, game, &[], &[]).is_err());
+        }
+        let runtime = PathBuf::from("/home/service/data/jdk");
+        assert!(validate_mounts(mountinfo, game, std::slice::from_ref(&runtime), &[]).is_err());
+        assert!(validate_mounts(mountinfo, game, &[], &[runtime]).is_err());
     }
 }
