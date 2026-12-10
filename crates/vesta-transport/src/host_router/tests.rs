@@ -1501,6 +1501,11 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
         ),
         ("POST", format!("/v1/servers/{server}/pack/artifact"), 405),
         ("GET", format!("/v1/servers/{server}/appearance"), 401),
+        (
+            "GET",
+            format!("/v1/servers/{}/pack/artifact", Uuid::new_v4()),
+            401,
+        ),
     ] {
         assert_eq!(
             wire.request(method, &path, Value::Null, Some(&ticket_auth))

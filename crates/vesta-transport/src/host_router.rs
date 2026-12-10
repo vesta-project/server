@@ -1176,15 +1176,22 @@ impl Application {
         };
         // A pack ticket stands in for its session only on the artifact download
         // it was issued for. Elsewhere it is not a credential.
+        // A ticket used on another server's path is refused without being spent.
         let ticket = if route.ticket && method == Method::GET {
-            self.tickets.lock().unwrap().remove(raw_token)
+            let mut tickets = self.tickets.lock().unwrap();
+            match tickets.get(raw_token) {
+                Some((_, server, _, _)) if !path.starts_with(&format!("/v1/servers/{server}/")) => {
+                    return failure(StatusCode::UNAUTHORIZED, "invalid_session");
+                }
+                Some(_) => tickets.remove(raw_token),
+                None => None,
+            }
         } else {
             None
         };
-        let resolved = if let Some((session, server, generation, until)) = ticket {
+        let resolved = if let Some((session, _, generation, until)) = ticket {
             if until <= std::time::Instant::now()
                 || state.snapshot().map(|s| s.auth_generation).ok() != Some(generation)
-                || !path.starts_with(&format!("/v1/servers/{server}/"))
             {
                 return failure(StatusCode::UNAUTHORIZED, "invalid_session");
             }
