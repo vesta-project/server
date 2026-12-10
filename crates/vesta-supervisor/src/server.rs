@@ -654,6 +654,17 @@ fn admit(core: &Core) -> std::result::Result<(), Reply> {
     Ok(())
 }
 
+/// One directory, whatever form each path takes. A running launch can hold
+/// the Windows verbatim form (`\\?\V:\...`) while a new launch document
+/// names `V:\...`; comparing the paths as written refused every replacement.
+fn same_directory(left: &std::path::Path, right: &std::path::Path) -> bool {
+    left == right
+        || matches!(
+            (std::fs::canonicalize(left), std::fs::canonicalize(right)),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
 fn execute(core: &Shared, op: Op) -> Reply {
     let result = match op {
         Op::Hello | Op::Status => {
@@ -703,7 +714,10 @@ fn execute(core: &Shared, op: Op) -> Reply {
                             std::path::Path::new(&core.state),
                         )
                         .map_err(|_| "supervisor_launch_invalid")?;
-                    if configuration.working_directory() != core.launch.working_directory() {
+                    if !same_directory(
+                        configuration.working_directory(),
+                        core.launch.working_directory(),
+                    ) {
                         return Err("supervisor_launch_invalid");
                     }
                     let replacement = configuration
@@ -1667,6 +1681,24 @@ mod endpoint {
 }
 
 use endpoint::Listener;
+
+#[cfg(test)]
+mod directory_tests {
+    #[test]
+    fn a_launch_directory_matches_whatever_form_names_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        // On Windows this is the verbatim `\\?\` form.
+        let canonical = std::fs::canonicalize(&game).unwrap();
+        assert!(super::same_directory(&game, &canonical));
+        assert!(super::same_directory(&other.join("..").join("game"), &game));
+        assert!(!super::same_directory(&game, &other));
+        assert!(!super::same_directory(&game, &temp.path().join("missing")));
+    }
+}
 
 #[cfg(test)]
 mod lease_tests {

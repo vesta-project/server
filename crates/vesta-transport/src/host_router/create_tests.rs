@@ -3645,21 +3645,17 @@ fn v1_software_plans_apply_once_with_their_digest() {
         assert!(std::time::Instant::now() < until, "{value}");
         std::thread::sleep(Duration::from_millis(250));
     };
-    // This harness's test supervisor refuses to replace a launch, so the
-    // switch stops part-way: the server needs a rollback, and the operation
-    // says so. (`vesta-control` software tests cover a switch that succeeds.)
-    assert_eq!(done["state"], "recovery_required", "{done}");
-    assert_eq!(done["recovery"]["choices"], json!(["rollback"]));
+    // The supervised switch replaces the stopped launch and finishes.
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["recovery"], Value::Null, "{done}");
     assert_eq!(done["kind"], "software.customJar");
     assert_eq!(
         done["actor"]["principalId"].as_str().map(str::len),
         Some(36)
     );
-    let (status, problem, _) = send(&host.owner, "POST", &format!("{operation}/cancel"), "", b"");
-    assert_eq!(
-        (status, &problem["code"]),
-        (409, &json!("operation_not_cancellable"))
-    );
+    // A finished operation has nothing left to stop: cancel answers its state.
+    let (status, cancelled, _) = send(&host.owner, "POST", &format!("{operation}/cancel"), "", b"");
+    assert_eq!((status, &cancelled["state"]), (200, &json!("succeeded")));
     let (status, problem, _) = send(
         &host.owner,
         "POST",
@@ -3671,7 +3667,7 @@ fn v1_software_plans_apply_once_with_their_digest() {
         (status, &problem["code"]),
         (409, &json!("operation_not_recoverable"))
     );
-    // A plan made before that is stale; only a rollback can be planned now.
+    // A plan made before the switch is stale.
     let second_apply = format!("{plans}/{}/apply", second["planId"].as_str().unwrap());
     let (status, problem, _) = send(
         &host.owner,
@@ -3681,29 +3677,20 @@ fn v1_software_plans_apply_once_with_their_digest() {
         b"",
     );
     assert_eq!((status, &problem["code"]), (412, &json!("plan_stale")));
-    let (status, problem, _) = send(&host.owner, "POST", &plans, "", body);
-    assert_eq!(
-        (status, &problem["code"]),
-        (409, &json!("software_recovery_required"))
-    );
     let (status, view, _) = send(&host.owner, "GET", &base, "", b"");
     assert_eq!(status, 200);
+    // The switch is recorded; no recovery is pending. (This fixture keeps no
+    // restorable copy of the previous software, so no rollback is offered.)
     assert_eq!(
-        (&view["recoveryRequired"], &view["rollbackAvailable"]),
-        (&json!(true), &json!(true)),
+        (&view["recoveryRequired"], &view["previous"]["software"]),
+        (&json!(false), &json!("vanilla")),
         "{view}"
-    );
-    let (status, rollback, _) = send(&host.owner, "POST", &plans, "", br#"{"change":"rollback"}"#);
-    assert_eq!(status, 201, "{rollback}");
-    assert_eq!(
-        rollback["changes"]["to"]["software"], "vanilla",
-        "{rollback}"
     );
 
     // The operation is in the server's operations collection.
     for query in [
         "kind=software",
-        "kind=software.customJar&state=active&actor=me",
+        "kind=software.customJar&state=finished&actor=me",
     ] {
         let (status, list, _) = send(
             &host.owner,
@@ -3722,7 +3709,7 @@ fn v1_software_plans_apply_once_with_their_digest() {
             "{query}: {list}"
         );
     }
-    for query in ["kind=software.rollback", "kind=software&state=finished"] {
+    for query in ["kind=software.rollback", "kind=software&state=active"] {
         let (status, list, _) = send(
             &host.owner,
             "GET",
