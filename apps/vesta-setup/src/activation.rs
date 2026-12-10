@@ -140,7 +140,7 @@ impl ActivationHost for NativeHost<'_> {
                 return Err("update_probe_target_refused".into());
             }
             let receipt = engine::read_receipt(&self.root)?;
-            let response = host::pinned_local_json(&receipt, address, "/api/v3/update-health")?;
+            let response = host::pinned_local_json(&receipt, address, "/v1/setup/update-health")?;
             if response["nonce"] != nonce || response["protocol"] != ACTIVATION_PROTOCOL {
                 return Err("update_probe_response_invalid".into());
             }
@@ -193,8 +193,15 @@ fn now() -> Result<i64> {
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .ok_or("update_clock_invalid".into())
 }
-/// Stable host handoff; active bytes are never overwritten. Only the exact
-/// child's protected readiness plus its real pinned endpoint commits selection.
+/// RETIRED first-server runner. A registered first-server installation used to be
+/// started here as the selected payload's `vesta-agent serve`, proven through the
+/// consumer readiness record and rolled back with `recover_activation`. Installer
+/// first-run is now the machine Host (`vesta-agent host`), which has no first-server
+/// consumer, and setup no longer starts the per-server `serve` listener. Host trial
+/// handoff belongs to `vesta-updater`'s release layout, not this installation layout.
+/// Unregistered installations (every Host first-run) return `None`; a registered
+/// first-server installation fails closed instead of running under the wrong runtime.
+/// `delegate_host` keeps the exact-prior rollback for payload selection.
 pub(crate) fn run_registered(
     root: &Path,
     lease: &host::HostLease,
@@ -209,127 +216,9 @@ pub(crate) fn run_registered(
     if !store.registered_for(&receipt.installation_id)? {
         return Ok(None);
     }
-    let mut native = NativeHost::open(root, lease)?;
-    let expected = native.observe()?;
-    let consumer = native.stopped.consumer().clone();
-    let (intent, mut payload) = store.payload_for_start(&mut native, now()?)?;
-    let config = HostConfiguration::load_file(&root.join("host.toml"), root)
-        .map_err(|_| "update_host_configuration_invalid")?;
-    let vesta_control::config::ListenerDescription::Tls(listener) = config.listener() else {
-        return Err("update_readiness_tls_unproven".into());
-    };
-    let address = SocketAddr::from((listener.bind(), listener.port()));
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let manifest = payload.manifest_sha256().to_owned();
-    let mut command = payload.command(if cfg!(windows) {
-        "vesta-agent.exe"
-    } else {
-        "vesta-agent"
-    })?;
-    command
-        .arg("serve")
-        .arg(root.join("host.toml"))
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env("VESTA_UPDATE_READINESS_NONCE", &nonce)
-        .env("VESTA_UPDATE_MANIFEST_SHA256", &manifest)
-        .env("VESTA_INSTALLATION_ROOT", root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    drop(native); // The child takes these same consumer/runtime leases.
-    ensure_host_running(shutdown)?;
-    let mut child = command.spawn().map_err(|_| "update_agent_start_failed")?;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let startup = (|| {
-        loop {
-            ensure_host_running(shutdown)?;
-            if child
-                .try_wait()
-                .map_err(|_| "update_agent_wait_failed")?
-                .is_some()
-            {
-                return Err("update_agent_failed_before_readiness".to_owned());
-            }
-            if let Ok(Some(ready)) = consumer.read_readiness(&nonce) {
-                if ready.pid != child.id()
-                    || ready.manifest_sha256 != manifest
-                    || ready.tls_sha256 != expected.tls_sha256
-                {
-                    return Err("update_agent_readiness_mismatch".into());
-                }
-                let observed = scope(root, ready.observation)?;
-                if observed != expected {
-                    return Err("update_agent_readiness_mismatch".into());
-                }
-                let reply = host::pinned_local_json(&receipt, address, "/api/v3/status")?;
-                if reply["server_id"] != expected.server_id || reply["api_version"] != "3" {
-                    return Err("update_agent_endpoint_mismatch".into());
-                }
-                if child
-                    .try_wait()
-                    .map_err(|_| "update_agent_wait_failed")?
-                    .is_some()
-                {
-                    return Err("update_agent_failed_before_readiness".into());
-                }
-                if let Some(id) = &intent {
-                    store.confirm_started(
-                        id,
-                        &mut payload,
-                        &Health {
-                            manifest_sha256: manifest.clone(),
-                            scope: observed,
-                        },
-                    )?;
-                }
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("update_agent_readiness_unproven".into());
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    })();
-    if shutdown.current_request().is_some() {
-        let exit = wait_owned_child(&mut child, shutdown);
-        return if exit.success() {
-            Ok(Some(()))
-        } else {
-            Err("update_agent_shutdown_unclean".into())
-        };
-    }
-    if let Err(error) = startup {
-        // Never kill a service/game or select a fallback while stop is unknown.
-        // A live child keeps its consumer lease and unclean-session witness.
-        if child
-            .try_wait()
-            .map_err(|_| "update_agent_wait_failed")?
-            .is_some()
-            && let Some(id) = &intent
-        {
-            let mut stopped = NativeHost::open(root, lease)?;
-            ensure_host_running(shutdown)?;
-            store.recover_activation(id, &mut stopped, now()?)?;
-            drop(stopped);
-            drop(payload);
-            ensure_host_running(shutdown)?;
-            return run_registered(root, lease, shutdown); // Recovered intents are no longer selected.
-        }
-        return Err(error);
-    }
-    let exit = wait_owned_child(&mut child, shutdown);
-    if exit.success() {
-        Ok(Some(()))
-    } else {
-        Err("update_agent_exited_after_readiness".into())
-    }
+    let _ = lease;
+    Err("update_first_server_runner_retired".into())
 }
-
 /// Child command invoked only by the native signed-payload runner. Its ephemeral
 /// loopback endpoint exposes fixed nonsecret identity observations and no writes.
 pub(crate) fn probe(root: &Path, manifest: &str, nonce: &str) -> Result<()> {

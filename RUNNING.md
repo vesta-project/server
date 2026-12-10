@@ -24,10 +24,10 @@ and stage later releases without activating them.
 
 `vesta` and `vesta-agent` currently compile the same command implementation under
 two executable names. A management invocation is a short-lived local client (or
-the interactive `manage` terminal). An invocation of `agent serve <host.toml>` is
-the long-running agent for that server: launcher HTTPS, authentication, state,
-tasks, console streaming, sleep and other management logic live there. Exiting a
-management terminal does not stop the agent.
+the interactive `manage` terminal). The long-running process is `vesta-agent host`
+(Host listener, authentication, state, tasks, console streaming, sleep and other
+management logic). Per-server `agent serve <host.toml>` is retired. Exiting a
+management terminal does not stop the Host.
 
 Minecraft always runs in its own Java process. In the default `in-process`
 supervision mode, the agent owns the Java process and its stdin/stdout handling;

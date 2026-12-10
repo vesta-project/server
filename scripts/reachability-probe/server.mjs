@@ -45,6 +45,7 @@ export function createProbeServer({ key, cert, check = productionCheck }) {
 }
 
 export async function productionCheck({ peerAddress, port, installation_id, tls_sha256 }, connect = tls.connect) {
+  // Host discovery must name the same Host as installation_id (UUID without dashes).
   if (!Number.isInteger(port) || port < 1 || port > 65535 ||
       typeof installation_id !== 'string' || !/^[0-9a-f]{32}$/.test(installation_id) ||
       typeof tls_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(tls_sha256)) return false;
@@ -81,7 +82,7 @@ export async function productionCheck({ peerAddress, port, installation_id, tls_
           return;
         }
         const host = target.includes(':') ? `[${target}]` : target;
-        socket.write(`GET /api/v3/setup HTTP/1.1\r\nHost: ${host}:${port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n`);
+        socket.write(`GET /v1/host/discovery HTTP/1.1\r\nHost: ${host}:${port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n`);
       } catch {
         finish(false);
       }
@@ -102,8 +103,14 @@ export async function productionCheck({ peerAddress, port, installation_id, tls_
       }
       try {
         const body = JSON.parse(result.body.toString('utf8'));
+        const hostId = typeof body.hostId === 'string'
+          ? body.hostId.replace(/-/g, '').toLowerCase()
+          : '';
         finish(result.status === 200 && body && typeof body === 'object' &&
-          body.installation_id === installation_id && body.status === 'awaiting_app_onboarding');
+          body.protocol === 'host-v1' &&
+          typeof body.fingerprint === 'string' &&
+          body.fingerprint.toLowerCase() === tls_sha256 &&
+          hostId === installation_id);
       } catch {
         finish(false);
       }

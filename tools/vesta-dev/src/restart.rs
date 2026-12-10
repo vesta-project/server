@@ -1,4 +1,10 @@
 //! Local development restart only. Never kills processes or clears recovery evidence.
+//! Live entry points fail fast: per-server `agent serve` is retired. Legacy
+//! helpers stay for a Host-based follow-up and are allowed dead outside tests.
+#![allow(
+    dead_code,
+    reason = "legacy per-server restart body retained until Host-based vesta-dev"
+)]
 use super::executable;
 use fs2::FileExt;
 use serde_json::Value;
@@ -18,6 +24,8 @@ type AgentChild = super::detached::Process;
 #[cfg(not(windows))]
 type AgentChild = Child;
 const WAIT: Duration = Duration::from_secs(90);
+const PER_SERVER_DEV_AGENT_RETIRED: &str =
+    "per-server dev agents are retired (`agent serve`); use `vesta-agent host` instead";
 #[cfg(test)]
 mod live_tests;
 
@@ -243,41 +251,8 @@ fn quiescent(source: &Path, config: &HostConfiguration) -> Result<bool> {
 }
 
 fn spawn(agent: &Agent, source: &Path, local_only: bool, logs: &Path) -> Result<AgentChild> {
-    let directory = StateDirectory::new(logs, None).map_err(|_| "invalid restart log directory")?;
-    directory
-        .prepare()
-        .map_err(|_| "cannot prepare private restart logs")?;
-    let log_path = logs.join("agent.log");
-    let log = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&log_path)
-        .map_err(|_| "cannot create restart log")?;
-    directory
-        .tighten_file(&log_path)
-        .map_err(|_| "cannot protect restart log")?;
-    let mut command = agent.command();
-    command
-        .args(["agent", "serve"])
-        .arg(source)
-        .env("VESTA_AGENT_STAY_STOPPED", "1");
-    if local_only {
-        command.arg("--local-only");
-    } else {
-        command.arg("--allow-local");
-    }
-    #[cfg(windows)]
-    {
-        super::detached::spawn(&command, &log)
-            .map_err(|e| format!("cannot launch updated agent: {e}"))
-    }
-    #[cfg(not(windows))]
-    {
-        command
-            .stdout(log.try_clone().map_err(|_| "cannot open restart log")?)
-            .stderr(log);
-        spawn_independent(&mut command)
-    }
+    let _ = (agent, source, local_only, logs);
+    Err(PER_SERVER_DEV_AGENT_RETIRED.into())
 }
 
 fn spawn_independent(command: &mut Command) -> Result<Child> {
@@ -347,6 +322,18 @@ fn check_launch(command: &mut Command) -> Result<()> {
 }
 
 pub fn run(
+    bin: &Path,
+    session: &Path,
+    root: &Path,
+    target: &str,
+    selected_mode: Option<bool>,
+    default_mode: Option<bool>,
+) -> Result<()> {
+    let _ = (bin, session, root, target, selected_mode, default_mode);
+    Err(PER_SERVER_DEV_AGENT_RETIRED.into())
+}
+
+fn run_body(
     bin: &Path,
     session: &Path,
     root: &Path,
@@ -498,6 +485,11 @@ pub fn run(
 /// A just-created instance has no previous runtime/lease files to inspect.
 /// Serve itself acquires all ownership fences before opening its listener.
 pub fn start_new(bin: &Path, session: &Path, root: &Path, local_only: Option<bool>) -> Result<()> {
+    let _ = (bin, session, root, local_only);
+    Err(PER_SERVER_DEV_AGENT_RETIRED.into())
+}
+
+fn start_new_body(bin: &Path, session: &Path, root: &Path, local_only: Option<bool>) -> Result<()> {
     let record = root.join("names/dev-server.json");
     let row: Value = serde_json::from_slice(&read_document(&record)?)
         .map_err(|_| "invalid new dev-server record")?;
@@ -522,7 +514,7 @@ pub fn start_new(bin: &Path, session: &Path, root: &Path, local_only: Option<boo
     };
     // A previous first-run waiter may have lost the ready response.
     if agent.manage("status").is_ok() {
-        return run(bin, session, root, "dev-server", local_only, Some(false));
+        return run_body(bin, session, root, "dev-server", local_only, Some(false));
     }
     let checked = agent
         .command()
@@ -823,6 +815,38 @@ mod tests {
                 "example"
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn per_server_dev_agent_paths_fail_fast_and_retain_legacy_bodies() {
+        #[allow(clippy::type_complexity)]
+        {
+            let _: fn(&Path, &Path, &Path, &str, Option<bool>, Option<bool>) -> Result<()> =
+                run_body;
+            let _: fn(&Path, &Path, &Path, Option<bool>) -> Result<()> = start_new_body;
+        }
+        let root = Path::new(".");
+        assert!(
+            run(root, root, root, "dev-server", None, None)
+                .unwrap_err()
+                .contains("vesta-agent host")
+        );
+        assert!(
+            start_new(root, root, root, None)
+                .unwrap_err()
+                .contains("vesta-agent host")
+        );
+        let agent = Agent {
+            binary: root.to_owned(),
+            root: root.to_owned(),
+            id: "srv_0123456789abcdef0123456789abcdef".into(),
+            base: root.to_owned(),
+        };
+        assert!(
+            spawn(&agent, root, false, root)
+                .err()
+                .unwrap()
+                .contains("vesta-agent host")
         );
     }
 }

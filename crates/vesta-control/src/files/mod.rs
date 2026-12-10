@@ -13,9 +13,11 @@
 mod cleanup;
 pub use cleanup::CleanupFiles;
 pub(crate) mod content;
+pub use content::{ContentOperation, ContentOperationFilter, content_kind_of_path};
 pub(crate) mod copied_export;
 mod custom_jar;
 mod eula;
+pub use eula::EULA_ABSENT;
 mod ignore;
 mod local_document;
 mod offline_whitelist;
@@ -55,7 +57,9 @@ pub(crate) use native::short_alias_fixture;
 pub(crate) use pack_root::{PackNode, PackRoot};
 pub use path::{MAX_COMPONENT_BYTES, MAX_PATH_BYTES, RelativePath};
 pub(crate) use root::{plain as plain_entry, same_directory};
-pub use upload::{MAX_UPLOAD_CHUNK_BYTES, MAX_UPLOAD_FILE_BYTES, UploadId, UploadPolicy};
+pub use upload::{
+    MAX_UPLOAD_CHUNK_BYTES, MAX_UPLOAD_FILE_BYTES, UploadId, UploadPolicy, UploadStatus,
+};
 
 use crate::{
     ControlError,

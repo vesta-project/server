@@ -39,23 +39,19 @@ the agent, not Minecraft, and never accepts the Minecraft EULA.
 
 ```sh
 vesta manage my-server agent startup status
-vesta manage my-server agent startup boot
 vesta manage my-server agent startup manual
 vesta manage my-server agent start
 vesta manage my-server agent stop
 ```
 
-Linux boot startup uses a per-user systemd service and account linger, so the
-agent can run without a sign-in. Enabling boot on an existing server registers
-future startup; `agent start` starts it now. Changing to manual requires a stopped
-agent and game. Windows boot registration is currently unsupported; choose manual.
-See [managed agent startup](managed-agent-startup.md) for ownership and removal rules.
+Per-server `agent startup boot` / create `--agent-startup boot` is retired
+(points operators to `vesta-agent host`). Status and disable/cleanup of already
+installed units remain. See [managed agent startup](managed-agent-startup.md).
 
 Manual startup accepts a disabled network listener, allowing local setup before
-pairing. The equivalent direct command is
-`vesta-agent agent serve /absolute/server/host.toml --allow-local`. Unlike
-`--local-only`, `--allow-local` preserves a configured remote listener. Java paths
-such as `/usr/bin/java` are resolved through alternatives before validation.
+pairing. Per-server `vesta-agent agent serve … --allow-local` is retired; run
+`vesta-agent host` instead. Java paths such as `/usr/bin/java` are resolved
+through alternatives before validation.
 
 ## Interactive management
 
@@ -129,12 +125,13 @@ capability checks at admission, write and observation.
 ## Agent commands
 
 ```sh
-vesta agent serve /srv/vesta/servers/instances/srv_.../host.toml
+vesta-agent host
 vesta agent check-config /srv/vesta/servers/instances/srv_.../host.toml
 vesta agent status /srv/vesta/servers/instances/srv_.../host.toml
 vesta create --help
 vesta version
 ```
+# Note: per-server `vesta agent serve <host.toml>` is retired.
 
 `agent status <path>` retains the existing quiescent/offline database inspector;
 `manage <id> status` is the live observation. The scoped terminal is a client of

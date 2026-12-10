@@ -484,12 +484,15 @@ fn host_update_policy_apply_drain_cancel_and_sse_restarting_flow() {
     // Fenced mutation returns 409 host_update_preparing, while GET stays 200!
     let (s, err, _) = wire.request(
         "POST",
-        "/v1/host/storage/cleanup",
-        json!({}),
-        Some(&owner_auth),
+        "/v1/servers",
+        json!({"source":"new","name":"Fenced","minecraftVersion":"26.1","software":{"kind":"vanilla"}}),
+        Some(&format!(
+            "{owner_auth}\r\nIdempotency-Key: fenced-create-0000001"
+        )),
     );
-    assert_eq!(s, 409);
-    assert_eq!(err["error"]["code"], "host_update_preparing");
+    assert_eq!(s, 409, "{err}");
+    let code = err.pointer("/error/code").or_else(|| err.get("code"));
+    assert_eq!(code, Some(&json!("host_update_preparing")), "{err}");
 
     // Cancel lowers the fence immediately!
     let (s, cancelled, _) = wire.request(
@@ -502,11 +505,18 @@ fn host_update_policy_apply_drain_cancel_and_sse_restarting_flow() {
     assert_eq!(cancelled["phase"]["phase"], "idle");
     assert!(!barrier.is_fenced());
 
-    // 5. Open SSE stream, release inflight work, apply again -> verify `host.restarting` + cutover!
+    // 5. The per-update stream is retired; updates arrive as `host.update` on
+    // `/v1/events`. Release inflight work, apply again -> `host.restarting` + cutover!
+    let (s, gone, _) = wire.request(
+        "GET",
+        "/v1/host/update/events",
+        Value::Null,
+        Some(&owner_auth),
+    );
+    assert_eq!(s, 410);
+    assert_eq!(gone["code"], "legacy_endpoint_removed");
     let mut sse = Wire::connect(addr);
-    assert_eq!(sse.open_sse("/v1/host/update/events", &owner_auth), 200);
-    let (init_ev, _) = sse.read_sse_event();
-    assert_eq!(init_ev, "update.status");
+    assert_eq!(sse.open_sse("/v1/events", &owner_auth), 200);
 
     drop(inflight);
     let (s, _, _) = wire.request(
@@ -519,19 +529,23 @@ fn host_update_policy_apply_drain_cancel_and_sse_restarting_flow() {
 
     let mut saw_restarting = false;
     let mut saw_completed = false;
-    for _ in 0..10 {
-        let (ev, payload) = sse.read_sse_event();
-        if ev == "host.restarting" {
+    for _ in 0..40 {
+        let (ev, frame) = sse.read_sse_event();
+        if ev != "host.update" {
+            continue;
+        }
+        let payload = &frame["data"];
+        if frame["event"] == "host.restarting" {
             assert_eq!(payload["toVersion"], "0.9.9");
             saw_restarting = true;
-        } else if ev == "update.completed" {
+        } else if frame["event"] == "update.completed" {
             assert_eq!(payload["activeVersion"], "0.9.9");
             saw_completed = true;
             break;
         }
     }
-    assert!(saw_restarting, "expected host.restarting SSE event");
-    assert!(saw_completed, "expected update.completed SSE event");
+    assert!(saw_restarting, "expected host.restarting host.update event");
+    assert!(saw_completed, "expected update.completed host.update event");
     assert_eq!(backend.cutovers.lock().unwrap().len(), 1);
 }
 
@@ -582,12 +596,12 @@ fn host_update_cutover_returns_503_retry_after_and_enforces_host_updates_manage(
     // Verify `host.updates.manage` appears in capability catalog as host-scoped and delegable.
     let (s, catalog, _) = wire.request(
         "GET",
-        "/v1/host/manage/capabilities",
+        "/v1/host/roles/capabilities",
         Value::Null,
         Some(&owner_auth),
     );
     assert_eq!(s, 200);
-    let entry = catalog["data"]["capabilities"]
+    let entry = catalog["items"]
         .as_array()
         .unwrap()
         .iter()

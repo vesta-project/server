@@ -1,5 +1,7 @@
 # Removed servers
 
+> Retired: the `/v1/host/...` routes on this page answer `410 legacy_endpoint_removed`. Use `DELETE /v1/servers/{id}` and `/v1/removed-servers`; see "Removed servers" in `protocol/api/README.md`.
+
 All routes here require a current host session for a primary owner or owner.
 Error bodies use `{ "error": { "code": string, "requestId": string } }`.
 A non-owner gets `403 forbidden`. Read the role and the relevant capability

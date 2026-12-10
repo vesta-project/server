@@ -786,6 +786,49 @@ impl FileBrowser {
         Ok(removed)
     }
 
+    /// Permanently removes one trashed copy the caller may see. Needs `files.delete`
+    /// on the original path. A copy held by a pending or recovery-required change
+    /// stays, so recovery never loses its source.
+    pub fn purge_trash_entry(&self, subject: &Subject, id: &str) -> Result<()> {
+        let name = trash_name(id).map_err(|_| FileError::NotFound)?;
+        let admission = mutation_admission(self.db.directory().path())?;
+        let _guard = self.mutation_guard(&admission)?;
+        self.db
+            .read_with(|snapshot| {
+                let connection = snapshot.connection();
+                self.check_remote_trash_owner(connection, subject, id)?;
+                let entry =
+                    load_entry(connection, self.db.server_id(), id)?.ok_or(FileError::NotFound)?;
+                let policy = identity::policy_in(
+                    connection,
+                    self.db.server_id(),
+                    self.db.clock().millis(),
+                    Some(subject),
+                )?;
+                // Entries the caller cannot read are not disclosed.
+                if policy.check(Capability::FilesRead, Some(&entry.path.resource()))
+                    != identity::Decision::Allow
+                {
+                    return Err(FileError::NotFound);
+                }
+                super::authorize(&policy, Capability::FilesDelete, &entry.path.resource())?;
+                let (status, held): (String, bool) = connection.query_row(
+                    "SELECT status, EXISTS(SELECT 1 FROM file_intents WHERE status IN ('pending','recovery-required') AND json_extract(details_json,'$.trash')=file_trash.id) FROM file_trash WHERE server_id=? AND id=?",
+                    params![self.db.server_id(), id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if status == "restored" {
+                    return Err(FileError::NotFound);
+                }
+                if status != "complete" || held {
+                    return Err(FileError::RecoveryRequired(Box::new(FileError::Unavailable)));
+                }
+                Ok::<_, FileError>(())
+            })
+            .map_err(FileError::from)?;
+        self.remove_recorded_copy(id, &self.trash_dir()?, &name)
+    }
+
     /// Trusted startup reconciliation, at most 64 batches of 64 rows per queue.
     /// Never replay an effect or remove uncertain data. Audited terminal intents
     /// are retired after owned-stage cleanup; recovery-required rows stay reserved.

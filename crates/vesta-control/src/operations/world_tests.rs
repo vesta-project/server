@@ -607,3 +607,97 @@ fn fresh_world_preserves_named_world_witnesses_across_known_layout_boundaries() 
         );
     }
 }
+
+#[test]
+fn a_new_world_is_undone_by_selecting_the_kept_world_again() {
+    use crate::world::SelectWorld;
+    let h = Harness::new(false);
+    let files = files(&h);
+    let owned = h.runtime(Duration::from_secs(1));
+    let runtime = owned.runtime.network_handle();
+    // A split nether beside the world is part of it, not another world.
+    fs::create_dir(h.cwd.join("world_nether")).unwrap();
+    fs::write(h.cwd.join("world_nether/level.dat"), b"split").unwrap();
+    let created = files
+        .new_world(&runtime, &h.subject, "undo-new-world", request(&files, &h))
+        .unwrap();
+    let fresh = created["world"]["name"].as_str().unwrap().to_owned();
+    let (active, worlds) = files.worlds(&h.subject).unwrap();
+    assert_eq!(active.name, fresh);
+    let ids: Vec<_> = worlds
+        .iter()
+        .map(|w| (w.world_id.as_str(), w.active))
+        .collect();
+    assert_eq!(ids, vec![(fresh.as_str(), true), ("world", false)]);
+
+    let select = |world: &str, revision: &str, key: &str| {
+        files.select_world(
+            &runtime,
+            &h.subject,
+            key,
+            SelectWorld {
+                world_id: world.into(),
+                expected_revision: revision.into(),
+            },
+        )
+    };
+    // A stale revision, a split dimension or a folder that is not a world is refused.
+    let stale = "0".repeat(64);
+    assert!(matches!(
+        select("world", &stale, "stale-select"),
+        Err(crate::files::FileError::Conflict(_))
+    ));
+    assert!(select("world_nether", &active.revision, "split-select").is_err());
+    fs::create_dir(h.cwd.join("plugins")).unwrap();
+    assert!(select("plugins", &active.revision, "plain-folder").is_err());
+    assert!(select("../world", &active.revision, "escape-select").is_err());
+
+    // Switching the active world is the owner's, as a new world is.
+    let as_role = |role: &str| {
+        h.db.write(|c| {
+            c.execute(
+                "UPDATE role_assignments SET role_id=?1 WHERE principal_id=?2",
+                rusqlite::params![role, h.subject.principal.as_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    as_role("administrator");
+    let before = fs::read(h.cwd.join("server.properties")).unwrap();
+    assert!(matches!(
+        select("world", &active.revision, "admin-select"),
+        Err(crate::files::FileError::Control(_))
+    ));
+    assert_eq!(fs::read(h.cwd.join("server.properties")).unwrap(), before);
+    as_role("owner");
+
+    let switched = select("world", &active.revision, "undo-select").unwrap();
+    assert_eq!(switched["previous_world"], fresh.as_str());
+    let world = files.world(&h.subject).unwrap();
+    assert_eq!(world.name, "world");
+    assert_eq!(world.seed, Some(i64::MIN.to_string()));
+    assert_eq!(
+        fs::read(h.cwd.join("world/owned-chunk")).unwrap(),
+        b"preserve exactly"
+    );
+    let props = fs::read_to_string(h.cwd.join("server.properties")).unwrap();
+    assert!(props.contains("level-name=world\n"));
+    assert!(props.contains("custom-property=preserve"));
+    // The same request replays its receipt; selecting the active world is a no-op.
+    assert_eq!(
+        select("world", &active.revision, "undo-select").unwrap(),
+        switched
+    );
+    assert_eq!(
+        select("world", &world.revision, "noop-select").unwrap()["previous_world"],
+        serde_json::Value::Null
+    );
+
+    // A running game refuses the switch.
+    let start = h.submit(GameCommand::Start);
+    h.wait_state(&start, OperationState::Succeeded);
+    let before = fs::read(h.cwd.join("server.properties")).unwrap();
+    assert!(select(&fresh, &world.revision, "live-select").is_err());
+    assert_eq!(fs::read(h.cwd.join("server.properties")).unwrap(), before);
+}

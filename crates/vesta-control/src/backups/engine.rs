@@ -924,6 +924,12 @@ impl Engine {
 
     /// Apply retention to the snapshots tagged `tag`, then prune unreferenced data.
     pub fn forget(&self, tag: &str, retention: Retention) -> Result<()> {
+        self.forget_keeping(tag, retention, &[])
+    }
+
+    /// `forget`, also keeping the snapshots named in `pinned` (for example the
+    /// safety snapshots that back an unresolved restore).
+    pub fn forget_keeping(&self, tag: &str, retention: Retention, pinned: &[String]) -> Result<()> {
         if !valid_tag(tag) || retention.is_empty() {
             return Err(EngineError::Invalid);
         }
@@ -941,11 +947,32 @@ impl Engine {
                 .filter(|(_, r)| r.kept)
                 .map(|(id, _)| id),
         );
+        keep.extend(pinned.iter().cloned());
         for (id, _) in &snapshots {
             if !keep.contains(id) {
                 self.remove_snapshot(id)?;
             }
         }
+        self.prune()
+    }
+
+    /// Delete one restore point or safety snapshot now, then prune its data. A
+    /// kept point is refused (`Invalid`); its children are reparented.
+    pub fn remove_point(&self, id: &str) -> Result<()> {
+        if !valid_snapshot_id(id) {
+            return Err(EngineError::Invalid);
+        }
+        self.require_initialized()?;
+        let promoted = self.all()?.into_iter().any(|(key, r)| {
+            key == id
+                && r.tags
+                    .iter()
+                    .any(|t| t.starts_with(PROFILE_PREFIX) || t.starts_with(SAFETY_PREFIX))
+        });
+        if !promoted {
+            return Err(EngineError::Missing);
+        }
+        self.remove_snapshot(id)?;
         self.prune()
     }
 

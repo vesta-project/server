@@ -182,21 +182,20 @@ test fixture, use [the test-server script](dev-test-server.md); it requires an
 explicit EULA acknowledgment and compatible Java. `vesta create --help` describes
 the normal server creation command.
 
-If an agent is already running, the staged CLI can manage it. To run a stopped
-test agent in this session (PowerShell):
+If a Host is already running, the staged CLI can manage it. Per-server
+`vesta agent serve` is retired; start the Host instead:
 
 ```powershell
 vesta list --json
-# Substitute the srv_... installation ID from the list:
-vesta agent serve "$env:VESTA_SERVER_ROOT\instances\<srv_id>\host.toml"
+# Host entrypoint (not per-server serve):
+vesta-agent host
 ```
 
-`serve` stays in the foreground; use a second dev session for management commands.
-Ctrl+C requests its normal orderly shutdown. In `in-process` mode, stop Minecraft
-and observe it stopped before shutting down the agent. In `separate` mode, an
-agent restart can reattach to the existing supervisor and Minecraft. Replacing a
+`vesta-agent host` stays in the foreground; use a second dev session for management
+commands. Ctrl+C requests its normal orderly shutdown. In `separate` mode, a Host
+restart can reattach to the existing supervisor and Minecraft. Replacing a
 running supervisor itself requires a separate coordinated stop; rebuilding does
-not replace that process. Never force-kill an agent as a normal rebuild step.
+not replace that process. Never force-kill the Host as a normal rebuild step.
 
 ## Setup UI and installation
 

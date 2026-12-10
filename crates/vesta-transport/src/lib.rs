@@ -11,19 +11,18 @@
 //! Download tickets from `POST /api/v2/pack/ticket` cannot upgrade realtime;
 //! realtime tickets cannot authenticate a session or download an artifact.
 //!
-//! TLS rotation is explicit via [`Transport::reload_tls`]. `vesta-agent serve`
-//! invokes it every five seconds, using protected reads capped at 256 KiB per file
-//! and comparing mtime, size and SHA-256 (including content with unchanged metadata).
-//! Install a complete PEM chain and matching key at the original configured paths.
-//! Invalid replacements retain the previous identity and record a fixed error;
-//! there is no plaintext/generated-certificate fallback. Accepted connections retain
-//! their snapshot, while subsequently accepted handshakes use the replacement.
-//! Discovery returns the active leaf DER SHA-256 in the lowercase-hex HTTP header
-//! `X-Vesta-TLS-SHA256-Fingerprint`, leaving the strict JSON manifest unchanged.
-//! That header describes the current listener, even on a pre-rotation connection;
-//! it does not grant trust. Existing dependencies expose no standalone validity
-//! window accessor, so expiry/not-before and issuer-chain validation remain the
-//! client's responsibility. Reads are byte-bounded, not filesystem-time-bounded.
+//! TLS rotation is explicit via [`Transport::reload_tls`]. The Host reloads on a
+//! short interval, using protected reads capped at 256 KiB per file and comparing
+//! mtime, size and SHA-256 (including content with unchanged metadata). Install a
+//! complete PEM chain and matching key at the original configured paths. Invalid
+//! replacements retain the previous identity and record a fixed error; there is no
+//! plaintext/generated-certificate fallback. Accepted connections retain their
+//! snapshot, while subsequently accepted handshakes use the replacement. Host
+//! discovery returns the active leaf DER SHA-256. That value describes the current
+//! listener, even on a pre-rotation connection; it does not grant trust. Existing
+//! dependencies expose no standalone validity window accessor, so expiry/not-before
+//! and issuer-chain validation remain the client's responsibility. Reads are
+//! byte-bounded, not filesystem-time-bounded.
 use http::{Request, Response, StatusCode};
 use hyper::{
     body::{Body, Bytes, Frame, Incoming, SizeHint},
@@ -63,12 +62,11 @@ use vesta_control::{
 mod file_body;
 mod manage;
 mod pack_sync;
-pub mod pending;
 mod probe;
 mod public_resource_packs;
 mod realtime;
 mod routes;
-mod standalone_storage;
+mod small_listener;
 pub mod worker;
 pub use probe::LocalUpdateProbe;
 pub mod host_identity;
@@ -107,11 +105,8 @@ struct ConnectionDeadline {
     phase: Mutex<Phase>,
     changed: Notify,
 }
+#[cfg_attr(not(test), allow(dead_code))]
 const PACK_REVIEW_TIMEOUT: Duration = Duration::from_secs(3605);
-#[derive(Clone)]
-struct PackReviewBudget;
-#[derive(Clone)]
-struct PackBodyBudget;
 enum Phase {
     FirstHead {
         deadline: std::time::Instant,
@@ -134,6 +129,7 @@ enum Phase {
 impl ConnectionDeadline {
     /// Only a known management session with a complete bounded review body may
     /// extend processing. Never revive an expired request or relax head/body I/O.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn pack_review(&self) -> bool {
         if let Ok(mut phase) = self.phase.lock() {
             let now = std::time::Instant::now();
@@ -657,81 +653,6 @@ impl fmt::Debug for Transport {
     }
 }
 impl Transport {
-    pub fn start(host: NetworkHost, listener: &TlsListener) -> Result<Self, TransportError> {
-        let tls = Arc::new(tls::Material::new(listener)?);
-        let socket = std::net::TcpListener::bind((listener.bind(), listener.port()))
-            .map_err(|_| TransportError::Bind)?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|_| TransportError::Bind)?;
-        let address = socket.local_addr().map_err(|_| TransportError::Bind)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(1)
-            .enable_all()
-            .thread_name("vesta-https-worker")
-            .build()
-            .map_err(|_| TransportError::Runtime)?;
-        host.sftp().set_owner_runtime(runtime.handle().clone());
-        // Realtime policy/release reads must never occupy HTTP blocking workers.
-        // This owned runtime supplies only a separate two-thread blocking pool.
-        let realtime_runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(WORKERS)
-            .thread_name("vesta-realtime-check")
-            .build()
-            .map_err(|_| TransportError::Runtime)?;
-        // Preserve the old two-worker HTTP budget: one ordinary IO worker and
-        // one reserved for authenticated control/auth dispatch. Slow disk reads
-        // from response bodies use the ordinary runtime and cannot occupy it.
-        let control_runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .thread_name("vesta-control-dispatch")
-            .build()
-            .map_err(|_| TransportError::Runtime)?;
-        let install_runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(WORKERS)
-            .thread_name("vesta-content-install")
-            .build()
-            .map_err(|_| TransportError::Runtime)?;
-        let refresh = host
-            .start_admission_refresh()
-            .map_err(|_| TransportError::Runtime)?;
-        let (stop, stopped) = watch::channel(false);
-        let (done, complete) = mpsc::sync_channel(1);
-        let listener = listener.clone();
-        let serving_tls = tls.clone();
-        let thread = thread::Builder::new()
-            .name("vesta-https-owner".into())
-            .spawn(move || {
-                runtime.block_on(serve(
-                    socket,
-                    host,
-                    listener,
-                    serving_tls,
-                    stopped,
-                    BlockingRuntimes {
-                        realtime: realtime_runtime.handle().clone(),
-                        install: install_runtime.handle().clone(),
-                        control: control_runtime.handle().clone(),
-                    },
-                ));
-                drop(refresh);
-                drop(realtime_runtime);
-                drop(install_runtime);
-                drop(control_runtime);
-                drop(runtime);
-                let _ = done.send(());
-            })
-            .map_err(|_| TransportError::Runtime)?;
-        Ok(Self {
-            address,
-            tls,
-            stop,
-            admission: None,
-            complete,
-            thread: Some(thread),
-        })
-    }
     /// Re-read configured paths through the protected bounded reader. New accepted
     /// handshakes use the replacement; established streams retain their identity.
     /// Returns false when mtime, size and SHA-256 are unchanged. A failed reload
@@ -787,10 +708,15 @@ impl Drop for Transport {
     }
 }
 
+/// Per-server realtime upgrade state. Built by the Host for stream handoff; not
+/// a standalone HTTPS composition root.
+#[allow(
+    dead_code,
+    reason = "fields mirror the former standalone Shared shape still required by Host realtime upgrade"
+)]
 struct Shared {
     tls: Arc<tls::Material>,
     host: NetworkHost,
-    storage: standalone_storage::Storage,
     max_body: usize,
     bodies: Arc<Semaphore>,
     control_bodies: Arc<Semaphore>,
@@ -806,6 +732,15 @@ struct Shared {
     public_downloads: Arc<Semaphore>,
     realtime: realtime::Sockets,
     stop: watch::Receiver<bool>,
+}
+impl Shared {
+    async fn reap(&self, all: bool) {
+        self.realtime.reap(all).await;
+        self.realtime_jobs.reap(all).await;
+        self.jobs.reap(all).await;
+        self.control_jobs.reap(all).await;
+        self.install_jobs.reap(all).await;
+    }
 }
 struct BlockingJobs {
     permits: Arc<Semaphore>,
@@ -908,66 +843,6 @@ impl BlockingJobs {
     }
 }
 
-struct BlockingRuntimes {
-    realtime: tokio::runtime::Handle,
-    install: tokio::runtime::Handle,
-    control: tokio::runtime::Handle,
-}
-
-async fn serve(
-    socket: std::net::TcpListener,
-    host: NetworkHost,
-    config: TlsListener,
-    tls: Arc<tls::Material>,
-    stop: watch::Receiver<bool>,
-    blocking: BlockingRuntimes,
-) {
-    let Ok(listener) = TcpListener::from_std(socket) else {
-        return;
-    };
-    let downloads = Arc::new(Downloads::new(DOWNLOADS));
-    let public_downloads = downloads.global.clone();
-    let storage = standalone_storage::Storage::default();
-    let measurement = tokio::spawn(storage.clone().measure(host.clone(), stop.clone()));
-    let shared = Arc::new(Shared {
-        tls,
-        host,
-        storage,
-        max_body: config.max_request_bytes() as usize,
-        bodies: Arc::new(Semaphore::new(REQUEST_BODY_BUDGET - CONTROL_BODY_BUDGET)),
-        control_bodies: Arc::new(Semaphore::new(CONTROL_BODY_BUDGET)),
-        timeout: Duration::from_secs(config.request_timeout_seconds().into()),
-        limiter: Mutex::new(PeerRateLimiter::new(
-            RatePolicy::new(
-                config.peer_requests_per_minute(),
-                Duration::from_secs(60),
-                1024,
-                Duration::from_secs(120),
-            )
-            .expect("fixed rate policy"),
-        )),
-        session_limiter: Mutex::new(RateLimiter::new(
-            RatePolicy::new(
-                config.session_requests_per_minute(),
-                Duration::from_secs(60),
-                4096,
-                Duration::from_secs(120),
-            )
-            .expect("validated session rate policy"),
-        )),
-        downloads,
-        public_downloads,
-        realtime: realtime::Sockets::new(),
-        stop: stop.clone(),
-        jobs: BlockingJobs::with_workers(tokio::runtime::Handle::current(), 1),
-        control_jobs: BlockingJobs::with_workers(blocking.control, 1),
-        realtime_jobs: BlockingJobs::new(blocking.realtime),
-        install_jobs: BlockingJobs::new(blocking.install),
-    });
-    serve_application(listener, config, shared, stop).await;
-    let _ = measurement.await;
-}
-
 pub(crate) trait HttpApplication: Send + Sync + 'static {
     fn tls(&self) -> &Arc<tls::Material>;
     fn timeout(&self) -> Duration;
@@ -980,31 +855,6 @@ pub(crate) trait HttpApplication: Send + Sync + 'static {
         peer: SocketAddr,
     ) -> impl Future<Output = Result<Reply, Infallible>> + Send;
     fn reap(&self, all: bool) -> impl Future<Output = ()> + Send;
-}
-impl HttpApplication for Shared {
-    fn tls(&self) -> &Arc<tls::Material> {
-        &self.tls
-    }
-    fn timeout(&self) -> Duration {
-        self.timeout
-    }
-    fn active_upgrades(&self) -> usize {
-        self.realtime.active()
-    }
-    async fn dispatch(
-        self: Arc<Self>,
-        request: Request<Incoming>,
-        peer: SocketAddr,
-    ) -> Result<Reply, Infallible> {
-        handle(request, peer, self).await
-    }
-    async fn reap(&self, all: bool) {
-        self.realtime.reap(all).await;
-        self.realtime_jobs.reap(all).await;
-        self.jobs.reap(all).await;
-        self.control_jobs.reap(all).await;
-        self.install_jobs.reap(all).await;
-    }
 }
 async fn serve_application<S: HttpApplication>(
     listener: TcpListener,
@@ -1109,111 +959,6 @@ async fn serve_application<S: HttpApplication>(
     shared.reap(true).await;
 }
 
-async fn handle(
-    mut request: Request<Incoming>,
-    peer: SocketAddr,
-    state: Arc<Shared>,
-) -> Result<Reply, Infallible> {
-    let operational = manage::implemented(request.uri().path())
-        || request.uri().path() == "/api/v3/manage/session"
-            && request.method() == http::Method::GET;
-    // Unknown/expired tokens stop at an in-memory hash lookup. Only a known token
-    // incurs a bounded blocking live-identity check; route authorization still runs.
-    let reference = if let Some(token) = routes::bearer(request.headers()) {
-        let access = state.host.management().clone();
-        let token = zeroize::Zeroizing::new(token.to_owned());
-        let jobs = if routes::control_request(
-            request.method(),
-            request.uri().path(),
-            request.uri().query(),
-        ) {
-            &state.control_jobs
-        } else {
-            &state.jobs
-        };
-        jobs.reap(false).await;
-        match jobs
-            .run(move || {
-                if !access.known_session(token.as_str())? {
-                    return Ok(None);
-                }
-                access.pack_reference(Some(token.as_str())).map(Some)
-            })
-            .await
-        {
-            Ok(Ok(reference)) => reference,
-            Ok(Err(vesta_control::identity::management::ManagementError::SessionInvalid)) => None,
-            _ => {
-                return Ok(if operational {
-                    manage::error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
-                } else {
-                    error(StatusCode::SERVICE_UNAVAILABLE, "peer_capacity_unavailable")
-                });
-            }
-        }
-    } else {
-        None
-    };
-    if reference.is_some()
-        && request.method() == http::Method::POST
-        && request.uri().path().starts_with("/api/v3/manage/pack/")
-    {
-        request.extensions_mut().insert(PackBodyBudget);
-    }
-    let pack_review =
-        reference.is_some() && routes::pack_review_request(request.method(), request.uri().path());
-    if pack_review {
-        request.extensions_mut().insert(PackReviewBudget);
-    }
-    let rate = if let Some(reference) = reference {
-        state
-            .session_limiter
-            .lock()
-            .map(|mut limiter| limiter.try_acquire_key(reference))
-            .map_err(|_| ())
-    } else {
-        state
-            .limiter
-            .lock()
-            .map(|mut limiter| limiter.try_acquire(peer.ip()))
-            .map_err(|_| ())
-    };
-    if let Some(refusal) = routes::fixed_refusal(request.uri().path()) {
-        return Ok(refusal);
-    }
-    let denial = match rate {
-        Ok(AdmissionDecision::Allowed) => None,
-        Ok(AdmissionDecision::RateLimited { retry_after }) => Some(if operational {
-            with_retry_after(
-                manage::error(StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
-                retry_after,
-            )
-        } else {
-            rate_limited("peer_rate_limited", retry_after)
-        }),
-        _ => Some(if operational {
-            manage::error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
-        } else {
-            error(StatusCode::SERVICE_UNAVAILABLE, "peer_capacity_unavailable")
-        }),
-    };
-    if let Some(reply) = denial {
-        return Ok(reply);
-    }
-    let timeout = if pack_review {
-        state.timeout + PACK_REVIEW_TIMEOUT
-    } else {
-        state.timeout
-    };
-    let result = tokio::time::timeout(timeout, routes::route(request, state, peer)).await;
-    Ok(result.unwrap_or_else(|_| {
-        if operational {
-            manage::error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
-        } else {
-            error(StatusCode::REQUEST_TIMEOUT, "request_timeout")
-        }
-    }))
-}
 fn response(status: StatusCode, bytes: impl Into<Bytes>, content_type: &'static str) -> Reply {
     let bytes = bytes.into();
     Response::builder()
@@ -1238,6 +983,7 @@ fn error(status: StatusCode, code: &'static str) -> Reply {
 
 /// Delta-seconds must round up: a fractional refill interval must not tell a
 /// caller to retry before the next token. Other clients may consume that token.
+#[cfg_attr(not(test), allow(dead_code))]
 fn rate_limited(code: &'static str, retry_after: Duration) -> Reply {
     with_retry_after(error(StatusCode::TOO_MANY_REQUESTS, code), retry_after)
 }

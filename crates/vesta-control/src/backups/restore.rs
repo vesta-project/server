@@ -1,16 +1,21 @@
 //! In-place restore jobs (F27).
 //!
-//! - Two steps: `prepare_restore` records the exact request (snapshot, paths, whether a
-//!   safety snapshot is taken) and returns a one-time token, valid two minutes, that
-//!   only the same principal and device can redeem with `confirm_restore`. A wrong
-//!   token burns the request.
+//! - One step (v1): `submit` with `JobKind::RestoreInPlace` queues the exact request
+//!   with a safety snapshot, refusing at once while the game runs. Asking the user
+//!   is the launcher's job; the safety snapshot is the undo.
+//! - Two steps (older launchers): `prepare_restore` records the exact request
+//!   (snapshot, paths, whether a safety snapshot is taken) and returns a one-time
+//!   token, valid two minutes, that only the same principal and device can redeem
+//!   with `confirm_restore`. A wrong token burns the request.
 //! - Only a promoted restore point of the profile, or one of its safety snapshots, can
 //!   be restored; candidates and rejected snapshots cannot.
 //! - The game must already be stopped: the worker takes the start gate, the supervisor
 //!   hold and Vesta's file mutation lock, then requires affirmative stopped facts and,
 //!   with a supervisor, no pending crash restart. Nothing here stops or starts the game.
 //! - Unless the request explicitly skips it, a safety snapshot of the current tree is
-//!   taken first and kept (newest five per profile) so the restore can be undone.
+//!   taken first so the restore can be undone; if it fails, nothing is changed.
+//!   Retention after each in-place restore keeps the newest five per profile, every
+//!   kept one, and every one that backs a restore still needing recovery.
 //! - Ignored and protected paths are never written or removed.
 //! - Before the live tree changes, the job is durably marked as applying. If it fails
 //!   after changing anything, or the agent dies meanwhile, the job ends
@@ -50,7 +55,7 @@ pub(super) fn safety_tag(profile: &str) -> String {
     format!("{SAFETY_PREFIX}{profile}")
 }
 
-fn record(
+pub(super) fn record(
     subject: &Subject,
     action: &str,
     job: &str,
@@ -260,6 +265,25 @@ impl Backups {
     pub fn recovery_jobs(&self) -> Result<Vec<(String, Option<String>)>> {
         recovery_jobs(&self.inner.db)
     }
+
+    /// Safety snapshots that back a restore still needing recovery; they are
+    /// never pruned or deleted while it is unresolved.
+    pub fn pinned_safety_snapshots(&self) -> Result<Vec<String>> {
+        pinned_safety(&self.inner.db)
+    }
+}
+
+/// Safety snapshots taken by in-place restores that still need recovery. They
+/// are the undo for a half-applied restore, so retention and deletion keep them.
+pub(super) fn pinned_safety(db: &StateDatabase) -> Result<Vec<String>> {
+    Ok(db.read(|c| {
+        let mut s = c.prepare(
+            "SELECT safety_snapshot_id FROM backup_jobs WHERE state='recovery_required' AND safety_snapshot_id IS NOT NULL",
+        )?;
+        s.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    })?)
 }
 
 /// Interrupted in-place restores, oldest first.
@@ -496,15 +520,20 @@ impl Inner {
         }
         let kept = consistency.release();
         if safety.is_some() {
-            let _ = self.engine.forget(
-                &safety_tag(&profile.name),
-                Retention {
-                    keep_total: 0,
-                    keep_hourly: 0,
-                    keep_last: SAFETY_KEEP,
-                    ..Retention::default()
-                },
-            );
+            // Never prune a safety snapshot an unresolved restore may need to undo.
+            // Unknown pins skip this round of pruning rather than risk one.
+            if let Ok(pinned) = pinned_safety(&self.db) {
+                let _ = self.engine.forget_keeping(
+                    &safety_tag(&profile.name),
+                    Retention {
+                        keep_total: 0,
+                        keep_hourly: 0,
+                        keep_last: SAFETY_KEEP,
+                        ..Retention::default()
+                    },
+                    &pinned,
+                );
+            }
         }
         match result {
             Ok(summary) => {

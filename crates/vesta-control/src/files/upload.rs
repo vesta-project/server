@@ -90,6 +90,20 @@ impl fmt::Debug for UploadId {
     }
 }
 
+/// One staged upload as its owner sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadStatus {
+    /// The file the upload will write when it is committed.
+    pub path: RelativePath,
+    pub precondition: WritePrecondition,
+    pub size: u64,
+    pub sha256: String,
+    /// Bytes staged so far.
+    pub received: u64,
+    /// Unix milliseconds. Chunks do not extend it.
+    pub expires_at: i64,
+}
+
 struct Upload {
     path: RelativePath,
     precondition: WritePrecondition,
@@ -302,6 +316,41 @@ impl FileBrowser {
         // cleaned on reconciliation; never misreport a committed write as a retryable failure.
         let _ = directory.remove(&id.name()?);
         Ok(change)
+    }
+
+    /// The caller's own unexpired upload: its target, declared size, staged bytes
+    /// and expiry. Reading it changes nothing.
+    pub fn upload_status(&self, subject: &Subject, id: &UploadId) -> Result<UploadStatus> {
+        let (upload, expires_at) = self
+            .db
+            .read_with(|snapshot| {
+                let c = snapshot.connection();
+                let upload = self.owned_upload(c, subject, id)?;
+                let expires_at: i64 = c.query_row(
+                    "SELECT expires_at FROM file_uploads WHERE server_id=? AND id=?",
+                    params![self.db.server_id(), id.as_str()],
+                    |r| r.get(0),
+                )?;
+                Ok::<_, FileError>((upload, expires_at))
+            })
+            .map_err(FileError::from)?;
+        let received = self
+            .upload_dir()?
+            .open(&id.name()?)
+            .map_err(state_io)?
+            .ok_or(FileError::NotFound)?
+            .metadata()
+            .map_err(super::io_error)?
+            .len()
+            .min(upload.total);
+        Ok(UploadStatus {
+            path: upload.path,
+            precondition: upload.precondition,
+            size: upload.total,
+            sha256: upload.sha256,
+            received,
+            expires_at,
+        })
     }
 
     pub fn abort(&self, subject: &Subject, id: &UploadId) -> Result<()> {

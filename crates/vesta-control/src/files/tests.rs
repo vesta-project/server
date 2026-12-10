@@ -1992,3 +1992,37 @@ fn inventory_metadata_parses_the_admitted_handle_not_a_replaced_path() {
         Some("2")
     );
 }
+
+#[test]
+fn eula_answer_applies_only_over_the_revision_read() {
+    // Only ever declines: nothing here agrees to the Minecraft EULA.
+    let f = Fixture::open();
+    let (accepted, absent) = f.browser.eula_document(&f.owner).unwrap();
+    assert!(!accepted);
+    assert_eq!(absent, EULA_ABSENT);
+    let stale = "0".repeat(64);
+    assert!(matches!(
+        f.browser.set_eula_if(&f.owner, "decline-stale", false, &stale),
+        Err(FileError::Conflict(Some(ref current))) if current == EULA_ABSENT
+    ));
+    f.browser
+        .set_eula_if(&f.owner, "decline", false, &absent)
+        .unwrap();
+    let (accepted, written) = f.browser.eula_document(&f.owner).unwrap();
+    assert!(!accepted);
+    assert_eq!(written.len(), 64);
+    // Sent again, the first answer stands; a new request over the old
+    // revision is stale.
+    f.browser
+        .set_eula_if(&f.owner, "decline", false, &absent)
+        .unwrap();
+    assert!(matches!(
+        f.browser.set_eula_if(&f.owner, "decline-again", false, &absent),
+        Err(FileError::Conflict(Some(ref current))) if *current == written
+    ));
+    assert!(
+        fs::read_to_string(f.game.join("eula.txt"))
+            .unwrap()
+            .contains("eula=false")
+    );
+}

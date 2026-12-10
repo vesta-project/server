@@ -320,7 +320,7 @@ fn base(c: &Connection, server: Uuid, role: EffectiveRole) -> Result<BTreeSet<Ca
     })
 }
 
-fn effective(
+pub(super) fn effective(
     c: &Connection,
     server: Uuid,
     account: Uuid,

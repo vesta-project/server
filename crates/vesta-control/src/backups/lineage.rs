@@ -18,12 +18,83 @@ impl Backups {
             .map_err(|_| BackupError::Busy)?;
         self.inner.engine.history().map_err(engine_error)
     }
+    /// Delete one restore point or safety snapshot. Irreversible, so it needs
+    /// `backups.configure` and refuses a kept point, a safety snapshot that backs
+    /// an unresolved restore, and a point a waiting job will read.
+    pub fn delete_point(&self, subject: &Subject, id: &str) -> Result<()> {
+        if !engine::valid_snapshot_id(id) {
+            return Err(BackupError::UnknownSnapshot);
+        }
+        let inner = &self.inner;
+        let _guard = inner.repository.try_lock().map_err(|_| BackupError::Busy)?;
+        let point = inner
+            .engine
+            .history()
+            .map_err(engine_error)?
+            .points
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or(BackupError::UnknownSnapshot)?;
+        let db = &inner.db;
+        let audit = AuditLog::new(db.clone())?;
+        db.write(|c| {
+            if !allowed(c, db, subject, Capability::BackupsConfigure)? {
+                return Ok(Err(BackupError::Forbidden));
+            }
+            let pinned: i64 = c.query_row(
+                "SELECT count(*) FROM backup_jobs WHERE state='recovery_required' AND safety_snapshot_id=?",
+                [id],
+                |r| r.get(0),
+            )?;
+            if pinned > 0 {
+                return Ok(Err(BackupError::RecoveryPinned));
+            }
+            if point.kept {
+                return Ok(Err(BackupError::Kept));
+            }
+            let waiting: i64 = c.query_row(
+                "SELECT count(*) FROM backup_jobs WHERE state IN ('awaiting_confirmation','queued','running') AND json_valid(target) AND json_extract(target,'$.snapshot')=?",
+                [id],
+                |r| r.get(0),
+            )?;
+            if waiting > 0 {
+                return Ok(Err(BackupError::Busy));
+            }
+            if let Err(e) = inner.engine.remove_point(id) {
+                return Ok(Err(engine_error(e)));
+            }
+            audit.append(c, &AuditRecord::new(AuditActor::new(subject.principal.as_str().into(), subject.device.as_str().into(), "backups".into())?, "backups.point.delete".into(), id.into(), "accepted".into(), None, [])?)?;
+            Ok(Ok(()))
+        })?
+    }
     pub fn point_update(
         &self,
         subject: &Subject,
         id: &str,
         update: &engine::PointUpdate,
         key: &str,
+    ) -> Result<engine::BackupPoint> {
+        self.update_point(subject, id, update, key, None)
+    }
+
+    pub fn point_update_checked(
+        &self,
+        subject: &Subject,
+        id: &str,
+        update: &engine::PointUpdate,
+        key: &str,
+        expected: &str,
+    ) -> Result<engine::BackupPoint> {
+        self.update_point(subject, id, update, key, Some(expected))
+    }
+
+    fn update_point(
+        &self,
+        subject: &Subject,
+        id: &str,
+        update: &engine::PointUpdate,
+        key: &str,
+        expected: Option<&str>,
     ) -> Result<engine::BackupPoint> {
         if key.is_empty() || key.len() > 200 {
             return Err(BackupError::Invalid);
@@ -41,8 +112,12 @@ impl Backups {
             ))
             .map_err(|_| BackupError::Invalid)?,
         );
-        let intent_hash =
-            Sha256::digest(serde_json::to_vec(&(id, update)).map_err(|_| BackupError::Invalid)?);
+        let intent = match expected {
+            Some(expected) => serde_json::to_vec(&(id, update, expected)),
+            None => serde_json::to_vec(&(id, update)),
+        }
+        .map_err(|_| BackupError::Invalid)?;
+        let intent_hash = Sha256::digest(intent);
         let audit = AuditLog::new(db.clone())?;
         let now = db.clock().millis();
         db.write(|c| {
@@ -51,6 +126,18 @@ impl Backups {
             if let Some((hash, json)) = prior {
                 if hash != intent_hash.as_slice() { return Ok(Err(BackupError::IdempotencyConflict)); }
                 return Ok(serde_json::from_str(&json).map_err(|_| BackupError::State));
+            }
+            if let Some(expected) = expected {
+                let history = match inner.engine.history() {
+                    Ok(history) => history,
+                    Err(error) => return Ok(Err(engine_error(error))),
+                };
+                let Some(point) = history.points.into_iter().find(|point| point.id == id) else {
+                    return Ok(Err(BackupError::UnknownSnapshot));
+                };
+                if point.metadata_revision() != expected {
+                    return Ok(Err(BackupError::PointConflict));
+                }
             }
             c.execute("DELETE FROM management_permission_receipts WHERE completed_at<?", [now.saturating_sub(90 * 24 * 60 * 60 * 1000)])?;
             let count: i64 = c.query_row("SELECT count(*) FROM management_permission_receipts", [], |r| r.get(0))?;

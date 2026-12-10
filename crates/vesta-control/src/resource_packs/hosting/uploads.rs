@@ -230,6 +230,19 @@ impl Handle {
             Ok(upload)
         })
     }
+    /// The caller's upload `id`, or none when it is not (or no longer) staged.
+    pub fn upload_status(&self, actor: &Subject, id: &str) -> Result<Option<Upload>> {
+        self.authorize(actor)?;
+        match self
+            .inner
+            .db
+            .read_with(|tx| self.upload_in(tx.connection(), actor, id))
+        {
+            Ok(upload) => Ok(Some(upload)),
+            Err(vesta_state::TransactionError::Work(Error::NotFound)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
     fn upload_replay(&self, actor: &Subject, key: &str, id: &str) -> Result<Option<Upload>> {
         self.replay(actor, key, &("upload-finish", id))
     }

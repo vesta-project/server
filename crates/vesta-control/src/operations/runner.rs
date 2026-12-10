@@ -71,6 +71,15 @@ struct Observation {
     active: Option<OperationId>,
     last_error: Option<&'static str>,
 }
+#[derive(Clone, Copy)]
+struct PlayerCount {
+    generation: GenerationId,
+    online: u32,
+    max: u32,
+    observed_at_ms: i64,
+    cursor: u64,
+}
+
 struct DriverState {
     // This is the kernel's exact shared stopping flag, not a delayed mirror.
     stopping: Arc<AtomicBool>,
@@ -84,7 +93,7 @@ struct DriverState {
     players: QueryEndpoint,
     ticks: super::tick_poll::Endpoint,
     console: vesta_game_runtime::console::ConsoleCapture,
-    player_count: Mutex<Option<(GenerationId, u32, i64, u64)>>,
+    player_count: Mutex<Option<PlayerCount>>,
     metrics: tokio::sync::watch::Sender<i64>,
     offline: Mutex<OfflineDesired>,
 }
@@ -463,21 +472,33 @@ impl RuntimeHandle {
             .player_count
             .lock()
             .ok()?
-            .filter(|v| v.0 == generation)
-            .map(|v| (v.1, v.2))
+            .filter(|v| v.generation == generation)
+            .map(|v| (v.online, v.observed_at_ms))
+    }
+    pub(crate) fn last_player_max(&self, generation: Option<GenerationId>) -> Option<u32> {
+        let generation = generation?;
+        self.shared
+            .player_count
+            .lock()
+            .ok()?
+            .filter(|count| count.generation == generation)
+            .map(|count| count.max)
     }
     pub(super) fn remember_players(&self, value: &super::players::PlayerObservation) {
         if let Ok(mut count) = self.shared.player_count.lock()
             && self.shared.view.snapshot().ok().and_then(|v| v.generation)
                 == Some(value.generation())
-            && count.is_none_or(|v| v.0 != value.generation() || v.3 <= value.response_cursor())
+            && count.is_none_or(|v| {
+                v.generation != value.generation() || v.cursor <= value.response_cursor()
+            })
         {
-            *count = Some((
-                value.generation(),
-                value.list().online(),
-                value.observed_at_ms(),
-                value.response_cursor(),
-            ));
+            *count = Some(PlayerCount {
+                generation: value.generation(),
+                online: value.list().online(),
+                max: value.list().max(),
+                observed_at_ms: value.observed_at_ms(),
+                cursor: value.response_cursor(),
+            });
         }
     }
     /// Latest-only notification, not a data/authority queue. Subscribe before

@@ -2,14 +2,11 @@
 
 `vesta_setup::server_startup` controls only the managed server agent. It never starts Minecraft, accepts an EULA, or changes Minecraft autostart.
 
-New installations choosing boot startup use the existing separate game supervisor,
-with Minecraft startup explicitly set to `stay_stopped`. This lets the agent
-recover after an abrupt exit without bypassing the in-process orphan guard.
-The supervisor is another small process while the agent is active; Minecraft is
-still started only by its separate policy or an explicit command. Existing
-in-process installations must be deliberately stopped and configured for separate
-supervision before enabling boot startup. An unresolved old session is preserved,
-not automatically cleared or reclassified.
+Per-server boot registration (`--agent-startup boot` / `agent serve` units) is
+retired for new creates; use `vesta-agent host`. This module remains for status
+and cleanup of already-installed per-server units. Historical boot installs used
+separate game supervision with Minecraft `stay_stopped`. An unresolved old
+session is preserved, not automatically cleared or reclassified.
 
 API:
 
@@ -21,7 +18,7 @@ API:
 
 Linux uses the current user's systemd service manager and explicitly enables account linger with `loginctl enable-linger <uid>`. A working user manager and permission to enable linger are required. Errors do not silently substitute login startup. Uninstall leaves account-wide linger enabled because other applications may rely on it. The receipt pins the current UID and user unit directory. The entire unit must exactly match generated content; symlinked units, differing enablement links and local service drop-ins are refused. Operator changes must be reconciled manually. As with other per-user configuration, the current account is trusted; concurrent same-account edits are outside the ownership guarantee.
 
-The full ID determines `vesta-agent-srv_<32hex>.service`. ExecStart uses absolute executable and host.toml paths, systemd argument quoting, doubled percent and dollar characters, and `agent serve <host.toml> --allow-local`. WorkingDirectory is `/`. Restarts are limited to three starts per 60 seconds with a five second delay. SIGINT requests graceful agent shutdown; `KillMode=process` and `SendSIGKILL=no` prevent forced termination of the game/supervisor family.
+The full ID determines `vesta-agent-srv_<32hex>.service`. Historical units used absolute executable and host.toml paths with `agent serve <host.toml> --allow-local`; that per-server ExecStart is retired (create no longer registers boot units; use `vesta-agent host`). WorkingDirectory is `/`. Restarts are limited to three starts per 60 seconds with a five second delay. SIGINT requests graceful agent shutdown; `KillMode=process` and `SendSIGKILL=no` prevent forced termination of the game/supervisor family. Cleanup still recognizes owned legacy units for uninstall.
 
 Windows machine-boot registration currently returns an explicit unsupported error. No task, password, SYSTEM identity, or login trigger is created. Microsoft's [TaskFolder.RegisterTask documentation](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskfolder-registertask) states that creating boot-trigger tasks requires membership in Administrators. Its [task security documentation](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks) also requires batch logon rights for S4U. A future Windows implementation needs an elevated registration path with exact action, current-account limited principal, S4U, boot trigger, task path and description validation before replacement or deletion. This module deliberately does not claim that login startup satisfies machine boot.
 

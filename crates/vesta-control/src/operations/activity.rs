@@ -106,6 +106,10 @@ pub struct OperationActivity {
 }
 
 const KIND_SQL: &str = "CASE type WHEN 'game.start' THEN CASE WHEN idempotency_key LIKE 'launcher-wake:%' OR idempotency_key LIKE 'sleep-wake:%' THEN 'lifecycle.wake' ELSE 'lifecycle.start' END WHEN 'game.stop' THEN 'lifecycle.stop' WHEN 'game.sleep' THEN 'lifecycle.sleep' WHEN 'game.manual_sleep' THEN 'lifecycle.sleep' WHEN 'game.stop_sleeping' THEN 'lifecycle.stop' WHEN 'game.restart' THEN 'lifecycle.restart' WHEN 'game.force_kill' THEN 'lifecycle.kill' WHEN 'game.console' THEN 'console.command' WHEN 'players.moderate' THEN 'players.moderate' ELSE 'other' END";
+/// `active`, `finished`, or one stored operation state.
+pub fn valid_activity_state(state: &str) -> bool {
+    matches!(state, "active" | "finished") || OperationState::stored(state).is_ok()
+}
 pub fn valid_activity_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -200,18 +204,58 @@ impl Operations {
         filter_kind: Option<&str>,
         actor_me: bool,
     ) -> OperationsResult<Vec<(OperationSummary, OperationActivity)>> {
+        self.activity_list_in_state(subject, after, limit, filter_kind, None, actor_me)
+    }
+
+    /// As [`Self::activity_list`], also filtered by state before LIMIT:
+    /// `active` (not finished), `finished`, or one exact state name.
+    pub fn activity_list_in_state(
+        &self,
+        subject: &Subject,
+        after: i64,
+        limit: usize,
+        filter_kind: Option<&str>,
+        filter_state: Option<&str>,
+        actor_me: bool,
+    ) -> OperationsResult<Vec<(OperationSummary, OperationActivity)>> {
+        self.activity_page(
+            subject,
+            after,
+            false,
+            limit,
+            filter_kind,
+            filter_state,
+            actor_me,
+        )
+    }
+
+    /// As [`Self::activity_list_in_state`], newest first with `newest`: then
+    /// `after` is an exclusive upper sequence bound (0 starts at the newest).
+    #[allow(clippy::too_many_arguments)]
+    pub fn activity_page(
+        &self,
+        subject: &Subject,
+        after: i64,
+        newest: bool,
+        limit: usize,
+        filter_kind: Option<&str>,
+        filter_state: Option<&str>,
+        actor_me: bool,
+    ) -> OperationsResult<Vec<(OperationSummary, OperationActivity)>> {
         if after < 0
             || !(1..=MAX_PAGE).contains(&limit)
             || filter_kind.is_some_and(|k| !valid_activity_kind(k))
+            || filter_state.is_some_and(|s| !valid_activity_state(s))
         {
             return Err(invalid());
         }
         self.db.read_with(|snapshot| {
             let repo = Repository::new(snapshot.connection(), self.db.server_id(), self.db.clock().millis());
             let policy = self.activity_policy(&repo,subject)?;
-            let sql = format!("SELECT {} FROM operations WHERE server_id=?1 AND seq>?2 AND (?3 IS NULL OR {KIND_SQL}=?3) AND (?4=0 OR (actor_principal_id=?5 AND source<>?7)) ORDER BY seq LIMIT ?6",repository::bounded("id",64));
+            let order = if newest { "(?2=0 OR seq<?2) ORDER BY seq DESC" } else { "seq>?2 ORDER BY seq" };
+            let sql = format!("SELECT {} FROM operations WHERE server_id=?1 AND (?3 IS NULL OR {KIND_SQL}=?3) AND (?4=0 OR (actor_principal_id=?5 AND source<>?7)) AND (?8 IS NULL OR (?8='active' AND state NOT IN ('succeeded','failed','cancelled')) OR (?8='finished' AND state IN ('succeeded','failed','cancelled')) OR state=?8) AND {order} LIMIT ?6",repository::bounded("id",64));
             let mut statement = repo.connection().prepare(&sql)?;
-            let ids = statement.query_map(params![repo.server,after,filter_kind,actor_me,subject.principal.as_str(),limit as i64,super::WHITELIST_SYNC_SOURCE], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let ids = statement.query_map(params![repo.server,after,filter_kind,actor_me,subject.principal.as_str(),limit as i64,super::WHITELIST_SYNC_SOURCE,filter_state], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             ids.into_iter().map(|id| Self::activity_in(&repo,subject,&policy,repo.require(&OperationId::parse(&id)?)?)).collect()
         }).map_err(OperationError::from)
     }

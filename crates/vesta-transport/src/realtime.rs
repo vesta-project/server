@@ -147,14 +147,23 @@ impl Sockets {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StreamKind {
+    Console,
+    FileFollow,
+    Metrics,
+    Pack,
+}
+
 pub(super) async fn upgrade(
     mut request: Request<Incoming>,
     state: Arc<Shared>,
+    kind: StreamKind,
     host_reservation: Option<Arc<()>>,
 ) -> Reply {
-    let console = request.uri().path() == "/api/v3/manage/console/stream";
-    let follow = request.uri().path() == "/api/v3/manage/files/follow";
-    let metrics = request.uri().path() == "/api/v3/manage/metrics/stream";
+    let console = kind == StreamKind::Console;
+    let follow = kind == StreamKind::FileFollow;
+    let metrics = kind == StreamKind::Metrics;
     let management = console || follow || metrics;
     let error = |status, code| {
         if management {
@@ -216,7 +225,11 @@ pub(super) async fn upgrade(
     {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    let secret = if request.headers().get_all("authorization").iter().count() == 1 {
+    let secret = if host_reservation.is_some() && management {
+        // The Host already authenticated the real session and resolved its
+        // worker subject. This marker never travels over the network.
+        Some(zeroize::Zeroizing::new("trusted-worker".to_owned()))
+    } else if request.headers().get_all("authorization").iter().count() == 1 {
         request
             .headers()
             .get("authorization")
@@ -238,7 +251,7 @@ pub(super) async fn upgrade(
     // Its cached version uses http 0.2; copy observed headers into that API.
     let mut handshake = tungstenite::http::Request::builder()
         .method("GET")
-        .uri("/api/v2/realtime");
+        .uri(request.uri().path());
     for name in [
         "connection",
         "upgrade",
@@ -606,6 +619,9 @@ async fn connected_console(
 ) {
     let mut stop = state.stop.clone();
     let close = async {
+        if *stop.borrow() {
+            return CloseCode::Away;
+        }
         let mut poll = tokio::time::interval(Duration::from_millis(250));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last = None;
@@ -677,6 +693,9 @@ async fn connected_follow(
     let mut identity: Option<String> = None;
     let mut previous_size = 0;
     let close = async {
+        if *stop.borrow() {
+            return CloseCode::Away;
+        }
         let mut poll = tokio::time::interval(Duration::from_millis(250));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
@@ -894,6 +913,9 @@ async fn connected_metrics(
     // Subscribe before the initial read. A concurrent publication remains pending.
     let mut notifications = state.host.runtime().metrics_notifications();
     let close=async {
+        if *stop.borrow() {
+            return CloseCode::Away;
+        }
         let initial=match metrics_snapshot(&state,secret.as_str(),None).await {Ok(v)=>v,Err(e)=>return e.close_code()};
         let mut revision=initial.current.status.revision;
         let mut sampled=initial.current.sample.as_ref().map(|s|s.sampled_at);

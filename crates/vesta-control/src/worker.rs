@@ -172,9 +172,108 @@ pub struct LiveSupervisionInfo {
     pub state_db_path: Option<std::path::PathBuf>,
 }
 
+/// The latest in-process game observations for a server card.
+#[derive(Clone, Copy)]
+pub struct ServerActivity {
+    pub lifecycle: Option<crate::motd::State>,
+    pub players_online: Option<u32>,
+    pub players_max: Option<u32>,
+}
+
+impl ServerActivity {
+    pub fn read(host: &NetworkHost) -> Option<Self> {
+        let runtime = host.runtime();
+        let game = runtime.game_snapshot().ok()?;
+        let ping = runtime
+            .readiness()
+            .ok()
+            .filter(|view| game.generation.is_some() && view.generation == game.generation)
+            .and_then(|view| view.players);
+        let players_online = runtime
+            .last_player_count(game.generation)
+            .map(|(online, _)| online)
+            .or(ping.map(|(online, _)| online));
+        Some(Self {
+            lifecycle: host.sleep().public_state(runtime).ok(),
+            players_online,
+            players_max: ping
+                .map(|(_, max)| max)
+                .or_else(|| runtime.last_player_max(game.generation)),
+        })
+    }
+}
+
+/// One operation as the Host events stream reports it: no actor, summary or
+/// other detail (that stays on `GET operations/{id}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationSample {
+    pub id: String,
+    pub seq: i64,
+    pub kind: &'static str,
+    pub state: &'static str,
+    pub progress_percent: u8,
+    pub terminal: bool,
+    pub outcome: Option<&'static str>,
+}
+
+/// Host-side observations for the Host events stream, read in one pass
+/// without any caller authority: the newest change of each resource and the
+/// server's most recent operations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventSample {
+    /// v1 resource name to the audit revision of its newest change.
+    pub resources: std::collections::BTreeMap<String, String>,
+    /// Newest first, at most [`EVENT_OPERATIONS`].
+    pub operations: Vec<OperationSample>,
+}
+/// How many recent operations one event sample reads.
+pub const EVENT_OPERATIONS: usize = 16;
+
+impl EventSample {
+    pub fn read(host: &NetworkHost) -> Option<Self> {
+        let mut resources = host.management().resource_heads().ok()?;
+        if let Ok(marker) = host.releases().offering_marker() {
+            resources.insert("packSync".into(), marker);
+        }
+        let operations = host
+            .management()
+            .authorize("trusted-worker", Capability::TasksView, None)
+            .ok()
+            .and_then(|subject| {
+                host.runtime()
+                    .operations_service()
+                    .activity_page(&subject, 0, true, EVENT_OPERATIONS, None, None, false)
+                    .ok()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(summary, activity)| OperationSample {
+                id: summary.id.as_str().to_owned(),
+                seq: summary.seq,
+                kind: activity.kind,
+                state: summary.state.as_str(),
+                progress_percent: summary.progress_percent,
+                terminal: summary.state.is_terminal(),
+                outcome: activity.outcome,
+            })
+            .collect();
+        Some(Self {
+            resources,
+            operations,
+        })
+    }
+}
+
 /// Stable seam for future authenticated IPC. Subjects and policy are data only;
 /// the returned facade is the temporary in-process dispatch adapter.
 pub trait ServerWorker: Send + Sync {
+    fn card_activity(&self) -> Option<ServerActivity> {
+        None
+    }
+    /// Host-side observation for the Host events stream (no caller authority).
+    fn event_sample(&self) -> Option<EventSample> {
+        None
+    }
     fn server_id(&self) -> Uuid;
     /// Only the immutable published asset service; never management authority.
     fn public_resource_packs(&self) -> Option<crate::resource_packs::hosting::Handle> {
@@ -408,6 +507,12 @@ impl Worker {
     }
 }
 impl ServerWorker for WorkerHandle {
+    fn card_activity(&self) -> Option<ServerActivity> {
+        ServerActivity::read(&self.network)
+    }
+    fn event_sample(&self) -> Option<EventSample> {
+        EventSample::read(&self.network)
+    }
     fn minecraft_version(&self) -> Option<String> {
         Some(self.network.minecraft_version()).filter(|version| !version.is_empty())
     }

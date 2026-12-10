@@ -12,7 +12,7 @@ use std::{
     process::ExitCode,
 };
 
-pub const USAGE: &str = "Server management\n\n  vesta manage <server_id|name> [command ...] [--install-root <root>]\n\n  start | stop | restart       Minecraft lifecycle\n  status                      Live agent and Minecraft status\n  agent start | stop          Agent lifecycle, separate from Minecraft\n  agent startup status|boot|manual\n                              Per-server agent startup policy\n  player_list                 Fresh bounded player query; unavailable stays unknown\n  config                      Open this server's configuration\n  pair [--role role] [--expires minutes]\n  devices list | revoke <device-id>\n  owner list | link --minecraft-uuid <uuid> [--role role]\n  owner unlink --minecraft-uuid <uuid> [--revoke-devices]\n  access show | set [access flags]\n  superadmin grant|revoke <user-id>\n  backup init | resolve [<job-id> --confirm <job-id>]\n  recovery export --output <file> [--passphrase-file <file>]\n  recovery import --input <file> --confirm <identity-id> [--passphrase-file <file>]\n  resolve-launch --confirm <server_id>\n  reset-restarts\n  delete --confirm <server_id>\n\n  help                        Show these commands\n  exit | quit | back           Return to your terminal\n\nThe prompt stays bound to one server. Exit/EOF does not stop it.\nCtrl+C and Ctrl+D leave a supported line-editor terminal.\nQuote paths containing spaces; backslashes remain literal. No OS shell expansion.\nCommands are not saved to history. Direct commands return their normal exit code.";
+pub const USAGE: &str = "Server management\n\n  vesta manage <server_id|name> [command ...] [--install-root <root>]\n\n  start | stop | restart       Minecraft lifecycle\n  status                      Live agent and Minecraft status\n  agent stop                  Stop this server's local agent process\n  agent startup status|manual Per-server agent startup policy (boot refused; use vesta-agent host)\n  player_list                 Fresh bounded player query; unavailable stays unknown\n  config                      Open this server's configuration\n  devices list | revoke <device-id>\n  owner list | link --minecraft-uuid <uuid> [--role role]\n  owner unlink --minecraft-uuid <uuid> [--revoke-devices]\n  access show | set [access flags]\n  superadmin grant|revoke <user-id>\n  backup init | resolve [<job-id> --confirm <job-id>]\n  recovery export --output <file> [--passphrase-file <file>]\n  recovery import --input <file> --confirm <identity-id> [--passphrase-file <file>]\n  resolve-launch --confirm <server_id>\n  reset-restarts\n\n  help                        Show these commands\n  exit | quit | back           Return to your terminal\n\nThe prompt stays bound to one server. Exit/EOF does not stop it.\nCtrl+C and Ctrl+D leave a supported line-editor terminal.\nQuote paths containing spaces; backslashes remain literal. No OS shell expansion.\nCommands are not saved to history. Direct commands return their normal exit code.";
 
 pub fn parse_list(args: &[OsString]) -> Result<Command, ()> {
     let mut root = None;
@@ -115,36 +115,43 @@ impl Scope {
             .ok_or(())?
             .replace('_', "-");
         args[0] = first.clone().into();
-        if matches!(first.as_str(), "backup" | "recovery" | "agent") {
+        if matches!(first.as_str(), "backup" | "recovery") {
             let second = args.get(1).and_then(|s| s.to_str()).ok_or(())?;
             args[0] = format!("{first}-{second}").into();
             args.remove(1);
         }
-        let op = args[0].to_str().ok_or(())?;
-        if op == "agent-start" && args.len() == 1 {
-            return Ok(Command::AgentStart {
-                name: self.name.clone(),
-                root: self.root.clone(),
-            });
+        if first == "agent" {
+            let second = args.get(1).and_then(|s| s.to_str()).ok_or(())?;
+            if second == "stop" {
+                if args.len() != 2 {
+                    return Err(());
+                }
+                args[0] = "agent-stop".into();
+                args.remove(1);
+            } else if second == "startup" {
+                let choice = match args.get(2).and_then(|s| s.to_str()) {
+                    None if args.len() == 2 => None,
+                    Some("status") if args.len() == 3 => None,
+                    Some("manual") if args.len() == 3 => {
+                        Some(crate::cli::AgentStartupChoice::Manual)
+                    }
+                    Some("boot") if args.len() == 3 => Some(crate::cli::AgentStartupChoice::Boot),
+                    _ => return Err(()),
+                };
+                return Ok(Command::AgentStartup {
+                    name: self.name.clone(),
+                    root: self.root.clone(),
+                    choice,
+                });
+            } else {
+                return Err(());
+            }
         }
+        let op = args[0].to_str().ok_or(())?;
         if op == "agent-stop" && args.len() == 1 {
             return Ok(Command::Shutdown(
                 self.root.join("instances").join(&self.id).join("host.toml"),
             ));
-        }
-        if op == "agent-startup" {
-            let choice = match args.get(1).and_then(|arg| arg.to_str()) {
-                None | Some("status") if args.len() <= 2 => None,
-                Some(value) if args.len() == 2 => {
-                    Some(crate::cli::AgentStartupChoice::parse(value).ok_or(())?)
-                }
-                _ => return Err(()),
-            };
-            return Ok(Command::AgentStartup {
-                name: self.name.clone(),
-                root: self.root.clone(),
-                choice,
-            });
         }
         if matches!(op, "status" | "player-list" | "players") {
             if args.len() != 1 {
@@ -162,9 +169,8 @@ impl Scope {
         }
         let position = match op {
             "uninstall" => 1,
-            "config" | "start" | "stop" | "restart" | "pair" | "backup-init" | "backup-resolve"
-            | "recovery-export" | "recovery-import" | "delete" | "resolve-launch"
-            | "reset-restarts" => 1,
+            "config" | "start" | "stop" | "restart" | "backup-init" | "backup-resolve"
+            | "recovery-export" | "recovery-import" | "resolve-launch" | "reset-restarts" => 1,
             "access" | "owner" => 2,
             "devices" => {
                 if args.get(1).is_some_and(|s| s == "revoke") {
@@ -179,7 +185,7 @@ impl Scope {
         if position > args.len() {
             return Err(());
         }
-        if matches!(op, "delete" | "resolve-launch") {
+        if op == "resolve-launch" {
             let at = args.iter().position(|s| s == "--confirm").ok_or(())? + 1;
             if args.get(at).and_then(|s| s.to_str()) != Some(&self.id) {
                 return Err(());
@@ -385,14 +391,25 @@ fn words(line: &str) -> Result<Vec<OsString>, ()> {
 mod tests {
     use super::*;
     #[test]
-    fn agent_lifecycle_and_boot_policy_remain_bound_to_the_selected_server() {
-        assert!(matches!(
-            scope().command(&args(&["agent", "start"])).unwrap(),
-            Command::AgentStart { .. }
-        ));
+    fn agent_stop_remains_bound_to_the_selected_server() {
         assert!(matches!(
             scope().command(&args(&["agent", "stop"])).unwrap(),
             Command::Shutdown(_)
+        ));
+        assert!(matches!(
+            scope()
+                .command(&args(&["agent", "startup", "status"]))
+                .unwrap(),
+            Command::AgentStartup { choice: None, .. }
+        ));
+        assert!(matches!(
+            scope()
+                .command(&args(&["agent", "startup", "manual"]))
+                .unwrap(),
+            Command::AgentStartup {
+                choice: Some(crate::cli::AgentStartupChoice::Manual),
+                ..
+            }
         ));
         assert!(matches!(
             scope()
@@ -403,33 +420,13 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
-            scope()
-                .command(&args(&["agent", "startup", "status"]))
-                .unwrap(),
-            Command::AgentStartup { choice: None, .. }
-        ));
-        assert!(
-            scope()
-                .command(&args(&["agent", "startup", "login"]))
-                .is_err()
-        );
-        assert!(
-            scope()
-                .command(&args(&["agent", "start", "another-server"]))
-                .is_err()
-        );
-        assert!(
-            scope()
-                .command(&args(&[
-                    "agent",
-                    "startup",
-                    "boot",
-                    "--install-root",
-                    "other"
-                ]))
-                .is_err()
-        );
+        for refused in [
+            vec!["agent", "start"],
+            vec!["agent", "startup", "login"],
+            vec!["agent", "stop", "another-server"],
+        ] {
+            assert!(scope().command(&args(&refused)).is_err(), "{refused:?}");
+        }
     }
     #[test]
     fn json_override_is_per_command_and_does_not_change_scope_or_arguments() {
@@ -472,7 +469,6 @@ mod tests {
             vec!["config"],
             vec!["status"],
             vec!["player_list"],
-            vec!["pair", "--role", "viewer"],
             vec!["devices", "list"],
             vec!["devices", "revoke", "device"],
             vec!["owner", "list"],
@@ -500,12 +496,20 @@ mod tests {
             vec!["start", "--install-root", "other"],
             vec!["status", "x"],
             vec!["delete", "--confirm", "owned"],
+            vec!["delete", "--confirm", &scope.id],
+            vec!["pair"],
+            vec!["pair", "--role", "viewer", "--expires", "10"],
+            vec!["resolve-launch", "--confirm", "owned"],
         ] {
-            assert!(scope.command(&args(&text)).is_err());
+            assert!(scope.command(&args(&text)).is_err(), "{text:?}");
         }
         assert!(
-            matches!(scope.command(&args(&["delete", "--confirm", &scope.id])).unwrap(), Command::Delete { name, confirm, .. } if name == "owned" && confirm == "owned")
+            matches!(scope.command(&args(&["resolve-launch", "--confirm", &scope.id])).unwrap(), Command::ResolveLaunch { name, confirm, .. } if name == "owned" && confirm == "owned")
         );
+        assert!(matches!(
+            scope.command(&args(&["reset-restarts"])).unwrap(),
+            Command::ResetRestarts { .. }
+        ));
     }
     #[test]
     fn terminal_quoting_preserves_windows_and_unix_paths_without_shell_expansion() {

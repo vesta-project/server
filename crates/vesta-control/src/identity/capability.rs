@@ -94,6 +94,9 @@ pub enum Capability {
     HostPresetsManage,
     HostUpdatesManage,
     LifecycleEnable,
+    /// Delete a removed server for good. Owners hold it; it is delegated apart
+    /// from `host.servers.remove`, which only removes softly.
+    HostServersPurge,
 }
 
 impl Capability {
@@ -175,6 +178,7 @@ impl Capability {
         Self::HostPresetsManage,
         Self::HostUpdatesManage,
         Self::LifecycleEnable,
+        Self::HostServersPurge,
     ];
 
     /// The stable, exact identifier used in persisted identity records.
@@ -186,6 +190,7 @@ impl Capability {
             Self::HostAccessManage => "host.access.manage",
             Self::HostMembershipsManage => "host.memberships.manage",
             Self::HostServersRemove => "host.servers.remove",
+            Self::HostServersPurge => "host.servers.purge",
             Self::HostPresetsManage => "host.presets.manage",
             Self::HostUpdatesManage => "host.updates.manage",
             Self::LifecycleEnable => "lifecycle.enable",
@@ -264,6 +269,7 @@ impl Capability {
             "host.access.manage" => Some(Self::HostAccessManage),
             "host.memberships.manage" => Some(Self::HostMembershipsManage),
             "host.servers.remove" => Some(Self::HostServersRemove),
+            "host.servers.purge" => Some(Self::HostServersPurge),
             "host.presets.manage" => Some(Self::HostPresetsManage),
             "host.updates.manage" => Some(Self::HostUpdatesManage),
             "lifecycle.enable" => Some(Self::LifecycleEnable),
@@ -344,6 +350,7 @@ impl Capability {
                 | Self::HostAccessManage
                 | Self::HostMembershipsManage
                 | Self::HostServersRemove
+                | Self::HostServersPurge
                 | Self::HostPresetsManage
                 | Self::HostUpdatesManage
                 | Self::DevicesRevoke

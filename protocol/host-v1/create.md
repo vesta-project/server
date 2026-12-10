@@ -1,5 +1,7 @@
 # Host server creation v1
 
+> Retired: the `/v1/host/...` routes on this page answer `410 legacy_endpoint_removed`. Create with `POST /v1/servers` and the `/v1/catalogue/*` reads; see "Creating and importing servers" in `protocol/api/README.md`.
+
 Owner-only HTTPS API under `/v1/host/`, using the same host bearer session and current owner/device/generation checks as import. Other roles receive 403 `forbidden`. Wizard order: New, Modpack, Restore, Import. Paths always refer to the Vesta Server machine. This is the implementation contract; availability of individual routes must be checked against the implementation status below.
 
 ## Catalogue and defaults

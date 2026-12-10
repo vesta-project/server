@@ -19,42 +19,52 @@ use vesta_control::{
 
 #[path = "manage_automation.rs"]
 mod automation;
+#[path = "manage_automation_v1.rs"]
+pub(super) mod automation_v1;
+#[path = "manage_backups_v1.rs"]
+pub(super) mod backups_v1;
 #[path = "manage_console_history.rs"]
 mod console_history;
 #[path = "manage_content.rs"]
 pub(super) mod content;
+#[path = "manage_content_v1.rs"]
+pub(super) mod content_v1;
 #[path = "manage_files.rs"]
 pub(super) mod files;
+#[path = "manage_files_v1.rs"]
+pub(super) mod files_v1;
 #[path = "manage_hosting.rs"]
 pub(super) mod hosting;
 #[path = "manage_metrics.rs"]
 mod metrics;
 #[path = "manage_moderation.rs"]
 mod moderation;
+#[path = "manage_pack_v1.rs"]
+pub(super) mod pack_v1;
 #[path = "manage_pack_workspace.rs"]
 pub(super) mod pack_workspace;
 #[path = "manage_permissions.rs"]
 mod permissions;
+#[path = "manage_players_v1.rs"]
+pub(super) mod players_v1;
 #[path = "manage_presentation.rs"]
 pub(super) mod presentation;
 #[path = "manage_resource_packs.rs"]
 pub(super) mod resource_packs;
+#[path = "manage_resource_packs_v1.rs"]
+pub(super) mod resource_packs_v1;
+#[path = "manage_settings_v1.rs"]
+pub(super) mod settings_v1;
+#[path = "manage_software_v1.rs"]
+pub(super) mod software_v1;
 #[path = "manage_status.rs"]
 pub(super) mod status;
+#[path = "manage_v1.rs"]
+pub(super) mod v1;
+#[path = "manage_worlds_v1.rs"]
+pub(super) mod worlds_v1;
 
 static REQUEST: AtomicU64 = AtomicU64::new(1);
-pub(super) fn permission_endpoint(path: &str) -> bool {
-    permissions::implemented(path)
-}
-pub(super) fn file_endpoint(path: &str) -> bool {
-    files::implemented(path)
-}
-pub(super) fn metrics_endpoint(path: &str) -> bool {
-    metrics::implemented(path)
-}
-pub(super) fn automation_endpoint(path: &str) -> bool {
-    automation::implemented(path)
-}
 pub(super) fn implemented(path: &str) -> bool {
     crate::pack_sync::implemented(path)
         || pack_workspace::implemented(path)

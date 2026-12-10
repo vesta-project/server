@@ -42,7 +42,7 @@ impl From<Option<OnAgentStart>> for StartupAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartupSettings {
     pub on_agent_start: StartupAction,
     pub start_delay_seconds: u32,
@@ -149,37 +149,75 @@ impl HostState {
         action: Option<StartupAction>,
         delay: Option<u32>,
     ) -> Result<(u64, StartupSettings)> {
+        let edit = StartupEdit {
+            action,
+            delay,
+            fallback,
+        };
+        self.write(|c| edit.apply_in(c, self.now_ms(), actor, server, Some(revision)))
+    }
+}
+
+/// One startup edit, applied inside the caller's transaction.
+pub(super) struct StartupEdit {
+    pub action: Option<StartupAction>,
+    pub delay: Option<u32>,
+    /// Used when the server has no saved settings yet.
+    pub fallback: StartupSettings,
+}
+
+impl StartupEdit {
+    /// Checks the caller's capabilities, then `revision` when given, then saves
+    /// and records the change. Returns the new Host revision and the settings.
+    pub(super) fn apply_in(
+        &self,
+        c: &Connection,
+        now: i64,
+        actor: Actor,
+        server: Uuid,
+        revision: Option<u64>,
+    ) -> Result<(u64, StartupSettings)> {
+        let (action, delay) = (self.action, self.delay);
         if delay.is_some_and(|delay| delay > 3600) || action.is_none() && delay.is_none() {
             return Err(reject(Code::InvalidRequest));
         }
-        self.write(|c| {
-            require_server(c, server)?;
-            let mut settings = read_in(c, server)?.unwrap_or(fallback);
-            if let Some(action) = action {
-                settings.on_agent_start = action;
-            }
-            super::roles::require_capability(c, actor, server, Capability::ConfigEdit)?;
-            let lifecycle = match settings.on_agent_start {
-                StartupAction::RestorePrevious | StartupAction::Start => Capability::LifecycleStart,
-                StartupAction::StayStopped | StartupAction::Sleep => Capability::LifecycleStop,
-            };
-            super::roles::require_capability(c, actor, server, lifecycle)?;
+        require_server(c, server)?;
+        let mut settings = read_in(c, server)?.unwrap_or(self.fallback);
+        if let Some(action) = action {
+            settings.on_agent_start = action;
+        }
+        super::roles::require_capability(c, actor, server, Capability::ConfigEdit)?;
+        let lifecycle = match settings.on_agent_start {
+            StartupAction::RestorePrevious | StartupAction::Start => Capability::LifecycleStart,
+            StartupAction::StayStopped | StartupAction::Sleep => Capability::LifecycleStop,
+        };
+        super::roles::require_capability(c, actor, server, lifecycle)?;
+        if let Some(revision) = revision {
             expect_revision(c, revision)?;
-            if let Some(delay) = delay {
-                settings.start_delay_seconds = delay;
-            }
-            save_in(c, server, settings)?;
-            let snapshot = changed(
-                c,
-                false,
-                "server_startup_settings",
-                &actor.audit(),
-                &server.to_string(),
-                self.now_ms(),
-            )?;
-            Ok((snapshot.revision, settings))
-        })
+        }
+        if let Some(delay) = delay {
+            settings.start_delay_seconds = delay;
+        }
+        save_in(c, server, settings)?;
+        let snapshot = changed(
+            c,
+            false,
+            "server_startup_settings",
+            &actor.audit(),
+            &server.to_string(),
+            now,
+        )?;
+        Ok((snapshot.revision, settings))
     }
+}
+
+/// Saved startup settings, or `fallback` when none are saved yet.
+pub(super) fn settings_in(
+    c: &Connection,
+    server: Uuid,
+    fallback: StartupSettings,
+) -> Result<StartupSettings> {
+    Ok(read_in(c, server)?.unwrap_or(fallback))
 }
 
 #[cfg(test)]

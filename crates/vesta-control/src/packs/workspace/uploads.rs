@@ -18,6 +18,15 @@ pub struct UploadChunk {
     pub offset: String,
     pub content_base64: String,
 }
+/// How much of a draft upload is staged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadStatus {
+    pub size: u64,
+    pub received: u64,
+    pub sha256: String,
+    pub archive: bool,
+    pub complete: bool,
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UploadReceipt {
     pub upload_id: String,
@@ -167,6 +176,22 @@ impl PackWorkspace {
         let result=self.mutate(subject,key,&("cancel",id),|c|Ok(c.execute("DELETE FROM pack_workspace_uploads WHERE server_id=? AND principal_id=? AND device_id=? AND upload_id=?",params![self.db.server_id(),subject.principal.as_str(),subject.device.as_str(),id])?>0));
         let _ = Store::open(&self.db).and_then(|store| store.collect());
         result
+    }
+    /// One of the caller's draft uploads, for resuming it (API v1 shared
+    /// uploads). `None` once it is gone: cancelled, or a finished file upload
+    /// whose bytes were kept as a draft blob.
+    pub fn upload_status(&self, subject: &Subject, id: &str) -> Result<Option<UploadStatus>> {
+        Ok(self.db.read_with(|t| {
+            let c = t.connection();
+            self.authorize_in(c, subject, Capability::PackEdit)?;
+            c.query_row("SELECT u.total_size,coalesce(s.received,length(u.body)),u.sha256,u.archive,u.complete FROM pack_workspace_uploads u LEFT JOIN pack_spooled_uploads s USING(server_id,principal_id,device_id,upload_id) WHERE u.server_id=? AND u.principal_id=? AND u.device_id=? AND u.upload_id=?",params![self.db.server_id(),subject.principal.as_str(),subject.device.as_str(),id],|r| Ok(UploadStatus {
+                size: r.get::<_, i64>(0)? as u64,
+                received: r.get::<_, i64>(1)? as u64,
+                sha256: r.get(2)?,
+                archive: r.get(3)?,
+                complete: r.get(4)?,
+            })).optional().map_err(ReleaseError::from)
+        })?)
     }
     pub(super) fn archive_payload(
         &self,

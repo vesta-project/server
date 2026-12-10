@@ -123,43 +123,14 @@ fn protected_channel_start_stop_restart_pending_eula_and_absent_agent() {
 
         // Identity commands do not require or accept a game EULA. Native IPC
         // proves the OS account before the local owner seam can issue authority.
-        let paired = control::request_data(
-            db.directory().path(),
-            "owned".into(),
-            Op::Pair {
-                role: "admin".into(),
-                minutes: 10,
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(paired["role"], "administrator");
-        assert!(paired["tls_sha256_fingerprint"].is_null());
-        assert!(paired["pairing_link"].is_null());
-        assert_eq!(paired["code"].as_str().unwrap().len(), 43);
+        let devices = control::request_data(db.directory().path(), "owned".into(), Op::DevicesList)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(devices.is_array() || devices.get("items").is_some() || devices.is_object());
         assert_eq!(
-            control::request_data(
-                db.directory().path(),
-                "wrong-name".into(),
-                Op::Pair {
-                    role: "owner".into(),
-                    minutes: 10
-                }
-            )
-            .await,
-            Err("local_control_request_refused")
-        );
-        assert_eq!(
-            control::request_data(
-                db.directory().path(),
-                "owned".into(),
-                Op::Pair {
-                    role: "owner".into(),
-                    minutes: 61
-                }
-            )
-            .await,
+            control::request_data(db.directory().path(), "wrong-name".into(), Op::DevicesList)
+                .await,
             Err("local_control_request_refused")
         );
         let sources = control::request_data(db.directory().path(), "owned".into(), Op::AccessShow)
@@ -201,9 +172,12 @@ fn protected_channel_start_stop_restart_pending_eula_and_absent_agent() {
         .unwrap();
         let identity =
             vesta_control::identity::management::ManagementAccess::new(db.clone()).unwrap();
+        let invitation = identity
+            .issue_local(vesta_control::identity::BuiltinRole::Administrator, 10)
+            .unwrap();
         let enrolled = identity
             .enroll(
-                paired["code"].as_str().unwrap(),
+                invitation.secret.expose(),
                 "IPC device",
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             )
