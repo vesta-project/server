@@ -4822,6 +4822,98 @@ fn v1_resource_packs_beside_the_public_download() {
     assert_eq!(format!("{:x}", Sha256::digest(&again)), release_sha);
 }
 
+/// An invalid uploaded-archive plan must not finalize the staged pack upload.
+#[test]
+fn v1_pack_plan_refuses_before_finalizing_upload() {
+    use sha2::{Digest, Sha256};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("PackPlanRefuse", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "pack-plan-refuse-create", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+
+    let root = format!("/v1/servers/{server}");
+    let plans = format!("{root}/pack/plans");
+    let uploads = format!("{root}/uploads");
+    let send = |method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {}\r\n{headers}", host.owner),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return (status, value);
+        }
+    };
+
+    let archive = mrpack(json!({"minecraft": "26.1"}), json!([]));
+    let sha = format!("{:x}", Sha256::digest(&archive));
+    let begin = json!({"purpose":"packArchive","size":archive.len(),"sha256":sha}).to_string();
+    let (status, upload) = send(
+        "POST",
+        &uploads,
+        "Idempotency-Key: pack-plan-refuse-upload\r\n",
+        begin.as_bytes(),
+    );
+    assert_eq!(status, 201, "{upload}");
+    let upload_id = upload["uploadId"].as_str().unwrap().to_owned();
+    let staged = format!("{uploads}/{upload_id}");
+    let range = format!(
+        "Content-Range: bytes 0-{}/{}\r\n",
+        archive.len() - 1,
+        archive.len()
+    );
+    let (status, progress) = send("PUT", &staged, &range, &archive);
+    assert_eq!(status, 200, "{progress}");
+    let (status, before) = send("GET", &staged, "", b"");
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(before["received"], archive.len());
+    let db = walk_for(
+        &host.temp.path().join("servers").join(&server),
+        "vesta-state.db",
+    )
+    .expect("server state database");
+    let complete = |path: &std::path::Path| {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .query_row(
+                "SELECT complete FROM pack_workspace_uploads WHERE upload_id=?",
+                [&upload_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(complete(&db), 0);
+
+    // Unknown field: parse fails before finish_upload.
+    let bad = json!({"source":"upload","uploadId":upload_id,"bogus":true}).to_string();
+    let (status, problem) = send("POST", &plans, "", bad.as_bytes());
+    assert_eq!(status, 400, "{problem}");
+    let (status, after) = send("GET", &staged, "", b"");
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(after["received"], archive.len());
+    assert_eq!(
+        complete(&db),
+        0,
+        "refused plan must leave the archive unfinished"
+    );
+}
+
 /// A stale or invalid resource-pack draft PATCH must not consume a staged upload.
 #[test]
 fn v1_resource_pack_draft_refuses_before_consuming_upload() {

@@ -468,6 +468,12 @@ impl PackWorkspace {
         }
         self.authorize_in(c, s, Capability::ContentInstall)
     }
+    /// Host/transport admission before consuming an uploaded archive for a plan.
+    pub fn require_install_authority(&self, s: &Subject) -> Result<()> {
+        self.db
+            .read_with(|t| self.install_authority(t.connection(), s))
+            .map_err(Into::into)
+    }
     /// The default provider review reads only runtime identity, never server payloads.
     // Keep the established public/detailed review API aligned; each input is
     // an independently checked authority, runtime, filesystem or provider service.

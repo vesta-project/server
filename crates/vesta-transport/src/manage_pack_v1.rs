@@ -1044,15 +1044,8 @@ impl Call<'_> {
                 serde_json::from_value::<InstallSource>(rest)
             }
             "upload" => {
-                let Some(id) = rest
-                    .get("upload_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                else {
+                if rest.get("upload_id").and_then(Value::as_str).is_none() {
                     return invalid();
-                };
-                if let Err(reply) = finish_upload(self.host, self.subject, &workspace, &id, true) {
-                    return reply;
                 }
                 rest["source"] = json!("uploaded_archive");
                 serde_json::from_value::<InstallSource>(rest)
@@ -1070,6 +1063,15 @@ impl Call<'_> {
             Ok(hold) => hold,
             Err(reply) => return reply,
         };
+        // Install authority before consuming an uploaded archive.
+        if let Err(e) = workspace.require_install_authority(self.subject) {
+            return pack_error(e);
+        }
+        if let InstallSource::UploadedArchive { upload_id } = &source
+            && let Err(reply) = finish_upload(self.host, self.subject, &workspace, upload_id, true)
+        {
+            return reply;
+        }
         match workspace.install_plan_v1(
             self.subject,
             &mc,
