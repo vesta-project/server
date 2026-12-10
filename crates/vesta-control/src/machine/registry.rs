@@ -223,7 +223,9 @@ impl HostState {
             }
             c.execute("UPDATE machine_servers SET enabled=?,state=CASE WHEN ? THEN 'stopped' ELSE state END WHERE server_id=?",
                 params![enabled, enabled, server.to_string()])?;
-            changed(c, false, "server_enablement", &actor.audit(), &server.to_string(), self.now_ms())
+            // Enablement gates every Host stream and ticket; bump auth_generation
+            // so open sockets close on the same poll as role removal.
+            changed(c, true, "server_enablement", &actor.audit(), &server.to_string(), self.now_ms())
         })
     }
 

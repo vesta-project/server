@@ -2170,17 +2170,32 @@ impl Application {
         // Host revocation closes streams; short worker subject expiry also bounds
         // them. H07 replaces this polling seam with the revocation barrier.
         let identity = self.router.identity.clone();
+        let server = id;
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let until = tokio::time::Instant::now() + Duration::from_secs(29);
             loop {
                 tick.tick().await;
+                let authed = identity.authenticate(&token);
+                let snapshot = identity.state.snapshot();
+                let generation_ok = snapshot
+                    .as_ref()
+                    .is_ok_and(|s| s.auth_generation == generation);
+                let member = identity
+                    .state
+                    .effective_role(account, server)
+                    .is_ok_and(|role| role.is_some());
+                let enabled = identity.state.server(server).is_ok_and(|entry| {
+                    entry.is_some_and(|entry| {
+                        entry.state != vesta_control::machine::registry::ServerState::Disabled
+                    })
+                });
                 if tokio::time::Instant::now() >= until
-                    || identity.authenticate(&token).is_err()
-                    || !identity
-                        .state
-                        .snapshot()
-                        .is_ok_and(|s| s.auth_generation == generation)
+                    || authed.is_err()
+                    || !generation_ok
+                    || !member
+                    || !enabled
                 {
                     let _ = stop.send(true);
                     break;
