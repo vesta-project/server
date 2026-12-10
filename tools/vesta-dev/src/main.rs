@@ -239,19 +239,10 @@ fn run(options: Options) -> Result<i32, String> {
     let bin = stage(&session, &build(&repo, options.release)?)?;
     println!("Build ready: {}", bin.display());
     if options.pair {
-        let root = options
-            .server_root
-            .as_ref()
-            .cloned()
-            .or_else(|| std::env::var_os("VESTA_SERVER_ROOT").map(PathBuf::from))
-            .unwrap_or_else(|| default_server_root(&repo));
-        let status = Command::new(bin.join(executable("vesta")))
-            .args(["pair", "dev-server", "--install-root"])
-            .arg(root)
-            .args(["--role", "owner"])
-            .status()
-            .map_err(|e| e.to_string())?;
-        return Ok(status.code().unwrap_or(1));
+        return Err(
+            "per-server `vesta pair` via vesta-dev is retired; use Host link/setup (`vesta-agent host`) instead"
+                .into(),
+        );
     }
     if let Some(target) = options.restart.as_deref() {
         let root = options
@@ -285,15 +276,10 @@ fn run(options: Options) -> Result<i32, String> {
             )?;
         }
         if created && options.local_only != Some(true) {
-            let status = Command::new(bin.join(executable("vesta")))
-                .args(["pair", "dev-server", "--install-root"])
-                .arg(&root)
-                .args(["--role", "owner"])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err("dev server is online; pairing failed. Run ./dev.ps1 shell, then vesta pair dev-server --role owner".into());
-            }
+            return Err(
+                "per-server post-create pairing is retired; use Host link/setup (`vesta-agent host`) instead"
+                    .into(),
+            );
         }
     }
     if options.build_only {
