@@ -29,14 +29,14 @@ fn missing_content_length_post_is_empty_and_refused_body_cannot_pipeline() {
         "pipelined GET after 413 must not succeed; rest={}",
         String::from_utf8_lossy(&rest)
     );
-    // Prefer Connection: close, but a hard stream end is also fail-closed.
+    // The refusal also tells the client the connection is done.
     assert!(
         first
             .headers
             .get("connection")
-            .is_some_and(|v| v.eq_ignore_ascii_case("close"))
-            || rest.is_empty()
-            || !String::from_utf8_lossy(&rest).contains("HTTP/1.1 200")
+            .is_some_and(|v| v.eq_ignore_ascii_case("close")),
+        "413 must carry Connection: close; headers={:?}",
+        first.headers
     );
     let _ = f.shutdown();
 }
