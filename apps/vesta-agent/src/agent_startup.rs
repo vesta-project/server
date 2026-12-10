@@ -1,15 +1,15 @@
 //! OS-local managed-agent startup policy. Never changes Minecraft startup or EULA.
+//! Per-server boot registration (`agent serve` units) is retired; use `vesta-agent host`.
 use crate::{
     cli::AgentStartupChoice,
     local_files::{self, Result},
-    servers,
 };
 use std::{
     fs,
-    io::{self, BufRead, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Write},
     path::Path,
 };
-use vesta_setup::server_startup::{self, Registration, Status};
+use vesta_setup::server_startup::Registration;
 
 const RECEIPT: &str = "agent-startup.json";
 
@@ -19,42 +19,21 @@ pub fn choose(selected: Option<AgentStartupChoice>) -> Result<AgentStartupChoice
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(
-            "Choose --agent-startup manual or --agent-startup boot. This controls the agent, not Minecraft.",
+            "Choose --agent-startup manual. Boot registration is retired; use vesta-agent host. This controls the agent, not Minecraft.",
         );
     }
-    println!("The agent stays available for management while Minecraft is stopped.");
-    #[cfg(target_os = "linux")]
-    println!("Boot startup keeps your Linux user services running without signing in.");
-    println!("Boot-managed servers use a separate supervisor for safe agent recovery.");
-    print!("Start this server's agent at machine boot? [y/N] ");
-    io::stdout()
-        .flush()
-        .map_err(|_| "local_output_unavailable")?;
-    let mut line = String::new();
-    let read = io::stdin()
-        .lock()
-        .take(65)
-        .read_line(&mut line)
-        .map_err(|_| "local_input_unavailable")?;
-    if read == 0 {
-        return Err("local_input_cancelled");
-    }
-    if line.len() >= 65 {
-        return Err("local_input_too_long");
-    }
-    match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => Ok(AgentStartupChoice::Boot),
-        "" | "n" | "no" => Ok(AgentStartupChoice::Manual),
-        _ => Err("Enter yes or no, or use --agent-startup manual|boot."),
-    }
+    println!("Per-server agent boot registration is retired.");
+    println!(
+        "Use vesta-agent host for the long-running Host. Minecraft stays stopped until started explicitly."
+    );
+    println!("Agent startup for this create: manual.");
+    let _ = io::stdout().flush();
+    Ok(AgentStartupChoice::Manual)
 }
 
 pub fn preflight(choice: AgentStartupChoice) -> Result<()> {
     if choice == AgentStartupChoice::Boot {
-        server_startup::available().map_err(|error| {
-            eprintln!("{error}");
-            "local_agent_boot_startup_unavailable"
-        })?;
+        return Err("local_agent_boot_startup_retired_use_vesta_agent_host");
     }
     Ok(())
 }
@@ -77,122 +56,13 @@ fn load(directory: &Path) -> Result<Option<Registration>> {
     Ok(Some(registration))
 }
 
-pub fn enable(directory: &Path) -> Result<()> {
-    let configuration = vesta_control::config::HostConfiguration::load_file(
-        &directory.join("host.toml"),
-        directory,
-    )
-    .map_err(|_| "local_agent_startup_config_invalid")?;
-    if configuration.supervision() != vesta_control::config::Supervision::Separate {
-        return Err(
-            "Boot startup requires [process] supervision = 'separate' in host.toml. Stop the agent and Minecraft before changing supervision; unresolved sessions require deliberate recovery.",
-        );
-    }
-    let registration = match load(directory)? {
-        Some(registration) => registration,
-        None => {
-            let executable = std::env::current_exe()
-                .map_err(|_| "local_executable_unavailable")?
-                .with_file_name(format!("vesta-agent{}", std::env::consts::EXE_SUFFIX));
-            local_files::guard(&executable)?;
-            let id = directory
-                .file_name()
-                .and_then(|id| id.to_str())
-                .ok_or("local_record_invalid")?;
-            let registration =
-                server_startup::prepare(id, directory, &executable).map_err(|error| {
-                    eprintln!("{error}");
-                    "local_agent_startup_prepare_failed"
-                })?;
-            let bytes = serde_json::to_vec(&registration)
-                .map_err(|_| "local_agent_startup_receipt_invalid")?;
-            // Preserve the original command binding even if OS registration is partial.
-            local_files::write_new(&directory.join(RECEIPT), &bytes)?;
-            registration
-        }
-    };
-    server_startup::enable(&registration).map_err(|error| {
-        eprintln!("{error}");
-        "local_agent_startup_enable_failed_server_preserved"
-    })
-}
-
-pub fn start_registered(directory: &Path) -> Result<()> {
-    let registration = load(directory)?.ok_or("local_agent_startup_not_configured")?;
-    server_startup::start(&registration).map_err(|error| {
-        eprintln!("{error}");
-        "local_agent_startup_start_failed_server_preserved"
-    })
-}
-
-pub fn start(root: &Path, name: &str) -> Result<()> {
-    let registry = local_files::lock(&root.join("registry.lock"))?;
-    let server = servers::resolve(root, name)?;
-    let registered = if let Some(registration) = load(&server.directory)? {
-        server_startup::status(&registration).map_err(|error| {
-            eprintln!("{error}");
-            "local_agent_startup_status_failed"
-        })? == Status::Enabled
-    } else {
-        false
-    };
-    if registered {
-        drop(registry);
-        start_registered(&server.directory)?;
-        println!(
-            "Agent start requested. Use status to check readiness. Minecraft startup is unchanged."
-        );
-        return Ok(());
-    }
-    // Per-server `agent serve` is no longer a supported CLI entry point. A server
-    // agent that is not registered for boot startup cannot be launched from here.
-    drop(registry);
-    Err("per_server_agent_start_unavailable_use_vesta_agent_host")
-}
-
 /// Caller holds the server lease and has proved all game/runtime processes quiescent.
 pub fn disable_quiescent(directory: &Path) -> Result<()> {
     if let Some(registration) = load(directory)? {
-        server_startup::disable(&registration).map_err(|error| {
+        vesta_setup::server_startup::disable(&registration).map_err(|error| {
             eprintln!("{error}");
             "local_agent_startup_removal_failed"
         })?;
-    }
-    Ok(())
-}
-
-pub fn command(root: &Path, name: &str, choice: Option<AgentStartupChoice>) -> Result<()> {
-    let _registry = local_files::lock(&root.join("registry.lock"))?;
-    let server = servers::resolve(root, name)?;
-    match choice {
-        Some(AgentStartupChoice::Boot) => {
-            preflight(AgentStartupChoice::Boot)?;
-            enable(&server.directory)?;
-            println!("Agent startup: machine boot. Minecraft startup is unchanged.");
-        }
-        Some(AgentStartupChoice::Manual) => {
-            let _lease = local_files::lock(
-                &servers::managed_lease(&server.directory).ok_or("local_record_invalid")?,
-            )?;
-            crate::sessions::require_stopped(&server.directory)?;
-            disable_quiescent(&server.directory)?;
-            println!("Agent startup: manual. Minecraft startup is unchanged.");
-        }
-        None => {
-            let enabled = match load(&server.directory)? {
-                None => false,
-                Some(registration) => {
-                    server_startup::status(&registration).map_err(|error| {
-                        eprintln!("{error}");
-                        "local_agent_startup_status_failed"
-                    })? == Status::Enabled
-                }
-            };
-            println!(
-                "Agent startup: {}. Minecraft startup is separate.",
-                if enabled { "machine boot" } else { "manual" }
-            );
-        }
     }
     Ok(())
 }
@@ -211,6 +81,28 @@ mod tests {
             AgentStartupChoice::Boot
         );
         assert!(preflight(AgentStartupChoice::Manual).is_ok());
+    }
+    #[test]
+    fn boot_startup_is_refused_and_does_not_write_unit_or_receipt() {
+        // Parsing keeps `boot` so refuse can be tested; create must never register a unit.
+        assert_eq!(
+            choose(Some(AgentStartupChoice::Boot)).unwrap(),
+            AgentStartupChoice::Boot
+        );
+        assert_eq!(
+            preflight(AgentStartupChoice::Boot).unwrap_err(),
+            "local_agent_boot_startup_retired_use_vesta_agent_host"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let id = "srv_0123456789abcdef0123456789abcdef";
+        let directory = temp.path().join(id);
+        fs::create_dir(&directory).unwrap();
+        assert!(load(&directory).unwrap().is_none());
+        assert!(!directory.join(RECEIPT).exists());
+        assert!(!temp.path().join("units").exists());
+        assert!(disable_quiescent(&directory).is_ok());
+        assert!(!directory.join(RECEIPT).exists());
+        assert!(!temp.path().join("units").exists());
     }
     #[test]
     fn receipts_cannot_redirect_startup_actions_to_another_server() {

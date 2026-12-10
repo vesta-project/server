@@ -190,8 +190,7 @@ pub async fn create(options: Create, base: &Path) -> Result<()> {
     if !options.approve {
         return Err("local_install_approval_required_use_approve_install");
     }
-    let startup = crate::agent_startup::choose(options.agent_startup)?;
-    crate::agent_startup::preflight(startup)?;
+    crate::agent_startup::preflight(crate::agent_startup::choose(options.agent_startup)?)?;
     // Operator-selected Java commonly uses /usr/bin/java -> alternatives -> JDK.
     // Bind the resolved executable, then apply the usual no-link path checks.
     let selected_java = if options.java.is_absolute() {
@@ -257,13 +256,14 @@ pub async fn create(options: Create, base: &Path) -> Result<()> {
         vesta_server_install::InstallOutcome::Installed(r) => r,
         vesta_server_install::InstallOutcome::DryRun => return Err("local_install_incomplete"),
     };
+    // Boot registration is refused in preflight; create never writes a per-server unit.
     publish(
         &root,
         &options.name,
         &receipt,
         options.bind,
         options.port,
-        startup == crate::cli::AgentStartupChoice::Boot,
+        false,
     )?;
     println!(
         "created; eula=pending; owner_must_read_and_accept_eula_txt_themselves; no_game_started"
@@ -273,17 +273,9 @@ pub async fn create(options: Create, base: &Path) -> Result<()> {
         plan.destination().join("host.toml").display()
     );
     drop(_lock);
-    if startup == crate::cli::AgentStartupChoice::Boot {
-        crate::agent_startup::enable(&plan.destination())?;
-        crate::agent_startup::start_registered(&plan.destination())?;
-        println!(
-            "Agent service start requested; configured for machine boot. Use status to check readiness. Minecraft remains stopped."
-        );
-    } else {
-        println!(
-            "Agent startup: manual. Per-server agents are no longer started from the CLI; use vesta-agent host. Minecraft remains stopped."
-        );
-    }
+    println!(
+        "Agent startup: manual. Per-server boot registration is retired; use vesta-agent host. Minecraft remains stopped."
+    );
     Ok(())
 }
 fn install_warning(warning: &vesta_server_install::Warning) -> &'static str {
@@ -348,8 +340,8 @@ fn publish(
         serde_json::to_string(name).map_err(|_| "local_name_invalid")?,
         serde_json::to_string(&receipt.version).map_err(|_| "local_recipe_invalid")?
     );
-    // A boot-managed agent must recover independently from its game owner. Keep
-    // the conservative in-process orphan guard for manually managed installs.
+    // Separate supervision with stay_stopped was for retired per-server boot
+    // registration. Create always publishes the conservative in-process default.
     let config = if supervised {
         format!("{config}\n[process]\nsupervision = 'separate'\non-agent-start = 'stay_stopped'\n")
     } else {

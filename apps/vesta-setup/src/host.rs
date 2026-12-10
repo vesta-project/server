@@ -179,57 +179,6 @@ pub(crate) fn ensure_host_config(root: &Path, receipt: &Receipt) -> Result<()> {
     }
 }
 
-/// Explicit OS-local runtime/entrypoint selection.
-///
-/// LEFTOVER (pending-only): the Host chooses and downloads Java itself
-/// (`java-cache`) and imports go through `POST /v1/servers`, so nothing reads
-/// `private/first-server.json` any more. Kept compiling for the CLI and its
-/// validation tests until the first-server provisioning code is removed.
-pub fn configure_server(
-    root: &Path,
-    java: std::path::PathBuf,
-    adoption_jar: Option<String>,
-    adoption_argfile: Option<String>,
-    copied_export_confirmed: bool,
-) -> Result<()> {
-    let receipt = engine::read_receipt(root)?;
-    if receipt.phase == "activated" {
-        return Err("setup_already_activated_use_app".into());
-    }
-    let _lock = engine::lock_existing_installation(root)?;
-    engine::guard(&java)?;
-    if !java.is_file()
-        || [adoption_jar.as_ref(), adoption_argfile.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|p| vesta_control::files::RelativePath::parse(p).is_err())
-        || adoption_jar.is_some() && adoption_argfile.is_some()
-    {
-        return Err("setup_local_configuration_invalid".into());
-    }
-    if (adoption_jar.is_some() || adoption_argfile.is_some())
-        && receipt.answers.existing_server.is_none()
-    {
-        return Err("setup_copied_export_not_selected".into());
-    }
-    if receipt.answers.existing_server.is_some()
-        && (!copied_export_confirmed || (adoption_jar.is_none() && adoption_argfile.is_none()))
-    {
-        return Err("setup_confirm_copied_export_required".into());
-    }
-    let config = vesta_control::onboarding::provisioning::LocalConfiguration {
-        java,
-        adoption_jar,
-        adoption_argfile,
-        copied_export_confirmed,
-    };
-    engine::write_private(
-        root,
-        "first-server.json",
-        &serde_json::to_vec(&config).map_err(|_| "setup_write_failed")?,
-    )
-}
-
 /// Generated documents publish absent-only, or verify an identical prior effect.
 /// A foreign config is never overwritten, including after a lost DB commit.
 fn publish_document(root: &Path, relative: &str, bytes: &[u8]) -> Result<()> {

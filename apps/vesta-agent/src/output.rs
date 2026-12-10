@@ -136,7 +136,6 @@ pub fn management(format: Format, op: &Op, data: &Value) -> local_files::Result<
         }
         _ => {
             let title = match op {
-                Op::Pair { .. } => "Pair a device",
                 Op::DevicesList => "Devices",
                 Op::DevicesRevoke { .. } => "Device revoked",
                 Op::OwnerList => "Linked Minecraft accounts",
@@ -148,11 +147,6 @@ pub fn management(format: Format, op: &Op, data: &Value) -> local_files::Result<
             };
             let _ = writeln!(out, "{title}\n");
             record(&mut out, data, 2);
-            if matches!(op, Op::Pair { .. }) {
-                out.push_str(
-                    "\n  This invitation grants access. Share it only with the intended device.\n",
-                );
-            }
         }
     }
     Ok(out.trim_end().to_owned())
