@@ -113,7 +113,7 @@ pub(crate) fn dispatch_host(
     downloads: std::sync::Arc<crate::Downloads<vesta_control::pack_access::RealtimeSession>>,
 ) -> crate::Reply {
     let server = subject.server_id;
-    let host = match worker.authorize(subject.clone()) {
+    let host = match worker.authorize(subject) {
         Ok(h) => h,
         Err(e) => return crate::manage::management_error(e),
     };
@@ -124,7 +124,7 @@ pub(crate) fn dispatch_host(
         host.sftp().set_owner_runtime(runtime);
     }
     let path = request.path;
-    let mut reply = if let Some(suffix) = path.strip_prefix("manage/") {
+    let reply = if let Some(suffix) = path.strip_prefix("manage/") {
         if matches!(suffix, "pack/sync" | "pack/artifact") {
             crate::pack_sync::dispatch(
                 &host,
@@ -142,7 +142,11 @@ pub(crate) fn dispatch_host(
             request.path = suffix;
             dispatch_authorized(&host, request)
         }
-    } else if (path.starts_with("pack/") || path == "status") && *request.method == Method::GET {
+    } else if matches!(path, "pack/status" | "pack/artifact" | "status")
+        && *request.method == Method::GET
+    {
+        // Only the read routes. Tickets are issued by the host router, and the
+        // legacy per-server identity and ticket routes stay unreachable here.
         let mapped = if path == "status" {
             "/api/v3/status".to_owned()
         } else {
@@ -168,56 +172,78 @@ pub(crate) fn dispatch_host(
             Ok(bytes) => crate::response(http::StatusCode::OK, bytes, "application/json"),
             Err(_) => crate::manage::error(http::StatusCode::BAD_REQUEST, "invalid_request"),
         }
-    } else if path == "status" && *request.method == Method::GET {
-        let mut r = request;
-        r.path = "server/status";
-        dispatch_inner(worker, subject, r)
     } else {
         crate::manage::error(http::StatusCode::NOT_FOUND, "not_found")
     };
-    // Rewrite only JSON metadata, never artifact/file bodies. Preserve validators.
+    translate_reply(path, reply, server)
+}
+
+/// Puts a worker's JSON reply in host terms: `server_id` fields carry the host's
+/// server id, and URL fields that still point at a per-server listener path point
+/// at this server's `/v1` path. Other text (console lines, MOTDs, file names,
+/// player input) is never touched. Artifact and file bodies are left alone.
+fn translate_reply(path: &str, mut reply: crate::Reply, server: uuid::Uuid) -> crate::Reply {
+    use serde_json::Value;
+    fn url_field(key: &str) -> bool {
+        key == "url" || key.ends_with("_url") || key.ends_with("Url")
+    }
+    /// Only the path of a relative or absolute URL is considered.
+    fn translate_url(url: &mut String, server: uuid::Uuid) {
+        if url.contains("/v1/servers/") {
+            return;
+        }
+        let start = if url.starts_with('/') {
+            0
+        } else if let Some(scheme) = url.find("://") {
+            match url[scheme + 3..].find('/') {
+                Some(at) => scheme + 3 + at,
+                None => return,
+            }
+        } else {
+            return;
+        };
+        for (old, new) in [
+            ("/api/v3/manage/", "manage/"),
+            ("/api/v2/pack/", "pack/"),
+            ("/resource-packs/", "resource-packs/"),
+        ] {
+            if url[start..].starts_with(old) {
+                url.replace_range(
+                    start..start + old.len(),
+                    &format!("/v1/servers/{server}/{new}"),
+                );
+                return;
+            }
+        }
+    }
+    fn rewrite(v: &mut Value, server: uuid::Uuid) {
+        match v {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    match value {
+                        _ if key == "server_id" => *value = serde_json::json!(server),
+                        Value::String(url) if url_field(key) => translate_url(url, server),
+                        _ => rewrite(value, server),
+                    }
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    rewrite(v, server)
+                }
+            }
+            _ => {}
+        }
+    }
+    // Preserve validators.
     if path != "manage/files/content"
         && reply
             .headers()
             .get("content-type")
             .is_some_and(|v| v == "application/json")
         && let crate::ReplyBody::Bytes(bytes) = reply.body_mut()
-        && let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes)
+        && let Ok(mut value) = serde_json::from_slice::<Value>(bytes)
     {
-        fn rewrite(v: &mut serde_json::Value, server: uuid::Uuid) {
-            match v {
-                serde_json::Value::Object(map) => {
-                    for (key, value) in map {
-                        if key == "server_id" {
-                            *value = serde_json::json!(server);
-                        } else {
-                            rewrite(value, server)
-                        }
-                    }
-                }
-                serde_json::Value::Array(a) => {
-                    for v in a {
-                        rewrite(v, server)
-                    }
-                }
-                serde_json::Value::String(s) if !s.contains("/v1/servers/") => {
-                    for (old, new) in [
-                        ("/api/v3/manage/", "manage/"),
-                        ("/api/v2/pack/", "pack/"),
-                        ("/resource-packs/", "resource-packs/"),
-                    ] {
-                        if let Some(at) = s.find(old) {
-                            s.replace_range(
-                                at..at + old.len(),
-                                &format!("/v1/servers/{server}/{new}"),
-                            );
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
         rewrite(&mut value, server);
         *bytes = serde_json::to_vec(&value).unwrap().into();
         let len = bytes.len();
@@ -407,6 +433,45 @@ mod tests {
             Some(&format!("before={first}&cursor={first}")),
         );
         assert_eq!(invalid.status(), http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn host_translation_leaves_console_lines_and_motds_byte_identical() {
+        let f = Fixture::new();
+        let logs = f._temp.path().join("game/logs");
+        std::fs::create_dir(&logs).unwrap();
+        let line = "<Steve> try /api/v3/manage/files or /resource-packs/a.zip";
+        std::fs::write(logs.join("latest.log"), format!("{line}\n")).unwrap();
+        let server = f.subject.server_id;
+        let body = |reply: crate::Reply| {
+            let crate::ReplyBody::Bytes(bytes) = reply.body() else {
+                panic!("JSON reply");
+            };
+            serde_json::from_slice::<serde_json::Value>(bytes).unwrap()
+        };
+        let anchor = body(f.request(f.subject.clone(), "console", None));
+        let before = format!(
+            "before={}",
+            anchor["data"]["previous_cursor"].as_str().unwrap()
+        );
+        let reply = f.request(f.subject.clone(), "console", Some(&before));
+        let console = body(translate_reply("manage/console", reply, server));
+        assert_eq!(console["data"]["items"][0]["text"], line);
+
+        // A URL field still moves to this server's /v1 path; the MOTD beside it does not.
+        let published = crate::manage::ok(serde_json::json!({
+            "url": "https://play.example:25500/resource-packs/a.zip",
+            "motd": "Packs live at /resource-packs/a.zip",
+        }));
+        let published = body(translate_reply("manage/resource-packs", published, server));
+        assert_eq!(
+            published["data"]["url"],
+            format!("https://play.example:25500/v1/servers/{server}/resource-packs/a.zip")
+        );
+        assert_eq!(
+            published["data"]["motd"],
+            "Packs live at /resource-packs/a.zip"
+        );
     }
 
     #[test]

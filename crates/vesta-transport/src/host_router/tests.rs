@@ -763,6 +763,35 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
             .starts_with(&format!("/v1/servers/{server}/"))
     );
     let ticket_auth = format!("Bearer {}", ticket["ticket"].as_str().unwrap());
+    // A ticket is a credential only for the artifact download it was issued for,
+    // and a misuse elsewhere neither works nor spends it.
+    for (method, path) in [
+        ("GET", format!("/v1/servers/{server}/manage/pack/artifact")),
+        ("POST", format!("/v1/servers/{server}/pack/artifact")),
+        ("GET", format!("/v1/servers/{server}/manage/server")),
+    ] {
+        assert_eq!(
+            wire.request(method, &path, Value::Null, Some(&ticket_auth))
+                .0,
+            401,
+            "{method} {path}"
+        );
+    }
+    // Tickets come only from POST pack/ticket on the host router; the legacy
+    // per-server ticket and identity routes are not reachable through a worker.
+    for path in ["pack/ticket", "pack/../pack/status", "auth/password"] {
+        assert_eq!(
+            wire.request(
+                "GET",
+                &format!("/v1/servers/{server}/{path}"),
+                Value::Null,
+                Some(&owner)
+            )
+            .0,
+            404,
+            "{path}"
+        );
+    }
     assert_eq!(
         wire.request(
             "GET",

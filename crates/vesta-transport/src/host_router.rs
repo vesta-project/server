@@ -7,6 +7,7 @@ use super::*;
 use crate::host_identity::HostIdentity;
 use http::Method;
 use http_body_util::BodyExt;
+use route_table::{Auth, Fence, Handler, Pool, Route, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -28,6 +29,7 @@ mod imports;
 mod owners;
 mod public_access;
 mod removed;
+mod route_table;
 mod startup;
 mod storage;
 pub mod updates;
@@ -655,60 +657,32 @@ fn host_role_name(role: HostRole) -> &'static str {
     }
 }
 
-fn is_enrollment_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/v1/host/sessions"
-            | "/v1/host/sessions/challenge"
-            | "/v1/host/sessions/key-challenge"
-            | "/v1/host/pake/start"
-            | "/v1/host/pake/finish"
-            | "/v1/host/accounts/challenge"
-            | "/v1/host/accounts/complete"
-            | "/v1/host/claim"
-            | "/v1/host/links"
-            | "/v1/host/invites/redeem"
-            | "/v1/host/sign-in"
-    )
-}
-
-fn server_suffix(path: &str) -> Option<&str> {
-    path.strip_prefix("/v1/servers/")?
-        .split_once('/')
-        .map(|(_, suffix)| suffix)
-}
-
-fn is_server_access_read(path: &str) -> bool {
-    matches!(
-        server_suffix(path),
-        Some("manage/roles" | "manage/roles/capabilities" | "manage/default-access")
-    )
-}
-
-fn conditional_worker_read(method: &Method, suffix: &str) -> bool {
-    *method == Method::GET && matches!(suffix, "manage/content" | "manage/files")
+/// Whether the table row's scope admits this account. Handler-scoped rows
+/// are checked by their handler or worker instead.
+fn scope_allows(
+    scope: Scope,
+    owner: Option<HostRole>,
+    capabilities: &std::collections::BTreeSet<vesta_control::identity::Capability>,
+) -> bool {
+    match scope {
+        Scope::Handler => true,
+        Scope::Owner => owner.is_some(),
+        Scope::OwnerOr(delegated) => {
+            owner.is_some() || delegated.iter().any(|c| capabilities.contains(c))
+        }
+    }
 }
 
 fn conditional_read(
+    route: &Route,
     method: &Method,
-    path: &str,
     headers: &http::HeaderMap,
     mut reply: Reply,
 ) -> Reply {
     use http::header::{CONTENT_LENGTH, ETAG, IF_NONE_MATCH};
     use sha2::{Digest, Sha256};
 
-    if *method != Method::GET
-        || reply.status() != StatusCode::OK
-        || !(matches!(
-            path,
-            "/v1/host/manage/capabilities"
-                | "/v1/host/manage/people"
-                | "/v1/host/manage/role-presets"
-        ) || (path.starts_with("/v1/host/manage/people/") && path.ends_with("/memberships"))
-            || is_server_access_read(path)
-            || server_suffix(path).is_some_and(|suffix| conditional_worker_read(method, suffix)))
-    {
+    if *method != Method::GET || reply.status() != StatusCode::OK || !route.etag {
         return reply;
     }
 
@@ -819,8 +793,8 @@ impl Application {
         }
     }
 
-    fn check_update_barrier(&self, method: &Method, path: &str) -> Option<Reply> {
-        if path.starts_with("/v1/host/update") || matches!(*method, Method::GET | Method::HEAD) {
+    fn check_update_barrier(&self, route: &Route, method: &Method) -> Option<Reply> {
+        if route.fence == Fence::Exempt || matches!(*method, Method::GET | Method::HEAD) {
             return None;
         }
         use vesta_control::machine::UpdatePhase;
@@ -831,7 +805,7 @@ impl Application {
                 blockers,
                 ..
             } => {
-                if !is_fenced_during_preparing(path) {
+                if route.fence != Fence::Preparing {
                     return None;
                 }
                 let mut reply = routes::json(json!({
@@ -875,39 +849,26 @@ impl Application {
         if request.headers().contains_key("cookie") {
             return failure(StatusCode::BAD_REQUEST, "invalid_request");
         }
-        // Server pack uploads stream to a host-private file (up to 2 GiB)
-        // instead of the bounded in-memory request body.
-        if request.method() == Method::POST
-            && request.uri().path() == "/v1/host/creates/uploads"
-            && request.uri().query().is_none()
-        {
-            return self.create_upload(request).await;
+        // Only origin-form targets name a resource; `OPTIONS *` does not.
+        if !request.uri().path().starts_with('/') {
+            return failure(StatusCode::BAD_REQUEST, "invalid_request");
         }
-        if request.method() == Method::GET
-            && request.uri().path().starts_with("/v1/servers/")
-            && [
-                "/console/stream",
-                "/files/follow",
-                "/metrics/stream",
-                "/realtime",
-            ]
-            .iter()
-            .any(|s| request.uri().path().ends_with(s))
-        {
-            return self.stream(request, peer).await;
+        let route = route_table::lookup(request.method(), request.uri().path());
+        match route.handler {
+            // Server pack uploads stream to a host-private file (up to 2 GiB)
+            // instead of the bounded in-memory request body.
+            Handler::CreateUpload if request.uri().query().is_none() => {
+                return self.create_upload(route, request).await;
+            }
+            Handler::Stream => return self.stream(request, peer).await,
+            _ => {}
         }
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
-        let jobs = if method == Method::GET
-            && (matches!(
-                path.as_str(),
-                "/v1/host" | "/v1/host/discovery" | "/v1/host/servers"
-            ) || is_server_access_read(&path)
-                || path.starts_with("/v1/host/manage/"))
-        {
-            &self.read_jobs
-        } else if method == Method::POST && is_enrollment_path(&path) {
-            if path.starts_with("/v1/host/sessions") {
+        let jobs = match route.pool {
+            Pool::Read => &self.read_jobs,
+            Pool::Enrollment => &self.enrollment_jobs,
+            Pool::Session => {
                 let decision = self
                     .session_peer_limiter
                     .lock()
@@ -917,10 +878,9 @@ impl Application {
                 if let Err(reply) = Self::check_rate(decision) {
                     return reply;
                 }
+                &self.enrollment_jobs
             }
-            &self.enrollment_jobs
-        } else {
-            &self.jobs
+            Pool::Default => &self.jobs,
         };
         let query = request.uri().query().map(str::to_owned);
         let headers = request.headers().clone();
@@ -928,7 +888,7 @@ impl Application {
             .extensions()
             .get::<Arc<host_pake::Connection>>()
             .cloned();
-        let (budget, maximum) = if path.starts_with("/v1/servers/") {
+        let (budget, maximum) = if route.server() {
             (&self.bodies, 4 * 1024 * 1024)
         } else {
             (&self.host_bodies, 64 * 1024)
@@ -972,6 +932,7 @@ impl Application {
         jobs.execute_for(false, move || {
             let _permit = permit;
             let reply = app.dispatch_sync(
+                route,
                 &method,
                 &path,
                 query.as_deref(),
@@ -980,12 +941,16 @@ impl Application {
                 peer,
                 &bytes,
             );
-            conditional_read(&method, &path, &headers, reply)
+            conditional_read(route, &method, &headers, reply)
         })
         .await
     }
     /// `POST /v1/host/creates/uploads`: owner-only raw server pack archive.
-    async fn create_upload(self: &Arc<Self>, request: Request<Incoming>) -> Reply {
+    async fn create_upload(
+        self: &Arc<Self>,
+        route: &'static Route,
+        request: Request<Incoming>,
+    ) -> Reply {
         let headers = request.headers();
         if headers.get_all("authorization").iter().count() > 1 {
             return failure(StatusCode::UNAUTHORIZED, "invalid_session");
@@ -1002,7 +967,14 @@ impl Application {
         let (send, receive) = tokio::sync::mpsc::channel(2);
         let app = self.clone();
         let job = self.upload_jobs.run(move || {
-            app.create_upload_sync(&token, valid_type, kind.as_deref(), too_large, receive)
+            app.create_upload_sync(
+                route,
+                &token,
+                valid_type,
+                kind.as_deref(),
+                too_large,
+                receive,
+            )
         });
         tokio::pin!(job);
         let feed = async move {
@@ -1028,6 +1000,7 @@ impl Application {
 
     fn create_upload_sync(
         &self,
+        route: &Route,
         token: &str,
         valid_type: bool,
         kind: Option<&str>,
@@ -1041,13 +1014,15 @@ impl Application {
         if let Err(reply) = self.check_device_rate(device.device_id) {
             return reply;
         }
-        if identity
-            .state
-            .host_role(device.account_id)
-            .ok()
-            .flatten()
-            .is_none()
-        {
+        let owner = identity.state.host_role(device.account_id).ok().flatten();
+        let delegated = match route.scope {
+            Scope::OwnerOr(_) => identity
+                .state
+                .host_capabilities(Actor::Account(device.account_id))
+                .unwrap_or_default(),
+            _ => Default::default(),
+        };
+        if !scope_allows(route.scope, owner, &delegated) {
             return failure(StatusCode::FORBIDDEN, "forbidden");
         }
         if !valid_type {
@@ -1123,6 +1098,7 @@ impl Application {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_sync(
         &self,
+        route: &Route,
         method: &Method,
         path: &str,
         query: Option<&str>,
@@ -1134,24 +1110,16 @@ impl Application {
         if self.router.is_stopping() {
             return failure(StatusCode::SERVICE_UNAVAILABLE, "host_stopping");
         }
-        if query.is_some()
-            && !path.starts_with("/v1/servers/")
-            && path != "/v1/host/catalogue/software"
-            && !(method == Method::GET && matches!(path, "/v1/host/servers/removed" | "/v1/here"))
-        {
+        if query.is_some() && !route.query {
             return failure(StatusCode::BAD_REQUEST, "invalid_request");
         }
         if matches!(*method, Method::GET | Method::HEAD) && !bytes.is_empty() {
             return failure(StatusCode::BAD_REQUEST, "invalid_request");
         }
-        if method == Method::GET && path == "/v1/here" {
-            return public_access::here(self, query, peer);
-        }
         let identity = &self.router.identity;
         let state = &identity.state;
         let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
         let pake = h("authorization").and_then(|v| v.strip_prefix("Pake "));
-        let token = routes::bearer(headers);
         macro_rules! input {
             () => {
                 match parse(bytes) {
@@ -1160,97 +1128,87 @@ impl Application {
                 }
             };
         }
-        if method == Method::GET && path == "/v1/host/discovery" {
-            let Ok(s) = state.snapshot() else {
-                return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable");
-            };
-            let mut value = json!({"hostId":s.host_id,"fingerprint":self.tls.fingerprint().unwrap_or_default(),"protocol":"host-v1"});
-            if lan(peer.ip()) {
-                value["name"] = json!(self.router.display_name());
-                value["claimState"] = json!(if s.primary_account_id.is_none() {
-                    "unclaimed"
-                } else {
-                    "claimed"
-                });
+        // Anonymous routes.
+        match route.handler {
+            Handler::Here => return public_access::here(self, query, peer),
+            Handler::Discovery => {
+                let Ok(s) = state.snapshot() else {
+                    return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable");
+                };
+                let mut value = json!({"hostId":s.host_id,"fingerprint":self.tls.fingerprint().unwrap_or_default(),"protocol":"host-v1"});
+                if lan(peer.ip()) {
+                    value["name"] = json!(self.router.display_name());
+                    value["claimState"] = json!(if s.primary_account_id.is_none() {
+                        "unclaimed"
+                    } else {
+                        "claimed"
+                    });
+                }
+                return routes::json(value);
             }
-            return routes::json(value);
-        }
-        if matches!(*method, Method::GET | Method::HEAD)
-            && let Some((id, asset)) = path
-                .strip_prefix("/v1/servers/")
-                .and_then(|r| r.split_once('/'))
-                .filter(|(_, s)| s.starts_with("resource-packs/"))
-        {
-            let worker = Uuid::parse_str(id)
-                .ok()
-                .filter(|id| {
-                    state.server(*id).ok().flatten().is_some_and(|e| {
-                        !matches!(
-                            e.state,
-                            vesta_control::machine::registry::ServerState::Deleted
-                                | vesta_control::machine::registry::ServerState::Disabled
-                        )
+            Handler::PublicResourcePacks => {
+                let (id, asset) = path
+                    .strip_prefix("/v1/servers/")
+                    .and_then(|r| r.split_once('/'))
+                    .unwrap_or_default();
+                let worker = Uuid::parse_str(id)
+                    .ok()
+                    .filter(|id| {
+                        state.server(*id).ok().flatten().is_some_and(|e| {
+                            !matches!(
+                                e.state,
+                                vesta_control::machine::registry::ServerState::Deleted
+                                    | vesta_control::machine::registry::ServerState::Disabled
+                            )
+                        })
                     })
-                })
-                .and_then(|id| {
-                    self.router
-                        .workers
-                        .lock()
-                        .ok()?
-                        .iter()
-                        .find(|w| w.server_id() == id)
-                        .cloned()
-                });
-            if let Some(handle) = worker.and_then(|w| w.public_resource_packs()) {
-                return public_resource_packs::dispatch_handle(
-                    &handle,
-                    method,
-                    &format!("/{asset}"),
-                    self.downloads.global.clone(),
-                );
+                    .and_then(|id| {
+                        self.router
+                            .workers
+                            .lock()
+                            .ok()?
+                            .iter()
+                            .find(|w| w.server_id() == id)
+                            .cloned()
+                    });
+                if let Some(handle) = worker.and_then(|w| w.public_resource_packs()) {
+                    return public_resource_packs::dispatch_handle(
+                        &handle,
+                        method,
+                        &format!("/{asset}"),
+                        self.downloads.global.clone(),
+                    );
+                }
+                return failure(StatusCode::NOT_FOUND, "not_found");
             }
-            return failure(StatusCode::NOT_FOUND, "not_found");
+            _ => {}
         }
         if headers.get_all("authorization").iter().count() > 1 {
             return failure(StatusCode::UNAUTHORIZED, "invalid_session");
         }
-        if method == Method::POST {
-            match path {
-                "/v1/host/sessions/challenge" => {
-                    #[derive(Deserialize)]
-                    #[serde(untagged)]
-                    enum Challenge {
-                        Id(vesta_control::machine::sessions::SessionChallengeRequest),
-                        Key(vesta_control::machine::sessions::SessionKeyChallengeRequest),
+        // Enrollment: proofs in the request, no bearer yet.
+        match route.handler {
+            Handler::SessionChallenge => {
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                enum Challenge {
+                    Id(vesta_control::machine::sessions::SessionChallengeRequest),
+                    Key(vesta_control::machine::sessions::SessionKeyChallengeRequest),
+                }
+                return match input!() {
+                    Challenge::Id(r) => self.identity_output(identity.session_challenge(r), true),
+                    Challenge::Key(r) => {
+                        self.identity_output(identity.session_key_challenge(r), true)
                     }
-                    return match input!() {
-                        Challenge::Id(r) => {
-                            self.identity_output(identity.session_challenge(r), true)
-                        }
-                        Challenge::Key(r) => {
-                            self.identity_output(identity.session_key_challenge(r), true)
-                        }
-                    };
-                }
-                "/v1/host/sessions/key-challenge" => {
-                    return self.identity_output(identity.session_key_challenge(input!()), true);
-                }
-                "/v1/host/sessions" => {
-                    return self.identity_output(identity.session_complete(input!()), true);
-                }
-                _ => {}
+                };
             }
-            if matches!(
-                path,
-                "/v1/host/pake/start"
-                    | "/v1/host/pake/finish"
-                    | "/v1/host/accounts/challenge"
-                    | "/v1/host/accounts/complete"
-                    | "/v1/host/claim"
-                    | "/v1/host/links"
-                    | "/v1/host/invites/redeem"
-                    | "/v1/host/sign-in"
-            ) {
+            Handler::SessionKeyChallenge => {
+                return self.identity_output(identity.session_key_challenge(input!()), true);
+            }
+            Handler::SessionComplete => {
+                return self.identity_output(identity.session_complete(input!()), true);
+            }
+            Handler::Pairing => {
                 let Some(c) = connection.as_ref() else {
                     return failure(StatusCode::UNAUTHORIZED, "pairing_failed");
                 };
@@ -1298,9 +1256,9 @@ impl Application {
                     }
                 };
             }
+            _ => {}
         }
-        if method == Method::GET
-            && path.starts_with("/v1/host/links/")
+        if route.auth == Auth::PakeOrSession
             && let Some(pake) = pake
         {
             let Some(c) = connection else {
@@ -1311,10 +1269,12 @@ impl Application {
             };
             return output(identity.link_status(&c, pake, id));
         }
-        let Some(raw_token) = token else {
+        let Some(raw_token) = routes::bearer(headers) else {
             return failure(StatusCode::UNAUTHORIZED, "invalid_session");
         };
-        let ticket = if path.ends_with("/pack/artifact") {
+        // A pack ticket stands in for its session only on the artifact download
+        // it was issued for. Elsewhere it is not a credential.
+        let ticket = if route.ticket && method == Method::GET {
             self.tickets.lock().unwrap().remove(raw_token)
         } else {
             None
@@ -1338,337 +1298,189 @@ impl Application {
         if let Err(reply) = self.check_device_rate(device.device_id) {
             return reply;
         }
-        if let Some(reply) = self.check_update_barrier(method, path) {
+        if let Some(reply) = self.check_update_barrier(route, method) {
             return reply;
         }
-        if method == Method::GET && path == "/v1/host/realtime" {
-            return failure(StatusCode::NOT_IMPLEMENTED, "realtime_multiplexer_deferred");
-        }
-        if method == Method::DELETE && path == "/v1/host/sessions/current" {
-            return match identity.logout(token) {
-                Ok(()) => no_content(),
-                Err(e) => failure(StatusCode::UNAUTHORIZED, e.0),
-            };
-        }
-        if method == Method::GET && path == "/v1/host/servers" {
-            self.router.refresh_server_states();
-            return match state.visible_servers(device.account_id) {
-                Ok(entries) => routes::json(
-                    json!({"servers":self.router.server_cards(entries),"nextCursor":null}),
-                ),
-                Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
-            };
-        }
-        if path == "/v1/host/servers/removed" || path.starts_with("/v1/host/servers/removed/") {
-            return removed::removed_routes(
-                &self.router,
-                &device,
-                method,
+        // Destructive calls are recorded before they run; without the record they do not run.
+        // The target is the route path only: query text is caller-supplied and never kept.
+        let audit = match route.destructive {
+            Some(action) => match state.begin_destructive_call(
+                action,
+                device.account_id,
+                device.device_id,
                 path,
-                query,
-                headers,
-                bytes,
-            );
+            ) {
+                Ok(sequence) => Some(sequence),
+                Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
+            },
+            None => None,
+        };
+        let reply = self.dispatch_session(
+            route, method, path, query, headers, peer, bytes, token, &device,
+        );
+        if let Some(sequence) = audit {
+            let _ = state.finish_destructive_call(sequence, reply.status().as_u16());
         }
-        if method == Method::DELETE && path.starts_with("/v1/host/servers/") && query.is_none() {
-            return removed::dispatch(&self.router, &device, path, bytes);
-        }
-        if let Some(rest) = path.strip_prefix("/v1/servers/") {
-            // Serialize admission with removal: no request can re-expand worker
-            // grants or enqueue a new job while its worker is being stopped.
-            let access_read =
-                method == Method::GET && query.is_none() && is_server_access_read(path);
-            let _removal = if access_read {
-                None
-            } else {
-                match self.router.removal_lock.lock() {
-                    Ok(lock) => Some(lock),
-                    Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        reply
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_session(
+        &self,
+        route: &Route,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &http::HeaderMap,
+        peer: SocketAddr,
+        bytes: &[u8],
+        token: &str,
+        device: &Device,
+    ) -> Reply {
+        let identity = &self.router.identity;
+        let state = &identity.state;
+        macro_rules! input {
+            () => {
+                match parse(bytes) {
+                    Ok(v) => v,
+                    Err(e) => return e,
                 }
             };
-            let Some((id, suffix)) = rest.split_once('/') else {
-                return failure(StatusCode::NOT_FOUND, "not_found");
-            };
-            let Ok(id) = Uuid::parse_str(id) else {
-                return failure(StatusCode::NOT_FOUND, "not_found");
-            };
-            if !state
-                .effective_role(device.account_id, id)
-                .is_ok_and(|r| r.is_some())
-            {
-                return failure(StatusCode::NOT_FOUND, "not_found");
+        }
+        match route.handler {
+            Handler::Realtime => {
+                return failure(StatusCode::NOT_IMPLEMENTED, "realtime_multiplexer_deferred");
             }
-            if suffix == "manage/enabled" {
-                return enablement::dispatch(&self.router, &device, id, method, query, bytes);
+            Handler::Logout => {
+                return match identity.logout(token) {
+                    Ok(()) => no_content(),
+                    Err(e) => failure(StatusCode::UNAUTHORIZED, e.0),
+                };
             }
-            if suffix == "manage/default-access" {
-                return public_access::settings(&self.router, &device, id, method, query, bytes);
+            Handler::ServerList => {
+                self.router.refresh_server_states();
+                return match state.visible_servers(device.account_id) {
+                    Ok(entries) => routes::json(
+                        json!({"servers":self.router.server_cards(entries),"nextCursor":null}),
+                    ),
+                    Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
+                };
             }
-            if let Some(reply) = access::dispatch(
-                &self.router,
-                &device,
-                id,
-                method,
-                suffix,
-                query,
-                bytes,
-                &self.tls.fingerprint().unwrap_or_default(),
-            ) {
-                return reply;
-            }
-            let worker = self
-                .router
-                .workers
-                .lock()
-                .ok()
-                .and_then(|w| w.iter().find(|w| w.server_id() == id).cloned());
-            let entry = match state.server(id) {
-                Ok(Some(entry)) => entry,
-                _ => return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
-            };
-            let disabled = entry.state == vesta_control::machine::registry::ServerState::Disabled;
-            let worker = worker.filter(|_| !disabled).or_else(|| {
-                self.router
-                    .import_worker(id)
-                    .ok()
-                    .map(|w| Arc::new(w) as Arc<dyn ServerWorker>)
-            });
-            if suffix == "manage/startup" {
-                return startup::dispatch(
-                    state,
-                    &device,
-                    id,
-                    worker.as_deref(),
+            Handler::RemovedServers => {
+                return removed::removed_routes(
+                    &self.router,
+                    device,
                     method,
+                    path,
                     query,
+                    headers,
                     bytes,
                 );
             }
-            if disabled {
-                return failure(StatusCode::CONFLICT, "server_disabled");
-            }
-            let Some(worker) = worker else {
-                return failure(StatusCode::SERVICE_UNAVAILABLE, "worker_unavailable");
-            };
-            let subject = match subject(&self.router, worker.as_ref(), &device) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            if suffix == "manage/storage" && self.router.imports().is_some() {
-                use vesta_control::identity::Capability;
-                if method != Method::GET || query.is_some() || !bytes.is_empty() {
-                    return crate::manage::error(StatusCode::BAD_REQUEST, "invalid_request");
-                }
-                let worker_host = match worker.authorize(subject) {
-                    Ok(host) => host,
-                    Err(error) => return crate::manage::management_error(error),
-                };
-                if let Err(error) = worker_host.management().authorize(
-                    "trusted-worker",
-                    Capability::StorageView,
-                    None,
-                ) {
-                    return crate::manage::management_error(error);
-                }
-                return self.router.storage.server_details(id);
-            }
-            if suffix == "pack/ticket" && *method == Method::POST {
-                let host = match worker.authorize(subject.clone()) {
-                    Ok(host) => host,
-                    Err(error) => return crate::manage::management_error(error),
-                };
-                let allowed = host.with_policy(|policy| {
-                    host.sessions().authenticate(
-                        "trusted-worker",
-                        std::time::Instant::now(),
-                        policy,
-                    )
-                });
-                if !matches!(allowed, Ok(Ok(_))) {
-                    return failure(StatusCode::FORBIDDEN, "pack_access_denied");
-                }
-                use vesta_host_client::rand_core::RngCore;
-                let mut random = [0; 32];
-                vesta_host_client::rand_core::OsRng.fill_bytes(&mut random);
-                let ticket = vesta_host_client::encode(&random);
-                let mut tickets = self.tickets.lock().unwrap();
-                tickets.retain(|_, (_, _, _, until)| *until > std::time::Instant::now());
-                if tickets.len() >= 1024 {
-                    return failure(StatusCode::SERVICE_UNAVAILABLE, "host_busy");
-                }
-                tickets.insert(
-                    ticket.clone(),
-                    (
-                        zeroize::Zeroizing::new(token.to_owned()),
-                        id,
-                        subject.generation,
-                        std::time::Instant::now() + Duration::from_secs(30),
-                    ),
-                );
-                return routes::json(
-                    json!({"ticket":ticket,"artifactUrl":format!("/v1/servers/{id}/pack/artifact")}),
+            Handler::RemoveServer => return removed::dispatch(&self.router, device, path, bytes),
+            Handler::ServerEnablement
+            | Handler::ServerDefaultAccess
+            | Handler::ServerAccess
+            | Handler::ServerStartup
+            | Handler::ServerStorage
+            | Handler::PackTicket
+            | Handler::Worker => {
+                return self.dispatch_server(
+                    route, method, path, query, headers, peer, bytes, token, device,
                 );
             }
-            // Changing server-port in the server's settings: the port must be free on this
-            // machine (no other server holds it, nothing is listening), and the registry,
-            // which allocates ports for new servers, follows the change.
-            let new_port = (suffix == "manage/config/server-properties"
-                && *method == Method::PATCH)
-                .then(|| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-                .flatten()
-                .and_then(|body| {
-                    let value = &body["changes"]["server-port"];
-                    value
-                        .as_u64()
-                        .or_else(|| value.as_str()?.trim().parse().ok())
-                })
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port > 0);
-            let new_port = match new_port {
-                Some(port) => match state.server(id) {
-                    Ok(Some(entry)) if entry.game_port == port => None,
-                    Ok(Some(_)) => {
-                        if state.game_port_taken(id, port).unwrap_or(true) {
-                            return port_conflict("game_port_in_use");
-                        }
-                        let probe = vesta_control::machine::imports::inspection::port_state(
-                            port,
-                            "tcp",
-                            &std::collections::BTreeSet::new(),
-                        );
-                        match probe.state {
-                            "free" => Some(port),
-                            "occupied" => return port_conflict("game_port_in_use"),
-                            _ => return port_conflict("port_state_unknown"),
-                        }
-                    }
-                    _ => None,
-                },
-                None => None,
-            };
-            let reply = crate::worker::dispatch_host(
-                worker.as_ref(),
-                subject,
-                crate::worker::WorkerRequest {
-                    method,
-                    path: suffix,
-                    query,
-                    body: bytes,
-                    idempotency_key: h("idempotency-key"),
-                    if_match: h("if-match"),
-                    if_none_match: if conditional_worker_read(method, suffix) {
-                        None
-                    } else {
-                        h("if-none-match")
-                    },
-                    range: h("range"),
-                    if_range: h("if-range"),
-                },
-                self.tls.clone(),
-                peer.ip(),
-                self.downloads.clone(),
-            );
-            if let Some(port) = new_port {
-                // 202 means the edit still awaits confirmation; only a finished edit moves the port.
-                if reply.status() == StatusCode::OK {
-                    // A race with another server taking the port leaves the registry as it was;
-                    // the next start reports the clash.
-                    let _ = state.observe_game_port(id, port);
+            Handler::HostAccess => {
+                let actor = Actor::Account(device.account_id);
+                let suffix = path.strip_prefix("/v1/host/manage/").unwrap_or_default();
+                if method == Method::GET {
+                    return host_access::dispatch(
+                        &self.router,
+                        actor,
+                        method,
+                        suffix,
+                        query,
+                        bytes,
+                    );
                 }
+                let _admission = match self.router.removal_lock.lock() {
+                    Ok(lock) => lock,
+                    Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                };
+                return host_access::dispatch(&self.router, actor, method, suffix, query, bytes);
             }
-            return reply;
+            _ => {}
         }
         use vesta_control::identity::Capability;
         let actor = Actor::Account(device.account_id);
-        if let Some(suffix) = path.strip_prefix("/v1/host/manage/") {
-            if method == Method::GET {
-                return host_access::dispatch(&self.router, actor, method, suffix, query, bytes);
-            }
-            let _admission = match self.router.removal_lock.lock() {
-                Ok(lock) => lock,
-                Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-            };
-            return host_access::dispatch(&self.router, actor, method, suffix, query, bytes);
-        }
         let owner = state.host_role(device.account_id).ok().flatten();
         let host_caps = match state.host_capabilities(actor) {
             Ok(caps) => caps,
             Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
         };
-        if method == Method::GET && path == "/v1/host" {
-            if !host_caps.contains(&Capability::HostView) {
-                return failure(StatusCode::FORBIDDEN, "forbidden");
-            }
-            let Ok(s) = state.snapshot() else {
-                return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable");
-            };
-            let mut capabilities = vec![
-                "host-access",
-                "role-presets",
-                "server-enablement",
-                "public-access",
-                "folders",
-                "import-inspect",
-                "resource-plan",
-                "removed-server-retention",
-                "console-history",
-                "host-updates",
-            ];
-            if self.router.imports.is_some() {
-                capabilities.extend(["removed-servers", "server-purge", "storage"]);
-                capabilities.push("import-jobs");
-                // Removal needs the job store (busy checks, servers root); listed so launchers
-                // can tell an older machine (no route) from a server that is already gone (404).
-                capabilities.push("server-remove");
-                if self.router.creator.is_some() && self.router.catalogue.is_some() {
-                    capabilities.push("create-jobs");
+        match route.handler {
+            Handler::HostInfo => {
+                if !host_caps.contains(&Capability::HostView) {
+                    return failure(StatusCode::FORBIDDEN, "forbidden");
                 }
-            }
-            if self.router.imports.is_some() {
-                capabilities.extend(["server-storage", "storage-cleanup"]);
-            }
-            let mut value = json!({"hostId":s.host_id,"name":self.router.display_name(),"fingerprint":self.tls.fingerprint().unwrap_or_default(),"endpoints":[],"authGeneration":s.auth_generation.to_string(),"revision":s.revision.to_string(),"role":owner.map(host_role_name),"capabilities":capabilities});
-            value["hostCapabilities"] =
-                json!(host_caps.iter().map(|cap| cap.id()).collect::<Vec<_>>());
-            if host_caps.contains(&Capability::HostSettingsEdit) {
-                let Ok(settings) = state.settings() else {
+                let Ok(s) = state.snapshot() else {
                     return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable");
                 };
-                value["newDeviceSignIn"] = json!(settings.new_device_sign_in);
-                value["removedServerRetentionDays"] = json!(settings.removed_server_retention_days);
-                value["defaultOnAgentStart"] = json!(settings.default_on_agent_start);
+                let mut capabilities = vec![
+                    "host-access",
+                    "role-presets",
+                    "server-enablement",
+                    "public-access",
+                    "folders",
+                    "import-inspect",
+                    "resource-plan",
+                    "removed-server-retention",
+                    "console-history",
+                    "host-updates",
+                ];
+                if self.router.imports.is_some() {
+                    capabilities.extend(["removed-servers", "server-purge", "storage"]);
+                    capabilities.push("import-jobs");
+                    // Removal needs the job store (busy checks, servers root); listed so launchers
+                    // can tell an older machine (no route) from a server that is already gone (404).
+                    capabilities.push("server-remove");
+                    if self.router.creator.is_some() && self.router.catalogue.is_some() {
+                        capabilities.push("create-jobs");
+                    }
+                }
+                if self.router.imports.is_some() {
+                    capabilities.extend(["server-storage", "storage-cleanup"]);
+                }
+                let mut value = json!({"hostId":s.host_id,"name":self.router.display_name(),"fingerprint":self.tls.fingerprint().unwrap_or_default(),"endpoints":[],"authGeneration":s.auth_generation.to_string(),"revision":s.revision.to_string(),"role":owner.map(host_role_name),"capabilities":capabilities});
+                value["hostCapabilities"] =
+                    json!(host_caps.iter().map(|cap| cap.id()).collect::<Vec<_>>());
+                if host_caps.contains(&Capability::HostSettingsEdit) {
+                    let Ok(settings) = state.settings() else {
+                        return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable");
+                    };
+                    value["newDeviceSignIn"] = json!(settings.new_device_sign_in);
+                    value["removedServerRetentionDays"] =
+                        json!(settings.removed_server_retention_days);
+                    value["defaultOnAgentStart"] = json!(settings.default_on_agent_start);
+                }
+                return routes::json(value);
             }
-            return routes::json(value);
+            Handler::Update => {
+                return updates::dispatch(&self.router, actor, &host_caps, method, path, bytes);
+            }
+            _ => {}
         }
-        if path == "/v1/host/update" || path.starts_with("/v1/host/update/") {
-            return updates::dispatch(&self.router, actor, &host_caps, method, path, bytes);
-        }
-        let delegated = (method == Method::PATCH
-            && path == "/v1/host"
-            && host_caps.contains(&Capability::HostSettingsEdit))
-            || ((path.starts_with("/v1/host/catalogue/") || path.starts_with("/v1/host/creates/"))
-                && host_caps.contains(&Capability::HostServersCreate))
-            || (method == Method::GET
-                && path == "/v1/host/devices"
-                && (host_caps.contains(&Capability::HostAccessManage)
-                    || host_caps.contains(&Capability::DevicesRevoke)))
-            || (method == Method::DELETE
-                && path.starts_with("/v1/host/devices/")
-                && host_caps.contains(&Capability::DevicesRevoke));
-        if owner.is_none() && !delegated {
+        if !scope_allows(route.scope, owner, &host_caps) {
             return failure(StatusCode::FORBIDDEN, "forbidden");
         }
-        if method == Method::POST && path == "/v1/host/storage/cleanup" {
-            return storage::cleanup(&self.router, &device, query, headers, bytes);
-        }
-        if path == "/v1/host/storage" || path.starts_with("/v1/host/storage/") {
-            return storage::dispatch(&self.router, method, path, bytes);
-        }
-        if path.starts_with("/v1/host/catalogue/") || path.starts_with("/v1/host/creates/") {
-            return creates::dispatch(&self.router, &device, method, path, query, headers, bytes);
-        }
-        if method == Method::PATCH && path == "/v1/host" {
-            return match state.update_settings(Actor::Account(device.account_id), input!()) {
+        match route.handler {
+            Handler::StorageCleanup => {
+                storage::cleanup(&self.router, device, query, headers, bytes)
+            }
+            Handler::Storage => storage::dispatch(&self.router, method, path, bytes),
+            Handler::Creates => {
+                creates::dispatch(&self.router, device, method, path, query, headers, bytes)
+            }
+            Handler::HostSettings => match state.update_settings(actor, input!()) {
                 Ok(settings) => match state.snapshot() {
                     Ok(s) => routes::json(
                         json!({"hostId":s.host_id,"name":self.router.display_name(),"newDeviceSignIn":settings.new_device_sign_in,"removedServerRetentionDays":settings.removed_server_retention_days,"defaultOnAgentStart":settings.default_on_agent_start,"revision":s.revision.to_string()}),
@@ -1679,107 +1491,270 @@ impl Application {
                     failure(StatusCode::BAD_REQUEST, "invalid_request")
                 }
                 Err(_) => failure(StatusCode::FORBIDDEN, "forbidden"),
-            };
-        }
-        if method == Method::GET && path == "/v1/host/owners" {
-            return match state.owners(Actor::Account(device.account_id)) {
+            },
+            Handler::OwnersList => match state.owners(actor) {
                 Ok(owners) => routes::json(
                     json!({"owners":owners.into_iter().map(|o|json!({"accountId":o.account_id,"role":host_role_name(o.role),"name":o.name})).collect::<Vec<_>>()}),
                 ),
                 Err(_) => failure(StatusCode::FORBIDDEN, "forbidden"),
-            };
-        }
-        if let Some(reply) =
-            self.ownership
-                .dispatch(&self.router, &device, method, path, headers, bytes)
-        {
-            return reply;
-        }
-        if path.starts_with("/v1/host/folders/") || path.starts_with("/v1/host/imports/") {
-            return imports::dispatch(&self.router, &device, method, path, headers, bytes);
-        }
-        if method == Method::GET && path == "/v1/host/devices" {
-            return match state.devices(Actor::Account(device.account_id)) {
+            },
+            Handler::Ownership => self
+                .ownership
+                .dispatch(&self.router, device, method, path, headers, bytes)
+                .unwrap_or_else(|| failure(StatusCode::NOT_FOUND, "not_found")),
+            Handler::Imports => {
+                imports::dispatch(&self.router, device, method, path, headers, bytes)
+            }
+            Handler::Devices => match state.devices(actor) {
                 Ok(devices) => routes::json(
                     json!({"devices":devices.into_iter().map(|d|json!({"deviceId":d.device_id,"accountId":d.account_id,"name":d.name,"revoked":d.revoked_at_ms.is_some(),"createdAt":chrono::DateTime::from_timestamp_millis(d.created_at_ms).map(|d|d.to_rfc3339())})).collect::<Vec<_>>(),"nextCursor":null}),
                 ),
                 Err(_) => failure(StatusCode::FORBIDDEN, "forbidden"),
-            };
-        }
-        if method == Method::DELETE && path.starts_with("/v1/host/devices/") {
-            let Ok(id) = Uuid::parse_str(path.trim_start_matches("/v1/host/devices/")) else {
-                return failure(StatusCode::BAD_REQUEST, "invalid_request");
-            };
-            return match state.revoke_device(Actor::Account(device.account_id), id) {
-                Ok(_) => self
-                    .router
-                    .refresh_worker_policies(None)
-                    .map_or_else(|reply| reply, |_| no_content()),
-                Err(_) => failure(StatusCode::FORBIDDEN, "forbidden"),
-            };
-        }
-        if method == Method::POST && path == "/v1/host/link-codes" {
-            return output(identity.owner_link_code(token, input!()));
-        }
-        if let Some(rest) = path.strip_prefix("/v1/host/links/") {
-            let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
-            let Ok(id) = Uuid::parse_str(id) else {
-                return failure(StatusCode::BAD_REQUEST, "invalid_request");
-            };
-            if method == Method::GET && action.is_empty() {
-                return output(identity.owner_link_status(token, id));
+            },
+            Handler::RevokeDevice => {
+                let Ok(id) = Uuid::parse_str(path.trim_start_matches("/v1/host/devices/")) else {
+                    return failure(StatusCode::BAD_REQUEST, "invalid_request");
+                };
+                match state.revoke_device(actor, id) {
+                    Ok(_) => self
+                        .router
+                        .refresh_worker_policies(None)
+                        .map_or_else(|reply| reply, |_| no_content()),
+                    Err(_) => failure(StatusCode::FORBIDDEN, "forbidden"),
+                }
             }
-            if method == Method::POST && action == "approve" {
-                return output(identity.owner_approve_link(token, id, input!()));
+            Handler::LinkCodes => output(identity.owner_link_code(token, input!())),
+            Handler::Links => {
+                let rest = path.strip_prefix("/v1/host/links/").unwrap_or_default();
+                let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+                let Ok(id) = Uuid::parse_str(id) else {
+                    return failure(StatusCode::BAD_REQUEST, "invalid_request");
+                };
+                if method == Method::GET && action.is_empty() {
+                    return output(identity.owner_link_status(token, id));
+                }
+                if method == Method::POST && action == "approve" {
+                    return output(identity.owner_approve_link(token, id, input!()));
+                }
+                failure(StatusCode::NOT_FOUND, "not_found")
             }
+            _ => failure(StatusCode::NOT_FOUND, "not_found"),
         }
-        failure(StatusCode::NOT_FOUND, "not_found")
     }
-}
-fn is_fenced_during_preparing(path: &str) -> bool {
-    if path.starts_with("/v1/host/imports/")
-        || path.starts_with("/v1/host/creates/")
-        || path.starts_with("/v1/host/servers/")
-        || path == "/v1/host/storage/cleanup"
-    {
-        return true;
-    }
-    if let Some(rest) = path.strip_prefix("/v1/servers/")
-        && let Some((_, suffix)) = rest.split_once('/')
-    {
-        // Live game console commands remain allowed while preparing; heavy server
-        // lifecycle, software, backup, pack, and file mutations are fenced.
-        if suffix == "manage/console/command" {
-            return false;
-        }
-        return suffix.starts_with("manage/software")
-            || suffix.starts_with("manage/backups")
-            || suffix.starts_with("manage/restore")
-            || suffix.starts_with("manage/files")
-            || suffix.starts_with("manage/sftp")
-            || suffix.starts_with("manage/pack")
-            || suffix.starts_with("manage/modpack")
-            || suffix.starts_with("manage/resource-packs")
-            || suffix.starts_with("manage/operations")
-            || suffix.starts_with("manage/lifecycle")
-            || suffix == "manage/enabled"
-            || matches!(
-                suffix,
-                "manage/start"
-                    | "manage/stop"
-                    | "manage/restart"
-                    | "manage/kill"
-                    | "manage/server/start"
-                    | "manage/server/stop"
-                    | "manage/server/restart"
-                    | "manage/server/kill"
-            );
-    }
-    false
-}
 
+    /// `/v1/servers/{serverId}/...`: answered by the host or forwarded to the worker.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_server(
+        &self,
+        route: &Route,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &http::HeaderMap,
+        peer: SocketAddr,
+        bytes: &[u8],
+        token: &str,
+        device: &Device,
+    ) -> Reply {
+        let state = &self.router.identity.state;
+        let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let rest = path.strip_prefix("/v1/servers/").unwrap_or_default();
+        // Serialize admission with removal: no request can re-expand worker
+        // grants or enqueue a new job while its worker is being stopped.
+        let access_read = route.pool == Pool::Read && query.is_none();
+        let _removal = if access_read {
+            None
+        } else {
+            match self.router.removal_lock.lock() {
+                Ok(lock) => Some(lock),
+                Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            }
+        };
+        let Some((id, suffix)) = rest.split_once('/') else {
+            return failure(StatusCode::NOT_FOUND, "not_found");
+        };
+        let Ok(id) = Uuid::parse_str(id) else {
+            return failure(StatusCode::NOT_FOUND, "not_found");
+        };
+        if !state
+            .effective_role(device.account_id, id)
+            .is_ok_and(|r| r.is_some())
+        {
+            return failure(StatusCode::NOT_FOUND, "not_found");
+        }
+        match route.handler {
+            Handler::ServerEnablement => {
+                return enablement::dispatch(&self.router, device, id, method, query, bytes);
+            }
+            Handler::ServerDefaultAccess => {
+                return public_access::settings(&self.router, device, id, method, query, bytes);
+            }
+            Handler::ServerAccess => {
+                return access::dispatch(
+                    &self.router,
+                    device,
+                    id,
+                    method,
+                    suffix,
+                    query,
+                    bytes,
+                    &self.tls.fingerprint().unwrap_or_default(),
+                )
+                .unwrap_or_else(|| failure(StatusCode::NOT_FOUND, "not_found"));
+            }
+            _ => {}
+        }
+        let worker = self
+            .router
+            .workers
+            .lock()
+            .ok()
+            .and_then(|w| w.iter().find(|w| w.server_id() == id).cloned());
+        let entry = match state.server(id) {
+            Ok(Some(entry)) => entry,
+            _ => return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
+        };
+        let disabled = entry.state == vesta_control::machine::registry::ServerState::Disabled;
+        let worker = worker.filter(|_| !disabled).or_else(|| {
+            self.router
+                .import_worker(id)
+                .ok()
+                .map(|w| Arc::new(w) as Arc<dyn ServerWorker>)
+        });
+        if route.handler == Handler::ServerStartup {
+            return startup::dispatch(state, device, id, worker.as_deref(), method, query, bytes);
+        }
+        if disabled {
+            return failure(StatusCode::CONFLICT, "server_disabled");
+        }
+        let Some(worker) = worker else {
+            return failure(StatusCode::SERVICE_UNAVAILABLE, "worker_unavailable");
+        };
+        let subject = match subject(&self.router, worker.as_ref(), device) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        if route.handler == Handler::ServerStorage && self.router.imports().is_some() {
+            use vesta_control::identity::Capability;
+            if method != Method::GET || query.is_some() || !bytes.is_empty() {
+                return crate::manage::error(StatusCode::BAD_REQUEST, "invalid_request");
+            }
+            let worker_host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            if let Err(error) =
+                worker_host
+                    .management()
+                    .authorize("trusted-worker", Capability::StorageView, None)
+            {
+                return crate::manage::management_error(error);
+            }
+            return self.router.storage.server_details(id);
+        }
+        if route.handler == Handler::PackTicket {
+            let host = match worker.authorize(subject.clone()) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            let allowed = host.with_policy(|policy| {
+                host.sessions()
+                    .authenticate("trusted-worker", std::time::Instant::now(), policy)
+            });
+            if !matches!(allowed, Ok(Ok(_))) {
+                return failure(StatusCode::FORBIDDEN, "pack_access_denied");
+            }
+            use vesta_host_client::rand_core::RngCore;
+            let mut random = [0; 32];
+            vesta_host_client::rand_core::OsRng.fill_bytes(&mut random);
+            let ticket = vesta_host_client::encode(&random);
+            let mut tickets = self.tickets.lock().unwrap();
+            tickets.retain(|_, (_, _, _, until)| *until > std::time::Instant::now());
+            if tickets.len() >= 1024 {
+                return failure(StatusCode::SERVICE_UNAVAILABLE, "host_busy");
+            }
+            tickets.insert(
+                ticket.clone(),
+                (
+                    zeroize::Zeroizing::new(token.to_owned()),
+                    id,
+                    subject.generation,
+                    std::time::Instant::now() + Duration::from_secs(30),
+                ),
+            );
+            return routes::json(
+                json!({"ticket":ticket,"artifactUrl":format!("/v1/servers/{id}/pack/artifact")}),
+            );
+        }
+        // Changing server-port in the server's settings: the port must be free on this
+        // machine (no other server holds it, nothing is listening), and the registry,
+        // which allocates ports for new servers, follows the change.
+        let new_port = (suffix == "manage/config/server-properties" && *method == Method::PATCH)
+            .then(|| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .flatten()
+            .and_then(|body| {
+                let value = &body["changes"]["server-port"];
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.trim().parse().ok())
+            })
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0);
+        let new_port = match new_port {
+            Some(port) => match state.server(id) {
+                Ok(Some(entry)) if entry.game_port == port => None,
+                Ok(Some(_)) => {
+                    if state.game_port_taken(id, port).unwrap_or(true) {
+                        return port_conflict("game_port_in_use");
+                    }
+                    let probe = vesta_control::machine::imports::inspection::port_state(
+                        port,
+                        "tcp",
+                        &std::collections::BTreeSet::new(),
+                    );
+                    match probe.state {
+                        "free" => Some(port),
+                        "occupied" => return port_conflict("game_port_in_use"),
+                        _ => return port_conflict("port_state_unknown"),
+                    }
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let reply = crate::worker::dispatch_host(
+            worker.as_ref(),
+            subject,
+            crate::worker::WorkerRequest {
+                method,
+                path: suffix,
+                query,
+                body: bytes,
+                idempotency_key: h("idempotency-key"),
+                if_match: h("if-match"),
+                // The host answers conditional worker reads itself, over the translated data.
+                if_none_match: if route.etag { None } else { h("if-none-match") },
+                range: h("range"),
+                if_range: h("if-range"),
+            },
+            self.tls.clone(),
+            peer.ip(),
+            self.downloads.clone(),
+        );
+        if let Some(port) = new_port {
+            // 202 means the edit still awaits confirmation; only a finished edit moves the port.
+            if reply.status() == StatusCode::OK {
+                // A race with another server taking the port leaves the registry as it was;
+                // the next start reports the clash.
+                let _ = state.observe_game_port(id, port);
+            }
+        }
+        reply
+    }
+}
 fn lan(ip: std::net::IpAddr) -> bool {
-    match ip {
+    // A dual-stack listener reports IPv4 peers as IPv4-mapped IPv6 addresses.
+    match ip.to_canonical() {
         std::net::IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
         std::net::IpAddr::V6(v) => {
             v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local()

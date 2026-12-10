@@ -15,6 +15,7 @@ pub mod storage;
 pub mod accounts;
 pub mod claim;
 pub mod creates;
+pub mod destructive_calls;
 pub mod imports;
 pub mod invites;
 pub mod link;
