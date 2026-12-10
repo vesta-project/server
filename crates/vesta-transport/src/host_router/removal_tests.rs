@@ -361,12 +361,12 @@ fn req_host_management_wire_grants_memberships_and_disables_one_server() {
     assert_eq!(view["data"]["can_manage"], false);
     let (status, reply) = host.call(
         "GET",
-        &format!("/v1/servers/{server}/manage/server"),
+        &format!("/v1/servers/{server}/appearance"),
         Value::Null,
         &host.stranger,
     );
     assert_eq!(status, 409);
-    assert_eq!(reply["error"]["code"], "server_disabled");
+    assert_eq!(reply["code"], "server_disabled");
 }
 
 #[test]

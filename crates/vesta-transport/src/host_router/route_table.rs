@@ -171,7 +171,6 @@ pub(super) enum Handler {
     PackTicket,
     PackSync,
     PackArtifact,
-    Worker,
     HostInfo,
     Update,
     HostSettings,
@@ -274,9 +273,7 @@ impl Route {
     /// a generic `title` (`problem::anonymous`, applied by the router).
     pub fn problem_errors(&self) -> bool {
         self.native()
-            || matches!(self.handler, Handler::Stream(_))
-                && !self.path.contains("/manage/")
-                && !self.path.ends_with("/realtime")
+            || matches!(self.handler, Handler::Stream(_)) && !self.path.ends_with("/realtime")
             || matches!(
                 self.handler,
                 Handler::OwnersList
@@ -380,18 +377,19 @@ const fn retired(verb: Verb, path: &'static str) -> Route {
         ..row(verb, path, Handler::Retired)
     }
 }
-/// Per-server route: queries pass through to the handler or worker.
+/// A removed path outside the Host's `/v1` API: `410 legacy_endpoint_removed`
+/// for any caller, with no session needed.
+const fn retired_anonymous(path: &'static str) -> Route {
+    Route {
+        auth: Auth::Public,
+        ..retired(Verb::Any, path)
+    }
+}
+/// Per-server route: queries pass through to the handler.
 const fn server(verb: Verb, path: &'static str, handler: Handler) -> Route {
     Route {
         query: true,
         ..row(verb, path, handler)
-    }
-}
-/// Per-server area whose mutations the update fence refuses while preparing.
-const fn fenced(path: &'static str) -> Route {
-    Route {
-        fence: Fence::Preparing,
-        ..server(Verb::Any, path, Handler::Worker)
     }
 }
 /// Per-server conditional read answered by the host.
@@ -627,22 +625,11 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/servers/{id}/metrics/stream",
         H::NativeMethod("GET"),
     ),
-    // Existing Host names use the same producers until the alias prune.
-    server(
-        V::Get,
-        "/v1/servers/{id}/manage/console/stream",
-        H::Stream(StreamKind::Console),
-    ),
-    server(
-        V::Get,
-        "/v1/servers/{id}/manage/files/follow",
-        H::Stream(StreamKind::FileFollow),
-    ),
-    server(
-        V::Get,
-        "/v1/servers/{id}/manage/metrics/stream",
-        H::Stream(StreamKind::Metrics),
-    ),
+    // The old `manage/` stream aliases are retired: the native stream rows
+    // above replace them.
+    retired(V::Any, "/v1/servers/{id}/manage/console/stream"),
+    retired(V::Any, "/v1/servers/{id}/manage/files/follow"),
+    retired(V::Any, "/v1/servers/{id}/manage/metrics/stream"),
     server(
         V::Get,
         "/v1/servers/{id}/realtime",
@@ -1751,146 +1738,21 @@ pub(super) static ROUTES: &[Route] = &[
         "/v1/servers/{id}/pack/ticket",
         H::NativeMethod("POST"),
     ),
-    // One server, forwarded to its worker.
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("files.delete"),
-        ..server(V::Post, "/v1/servers/{id}/manage/files/delete", H::Worker)
-    },
-    Route {
-        destructive: Some("world.new"),
-        ..server(V::Post, "/v1/servers/{id}/manage/world/new", H::Worker)
-    },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("lifecycle.kill"),
-        ..server(V::Post, "/v1/servers/{id}/manage/lifecycle/kill", H::Worker)
-    },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("backups.restore_in_place"),
-        ..server(
-            V::Post,
-            "/v1/servers/{id}/manage/backups/jobs/{id}/confirm",
-            H::Worker,
-        )
-    },
-    Route {
-        etag: true,
-        fence: Fence::Preparing,
-        ..server(V::Get, "/v1/servers/{id}/manage/files", H::Worker)
-    },
-    Route {
-        etag: true,
-        ..server(V::Get, "/v1/servers/{id}/manage/content", H::Worker)
-    },
-    // The old software changes replace the server's launch: audited like the
-    // v1 apply. Their plan routes change nothing.
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("software.apply"),
-        ..server(V::Post, "/v1/servers/{id}/manage/software/apply", H::Worker)
-    },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("software.rollback"),
-        ..server(
-            V::Post,
-            "/v1/servers/{id}/manage/software/rollback",
-            H::Worker,
-        )
-    },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("software.custom_jar"),
-        ..server(
-            V::Post,
-            "/v1/servers/{id}/manage/software/custom-jar/apply",
-            H::Worker,
-        )
-    },
-    // The old pack changes that overwrite the server's files or publish a
-    // release: audited like their v1 routes.
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("pack.install"),
-        ..server(
-            V::Post,
-            "/v1/servers/{id}/manage/pack/install/apply",
-            H::Worker,
-        )
-    },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("pack.publish"),
-        ..server(V::Post, "/v1/servers/{id}/manage/pack/publish", H::Worker)
-    },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("pack.publish"),
-        ..server(
-            V::Post,
-            "/v1/servers/{id}/manage/pack/provider/publish",
-            H::Worker,
-        )
-    },
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("pack.unlink"),
-        ..server(
-            V::Post,
-            "/v1/servers/{id}/manage/pack/server-link/unlink",
-            H::Worker,
-        )
-    },
-    fenced("/v1/servers/{id}/manage/software"),
-    fenced("/v1/servers/{id}/manage/software/*"),
-    fenced("/v1/servers/{id}/manage/backups"),
-    fenced("/v1/servers/{id}/manage/backups/*"),
-    fenced("/v1/servers/{id}/manage/restore"),
-    fenced("/v1/servers/{id}/manage/restore/*"),
-    fenced("/v1/servers/{id}/manage/files"),
-    fenced("/v1/servers/{id}/manage/files/*"),
-    // The old key revocation: audited like its v1 route.
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("sftp.key.revoke"),
-        ..server(
-            V::Delete,
-            "/v1/servers/{id}/manage/sftp/keys/{id}",
-            H::Worker,
-        )
-    },
-    fenced("/v1/servers/{id}/manage/sftp"),
-    fenced("/v1/servers/{id}/manage/sftp/*"),
-    fenced("/v1/servers/{id}/manage/pack"),
-    fenced("/v1/servers/{id}/manage/pack/*"),
-    fenced("/v1/servers/{id}/manage/modpack"),
-    fenced("/v1/servers/{id}/manage/modpack/*"),
-    // The old apply changes what players are sent: audited like its v1 route.
-    Route {
-        fence: Fence::Preparing,
-        destructive: Some("resource_pack.apply"),
-        ..server(
-            V::Post,
-            "/v1/servers/{id}/manage/resource-packs/apply",
-            H::Worker,
-        )
-    },
-    fenced("/v1/servers/{id}/manage/resource-packs"),
-    fenced("/v1/servers/{id}/manage/resource-packs/*"),
-    fenced("/v1/servers/{id}/manage/operations"),
-    fenced("/v1/servers/{id}/manage/operations/*"),
-    fenced("/v1/servers/{id}/manage/lifecycle"),
-    fenced("/v1/servers/{id}/manage/lifecycle/*"),
-    row(
-        V::Post,
-        "/v1/servers/{id}/manage/notifications/acknowledge",
-        H::Retired,
-    ),
-    // Everything else on a server: console, players, config, metrics, status,
-    // discovery, pack status and the rest of the worker's management routes.
-    server(V::Any, "/v1/servers/*", H::Worker),
+    // The old per-server `manage/` family that the Host forwarded to a
+    // worker (files, world, lifecycle, backups, software, pack, content,
+    // console, players, config, metrics, status, sftp, resource packs, and
+    // the rest) is retired: the native `/v1/servers/{id}/...` rows above
+    // replace it. The Host-answered `manage/` rows above (access, startup,
+    // storage, enablement) sit ahead of this and still have handlers. A
+    // retired row is never fenced, audited or gated.
+    retired(V::Any, "/v1/servers/{id}/manage"),
+    retired(V::Any, "/v1/servers/{id}/manage/*"),
+    // The three worker reads outside `manage/` that the same forwarding
+    // mapped to the per-server listener's `/api/v3/status`,
+    // `/api/v2/pack/status` and `/api/v2/discovery`.
+    retired(V::Any, "/v1/servers/{id}/status"),
+    retired(V::Any, "/v1/servers/{id}/pack/status"),
+    retired(V::Any, "/v1/servers/{id}/discovery"),
     // Host people and Host roles (presets) on native paths
     // (`host-people-v1`): the handler checks Host access as the old routes
     // do. Changes take the Host revision in `If-Match`; the ones that take
@@ -2202,6 +2064,15 @@ pub(super) static ROUTES: &[Route] = &[
         ..owner(V::Get, "/v1/host/links/*", H::Links)
     },
     owner(V::Any, "/v1/host/links/*", H::Links),
+    // The pre-Host `/api/v1`, `/api/v2` and `/api/v3` families (the per-server
+    // listener's API) do not exist on the Host. They answer 410 to anyone,
+    // with or without a session, instead of 403 or 404.
+    retired_anonymous("/api/v1"),
+    retired_anonymous("/api/v1/*"),
+    retired_anonymous("/api/v2"),
+    retired_anonymous("/api/v2/*"),
+    retired_anonymous("/api/v3"),
+    retired_anonymous("/api/v3/*"),
     // Anything else: owners get 404, everyone else 403.
     owner(V::Any, "/*", H::NotFound),
 ];
@@ -2216,6 +2087,16 @@ pub(super) static ENABLEMENT_FENCE: Route = Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A removed path: `410`, and never audited, fenced or scope-gated.
+    fn assert_retired(method: &Method, path: &str) {
+        let route = lookup(method, path);
+        assert_eq!(
+            (route.handler, route.destructive, route.fence, route.scope),
+            (Handler::Retired, None, Fence::Exempt, Scope::Handler),
+            "{method} {path}"
+        );
+    }
 
     /// File reads run in the read pool and are never fenced; every change is
     /// refused while an update prepares; only emptying the trash is irreversible
@@ -2348,11 +2229,7 @@ mod tests {
         }
         let follow = lookup(&Method::GET, &format!("{server}/files/follow"));
         assert_eq!(follow.handler, Handler::Stream(StreamKind::FileFollow));
-        let old = lookup(&Method::POST, &format!("{server}/manage/files/delete"));
-        assert_eq!(
-            (old.handler, old.destructive),
-            (Handler::Worker, Some("files.delete"))
-        );
+        assert_retired(&Method::POST, &format!("{server}/manage/files/delete"));
     }
 
     /// Removal is soft and audited; purge has its own capability, not an owner
@@ -2715,14 +2592,13 @@ mod tests {
             );
         }
 
-        // The old routes are unchanged.
-        let old = lookup(
+        // The old routes are retired.
+        assert_retired(
             &Method::POST,
             &format!("{server}/manage/backups/jobs/x/confirm"),
         );
-        assert_eq!(old.destructive, Some("backups.restore_in_place"));
-        let old = lookup(&Method::POST, &format!("{server}/manage/world/new"));
-        assert_eq!(old.handler, Handler::Worker);
+        assert_retired(&Method::POST, &format!("{server}/manage/world/new"));
+        assert_retired(&Method::POST, &format!("{server}/manage/lifecycle/kill"));
     }
 
     #[test]
@@ -2798,29 +2674,19 @@ mod tests {
                 "{method} {path}"
             );
         }
-        // Old routes keep working, fenced as before; the ones that replace
-        // the server's launch are now audited too.
-        for (path, destructive) in [
-            ("manage/software/apply", Some("software.apply")),
-            ("manage/software/rollback", Some("software.rollback")),
-            (
-                "manage/software/custom-jar/apply",
-                Some("software.custom_jar"),
-            ),
-            ("manage/software/plan", None),
-            ("manage/software/rollback/plan", None),
-            ("manage/software/custom-jar/plan", None),
-            ("manage/software/restore-managed/plan", None),
+        // The old routes are retired.
+        for path in [
+            "manage/software/apply",
+            "manage/software/rollback",
+            "manage/software/custom-jar/apply",
+            "manage/software/plan",
+            "manage/software/rollback/plan",
+            "manage/software/custom-jar/plan",
+            "manage/software/restore-managed/plan",
         ] {
-            let route = lookup(&Method::POST, &format!("{server}/{path}"));
-            assert_eq!(
-                (route.handler, route.fence, route.destructive),
-                (Handler::Worker, Fence::Preparing, destructive),
-                "{path}"
-            );
+            assert_retired(&Method::POST, &format!("{server}/{path}"));
         }
-        let old = lookup(&Method::GET, &format!("{server}/manage/software"));
-        assert_eq!((old.handler, old.destructive), (Handler::Worker, None));
+        assert_retired(&Method::GET, &format!("{server}/manage/software"));
     }
 
     #[test]
@@ -3049,7 +2915,7 @@ mod tests {
                 "{method} {path}"
             );
         }
-        // Old routes keep working through the worker, as before.
+        // The old routes are retired.
         for (method, path) in [
             (Method::GET, "manage/content"),
             (Method::POST, "manage/content/install"),
@@ -3058,13 +2924,9 @@ mod tests {
             (Method::POST, "manage/automation/runs/r1/discard"),
             (Method::GET, "manage/notifications"),
             (Method::POST, "manage/notifications/read"),
+            (Method::POST, "manage/notifications/acknowledge"),
         ] {
-            let route = lookup(&method, &format!("{server}/{path}"));
-            assert_eq!(
-                (route.handler, route.fence, route.destructive),
-                (Handler::Worker, Fence::Cutover, None),
-                "{path}"
-            );
+            assert_retired(&method, &format!("{server}/{path}"));
         }
     }
 
@@ -3206,23 +3068,17 @@ mod tests {
         assert!(artifact.handler == Handler::PackArtifact && artifact.ticket);
         let sync = lookup(&Method::GET, &format!("{server}/pack/sync"));
         assert!(sync.handler == Handler::PackSync && !sync.ticket && sync.query);
-        // Old routes keep working, fenced as before; the ones that overwrite
-        // the server's files or publish are now audited too.
-        for (path, destructive) in [
-            ("manage/pack/install/apply", Some("pack.install")),
-            ("manage/pack/publish", Some("pack.publish")),
-            ("manage/pack/provider/publish", Some("pack.publish")),
-            ("manage/pack/server-link/unlink", Some("pack.unlink")),
-            ("manage/pack/install/plan", None),
-            ("manage/pack/draft", None),
-            ("manage/pack/minimum", None),
+        // The old routes are retired.
+        for path in [
+            "manage/pack/install/apply",
+            "manage/pack/publish",
+            "manage/pack/provider/publish",
+            "manage/pack/server-link/unlink",
+            "manage/pack/install/plan",
+            "manage/pack/draft",
+            "manage/pack/minimum",
         ] {
-            let route = lookup(&Method::POST, &format!("{server}/{path}"));
-            assert_eq!(
-                (route.handler, route.fence, route.destructive),
-                (Handler::Worker, Fence::Preparing, destructive),
-                "{path}"
-            );
+            assert_retired(&Method::POST, &format!("{server}/{path}"));
         }
     }
 
@@ -3337,23 +3193,16 @@ mod tests {
                 );
             }
         }
-        // Old routes keep working, fenced as before; the old apply is now
-        // audited like the v1 one.
-        for (path, destructive) in [
-            ("manage/resource-packs/apply", Some("resource_pack.apply")),
-            ("manage/resource-packs/plan", None),
-            ("manage/resource-packs/draft", None),
-            ("manage/resource-packs/recovery/abandon", None),
+        // The old routes are retired.
+        for path in [
+            "manage/resource-packs/apply",
+            "manage/resource-packs/plan",
+            "manage/resource-packs/draft",
+            "manage/resource-packs/recovery/abandon",
         ] {
-            let route = lookup(&Method::POST, &format!("{server}/{path}"));
-            assert_eq!(
-                (route.handler, route.fence, route.destructive),
-                (Handler::Worker, Fence::Preparing, destructive),
-                "{path}"
-            );
+            assert_retired(&Method::POST, &format!("{server}/{path}"));
         }
-        let status = lookup(&Method::GET, &format!("{server}/manage/resource-packs"));
-        assert_eq!(status.handler, Handler::Worker);
+        assert_retired(&Method::GET, &format!("{server}/manage/resource-packs"));
     }
 
     #[test]
@@ -3620,12 +3469,8 @@ mod tests {
                 "{method} {path}"
             );
         }
-        // Old routes keep working; the old key revocation is now audited too.
-        let old = lookup(&Method::DELETE, &format!("{server}/manage/sftp/keys/{key}"));
-        assert_eq!(
-            (old.handler, old.fence, old.destructive),
-            (Handler::Worker, Fence::Preparing, Some("sftp.key.revoke"))
-        );
+        // The old routes are retired.
+        assert_retired(&Method::DELETE, &format!("{server}/manage/sftp/keys/{key}"));
         for path in [
             "manage/eula",
             "manage/motd/policy",
@@ -3635,12 +3480,7 @@ mod tests {
             "manage/java/select",
             "manage/audit",
         ] {
-            let route = lookup(&Method::POST, &format!("{server}/{path}"));
-            assert_eq!(
-                (route.handler, route.destructive),
-                (Handler::Worker, None),
-                "{path}"
-            );
+            assert_retired(&Method::POST, &format!("{server}/{path}"));
         }
     }
 
@@ -4025,13 +3865,21 @@ mod tests {
                 "{method} {path}"
             );
         }
-        // Old routes keep working.
+        // The old worker routes are retired; the Host-answered access routes remain.
+        for (method, path) in [
+            (Method::GET, "manage/players"),
+            (Method::POST, "manage/players/moderate"),
+            (Method::GET, "manage/console"),
+            (Method::POST, "manage/console"),
+            (Method::GET, "manage/metrics/history"),
+            (Method::GET, "manage/console/stream"),
+            (Method::GET, "manage/files/follow"),
+            (Method::GET, "manage/metrics/stream"),
+            (Method::GET, "manage"),
+        ] {
+            assert_retired(&method, &format!("{server}/{path}"));
+        }
         for (method, path, handler) in [
-            (Method::GET, "manage/players", Handler::Worker),
-            (Method::POST, "manage/players/moderate", Handler::Worker),
-            (Method::GET, "manage/console", Handler::Worker),
-            (Method::POST, "manage/console", Handler::Worker),
-            (Method::GET, "manage/metrics/history", Handler::Worker),
             (Method::GET, "manage/users", Handler::ServerAccess),
             (Method::PUT, "manage/roles/moderator", Handler::ServerAccess),
         ] {
@@ -4510,6 +4358,101 @@ mod tests {
             (Method::GET, "/v1/events", Handler::Events),
         ] {
             assert_eq!(lookup(&method, path).handler, handler, "{method} {path}");
+        }
+    }
+
+    /// The Host no longer forwards anything to a worker: the old `manage/`
+    /// stream aliases and the per-server catch-all are gone, an unknown
+    /// `manage/` path is retired, and any other unknown server path is a
+    /// plain not-found. The native streams stay.
+    #[test]
+    fn host_manage_family_is_retired_and_nothing_forwards_to_a_worker() {
+        let server = "/v1/servers/0b7c4c1e-6f0e-4a55-9a3c-2f7f0d6d7b10";
+        for (method, path) in [
+            (Method::GET, "manage/console/stream"),
+            (Method::GET, "manage/files/follow"),
+            (Method::GET, "manage/metrics/stream"),
+            (Method::POST, "manage/files/delete"),
+            (Method::GET, "manage/something/new"),
+            (Method::DELETE, "manage"),
+            (Method::GET, "manage/"),
+            (Method::GET, "status"),
+            (Method::GET, "pack/status"),
+            (Method::POST, "discovery"),
+        ] {
+            assert_retired(&method, &format!("{server}/{path}"));
+        }
+        for (path, kind) in [
+            ("console/stream", StreamKind::Console),
+            ("files/follow", StreamKind::FileFollow),
+            ("metrics/stream", StreamKind::Metrics),
+        ] {
+            assert_eq!(
+                lookup(&Method::GET, &format!("{server}/{path}")).handler,
+                Handler::Stream(kind),
+                "{path}"
+            );
+        }
+        // Host-answered `manage/` rows that still have a handler stay ahead of the wildcard.
+        for (method, path, handler) in [
+            (Method::GET, "manage/roles", Handler::ServerAccess),
+            (
+                Method::PUT,
+                "manage/default-access",
+                Handler::ServerDefaultAccess,
+            ),
+            (Method::PATCH, "manage/enabled", Handler::ServerEnablement),
+            (Method::GET, "manage/startup", Handler::ServerStartup),
+            (Method::GET, "manage/storage", Handler::ServerStorage),
+        ] {
+            assert_eq!(
+                lookup(&method, &format!("{server}/{path}")).handler,
+                handler,
+                "{method} {path}"
+            );
+        }
+        // No catch-all: an unknown non-`manage` server path is not forwarded.
+        assert_eq!(
+            lookup(&Method::GET, &format!("{server}/no-such-area")).handler,
+            Handler::NotFound
+        );
+    }
+
+    /// The pre-Host `/api/v1`, `/api/v2` and `/api/v3` families answer 410
+    /// without a session, for any method, ahead of the final not-found row.
+    #[test]
+    fn legacy_api_prefixes_are_retired_without_a_session() {
+        for prefix in ["/api/v1", "/api/v2", "/api/v3"] {
+            for path in [
+                prefix.to_owned(),
+                format!("{prefix}/"),
+                format!("{prefix}/status"),
+                format!("{prefix}/manage/session"),
+                format!("{prefix}/realtime/ticket"),
+            ] {
+                for method in [Method::GET, Method::POST, Method::DELETE] {
+                    let route = lookup(&method, &path);
+                    assert_eq!(
+                        (route.handler, route.auth, route.fence, route.scope),
+                        (
+                            Handler::Retired,
+                            Auth::Public,
+                            Fence::Exempt,
+                            Scope::Handler
+                        ),
+                        "{method} {path}"
+                    );
+                    assert!(route.query, "{method} {path}");
+                }
+            }
+        }
+        // Only those three prefixes: `/api/v4` and `/apix` stay unknown.
+        for path in ["/api/v4/status", "/api", "/apix/v3", "/api/v30/x"] {
+            assert_eq!(
+                lookup(&Method::GET, path).handler,
+                Handler::NotFound,
+                "{path}"
+            );
         }
     }
 }

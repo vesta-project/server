@@ -232,6 +232,11 @@ peer-requests-per-minute = 1000
     listener.on_ephemeral_port()
 }
 
+/// The revision of a native settings document, for `If-Match`.
+fn reply_revision(document: &Value) -> String {
+    document["revision"].as_str().unwrap().to_owned()
+}
+
 fn fixture_worker(base: &Path, host: Uuid, server: Uuid) -> Worker {
     for dir in ["game/config", "private", "bin"] {
         std::fs::create_dir_all(base.join(dir)).unwrap();
@@ -462,13 +467,17 @@ fn host_default_access_discovery_and_pack_bans() {
     );
     drop(wire);
     let mut wire = Wire::connect(transport.local_addr());
-    let status_path = format!("/v1/servers/{server}/pack/status?installed=0");
+    // Pack sync is the native read; this server has no published release.
+    let status_path = format!(
+        "/v1/servers/{server}/pack/sync?installed=0&nonce={}",
+        "0".repeat(32)
+    );
     let ticket_path = format!("/v1/servers/{server}/pack/ticket");
     assert_eq!(wire.request("GET", &status_path, Value::Null, None).0, 401);
     assert_eq!(
         wire.request("GET", &status_path, Value::Null, Some(&stranger_token))
             .0,
-        200
+        404
     );
     assert_eq!(
         wire.request("POST", &ticket_path, Value::Null, Some(&stranger_token))
@@ -482,10 +491,11 @@ fn host_default_access_discovery_and_pack_bans() {
             .0,
         403
     );
+    // A banned player's session no longer authenticates for the pack.
     assert_eq!(
         wire.request("GET", &status_path, Value::Null, Some(&stranger_token))
             .0,
-        401
+        403
     );
     std::fs::remove_file(bans_path).unwrap();
     drop(wire);
@@ -1299,49 +1309,63 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
             .1["items"],
         json!([])
     );
-    let path = format!("/v1/servers/{server}/manage/server");
+    // The old `manage/` worker routes are gone from the Host; the native
+    // appearance and motd documents answer the same questions.
+    for retired in [
+        format!("/v1/servers/{server}/manage/server"),
+        format!("/v1/servers/{server}/manage/motd/preview"),
+        format!("/v1/servers/{server}/status"),
+    ] {
+        let (status, gone) = wire.request("GET", &retired, Value::Null, Some(&owner));
+        assert_eq!(status, 410, "{retired}: {gone}");
+    }
+    let path = format!("/v1/servers/{server}/appearance");
     let (status, reply) = wire.request("GET", &path, Value::Null, Some(&owner));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["data"]["name"], "Fixture");
-    let preview_path = format!("/v1/servers/{server}/manage/motd/preview");
-    let mut document = vesta_control::motd::Document::default();
-    document
-        .states
-        .get_mut(&vesta_control::motd::State::Offline)
-        .unwrap()
-        .template = "{server_name}".into();
-    let preview = json!({"state":"offline","document":document});
+    assert_eq!(reply["name"], "Fixture");
+    let preview_path = format!("/v1/servers/{server}/motd/preview");
+    // A preview replaces the whole presentation of a state, so start from the saved one.
+    let (status, motd) = wire.request(
+        "GET",
+        &format!("/v1/servers/{server}/motd"),
+        Value::Null,
+        Some(&owner),
+    );
+    assert_eq!(status, 200, "{motd}");
+    let mut offline = motd["states"]["offline"].clone();
+    offline["template"] = json!("{server_name}");
+    let preview = json!({"state":"offline","document":{"states":{"offline":offline}}});
     let (status, reply) = wire.request("POST", &preview_path, preview.clone(), Some(&owner));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["data"]["preview"]["plain_lines"][0], "Fixture");
-    let rename_auth = format!("{owner}\r\nIdempotency-Key: branding-display-name-001");
+    assert_eq!(reply["preview"]["plainLines"][0], "Fixture");
+    let rename_auth = format!(
+        "{owner}\r\nIf-Match: \"{}\"",
+        reply_revision(&wire.request("GET", &path, Value::Null, Some(&owner)).1)
+    );
     let (status, reply) = wire.request(
         "PATCH",
         &path,
-        json!({"expected_revision":"0","name":"Year 13 Server"}),
+        json!({"name":"Year 13 Server"}),
         Some(&rename_auth),
     );
     assert_eq!(status, 200, "{reply}");
     let (status, reply) = wire.request("POST", &preview_path, preview, Some(&owner));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["data"]["preview"]["plain_lines"][0], "Year 13 Server");
+    assert_eq!(reply["preview"]["plainLines"][0], "Year 13 Server");
     let (_, list) = wire.request("GET", "/v1/servers", Value::Null, Some(&owner));
     assert_eq!(list["items"][0]["name"], "Year 13 Server");
     let (status, reply) = wire.request(
         "GET",
-        &format!("/v1/servers/{server}/status"),
+        &format!("/v1/servers/{server}"),
         Value::Null,
         Some(&owner),
     );
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["motd"]["plain_lines"][0], "Year 13 Server");
-    let unknown = format!("/v1/servers/{}/manage/server", Uuid::new_v4());
+    assert_eq!(reply["name"], "Year 13 Server");
+    let unknown = format!("/v1/servers/{}/appearance", Uuid::new_v4());
     let a = wire.request("GET", &path, Value::Null, Some(&stranger_token));
     let b = wire.request("GET", &unknown, Value::Null, Some(&stranger_token));
-    assert_eq!(
-        (a.0, a.1["error"]["code"].clone()),
-        (b.0, b.1["error"]["code"].clone())
-    );
+    assert_eq!((a.0, a.1["code"].clone()), (b.0, b.1["code"].clone()));
     assert_eq!(a.0, 404);
     // Starting an import is owner-only, and this router has no import service.
     let import = json!({"source":"import","name":"Old","path":"/srv/old"});
@@ -1417,7 +1441,7 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
     let (status, _, changed) = conditional.raw("GET", &role_path, &check, b"");
     assert_eq!(status, 200);
     assert_ne!(changed, previous);
-    for suffix in ["manage/files?path=config", "manage/content?view=summary"] {
+    for suffix in ["software", "content"] {
         let path = format!("/v1/servers/{server}/{suffix}");
         let (status, _, tag) = conditional.raw("GET", &path, &owner_header, b"");
         assert_eq!(status, 200, "{suffix}");
@@ -1432,14 +1456,24 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
     drop(conditional);
     drop(wire);
     let mut wire = Wire::connect(transport.local_addr());
-    let (status, pack) = wire.request(
+    // The old worker pack status is retired; sync is the native read.
+    let (status, gone) = wire.request(
         "GET",
         &format!("/v1/servers/{server}/pack/status?installed=0"),
         Value::Null,
         Some(&owner),
     );
-    assert_eq!(status, 200, "{pack}");
-    assert_eq!(pack["published"], false);
+    assert_eq!(status, 410, "{gone}");
+    let (status, unpublished) = wire.request(
+        "GET",
+        &format!(
+            "/v1/servers/{server}/pack/sync?installed=0&nonce={}",
+            "0".repeat(32)
+        ),
+        Value::Null,
+        Some(&owner),
+    );
+    assert_eq!(status, 404, "{unpublished}");
     let (status, ticket) = wire.request(
         "POST",
         &format!("/v1/servers/{server}/pack/ticket"),
@@ -1466,7 +1500,7 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
             401,
         ),
         ("POST", format!("/v1/servers/{server}/pack/artifact"), 405),
-        ("GET", format!("/v1/servers/{server}/manage/server"), 401),
+        ("GET", format!("/v1/servers/{server}/appearance"), 401),
     ] {
         assert_eq!(
             wire.request(method, &path, Value::Null, Some(&ticket_auth))
@@ -1527,9 +1561,10 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
     );
     drop(wire);
     let mut file_wire = Wire::connect(transport.local_addr());
-    let file_path = format!("/v1/servers/{server}/manage/files/content?path=config/test.json");
+    let file_path = format!("/v1/servers/{server}/files/content?path=config/test.json");
     let (status, body) = file_wire.request("GET", &file_path, Value::Null, Some(&owner));
     assert_eq!(status, 200);
+    // File bodies reach the caller byte for byte.
     assert_eq!(
         body,
         json!({"server_id":"original","url":"/api/v3/manage/unchanged"})
@@ -1550,7 +1585,8 @@ fn host_end_to_end_claim_sessions_and_registry_mapping() {
             .0,
         206
     );
-    let status_path = format!("/v1/servers/{server}/manage/server/status");
+    // A conditional read of the server summary: the Host answers 304 itself.
+    let status_path = format!("/v1/servers/{server}");
     assert_eq!(
         file_wire
             .request("GET", &status_path, Value::Null, Some(&owner))

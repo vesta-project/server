@@ -1029,6 +1029,9 @@ impl Application {
         }
         // Anonymous routes.
         match route.handler {
+            Handler::Retired if route.auth == Auth::Public => {
+                return problem::reply(StatusCode::GONE, "legacy_endpoint_removed");
+            }
             Handler::Here => return public_access::here(self, query, peer),
             Handler::Discovery => {
                 let Ok(s) = state.snapshot() else {
@@ -1298,8 +1301,7 @@ impl Application {
             | Handler::ServerPlayers
             | Handler::ServerConsole
             | Handler::ServerMetrics
-            | Handler::ServerMembers
-            | Handler::Worker => {
+            | Handler::ServerMembers => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
                 );
@@ -1509,7 +1511,7 @@ impl Application {
         }
     }
 
-    /// `/v1/servers/{serverId}/...`: answered by the host or forwarded to the worker.
+    /// `/v1/servers/{serverId}/...`: answered by the host or by the server's worker handle.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_server(
         &self,
@@ -1689,8 +1691,7 @@ impl Application {
                 Ok(host) => host,
                 Err(error) => return crate::manage::management_error(error),
             };
-            // An install runs on the host transport runtime, as the
-            // forwarded worker routes arrange (`worker.rs`).
+            // An install runs on the host transport runtime.
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 host.sftp().set_owner_runtime(runtime);
             }
@@ -1711,8 +1712,7 @@ impl Application {
                 Ok(host) => host,
                 Err(error) => return crate::manage::management_error(error),
             };
-            // An install downloads on the host transport runtime, as the
-            // forwarded worker routes arrange (`worker.rs`).
+            // An install downloads on the host transport runtime.
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 host.sftp().set_owner_runtime(runtime);
             }
@@ -1904,22 +1904,21 @@ impl Application {
                 &self.tls,
             );
         }
+        // Only the settings documents are left. `ServerStorage` reaches here
+        // when the Host has no import runtime, and the old forwarding to a
+        // worker is gone: the route has nothing to answer with.
+        if route.handler != Handler::ServerDocuments {
+            return failure(StatusCode::NOT_FOUND, "not_found");
+        }
         // Changing server-port in the server's settings: the port must be free on this
         // machine (no other server holds it, nothing is listening), and the registry,
         // which allocates ports for new servers, follows the change.
-        let documents = route.handler == Handler::ServerDocuments;
-        let properties_patch = *method == Method::PATCH
-            && (suffix == "manage/config/server-properties"
-                || (documents && suffix == "properties"));
+        let properties_patch = *method == Method::PATCH && suffix == "properties";
         let new_port = properties_patch
             .then(|| serde_json::from_slice::<serde_json::Value>(bytes).ok())
             .flatten()
             .and_then(|body| {
-                let value = if documents {
-                    &body["values"]["server-port"]
-                } else {
-                    &body["changes"]["server-port"]
-                };
+                let value = &body["values"]["server-port"];
                 value
                     .as_u64()
                     .or_else(|| value.as_str()?.trim().parse().ok())
@@ -1948,62 +1947,31 @@ impl Application {
             },
             None => None,
         };
-        if documents {
-            let host = match worker.authorize(subject) {
-                Ok(host) => host,
-                Err(error) => return crate::manage::management_error(error),
-            };
-            // Java inventory and SFTP restarts run on the host transport
-            // runtime, as the forwarded worker routes arrange (`worker.rs`).
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                host.sftp().set_owner_runtime(runtime);
-            }
-            let reply = crate::manage::settings_v1::dispatch(
-                &host,
-                crate::manage::settings_v1::Request {
-                    server: id,
-                    method,
-                    path: suffix,
-                    query,
-                    idempotency_key: h("idempotency-key"),
-                    if_match: h("if-match"),
-                    if_none_match: h("if-none-match"),
-                    body: bytes,
-                },
-            );
-            if let Some(port) = new_port
-                && reply.status() == StatusCode::OK
-            {
-                let _ = state.observe_game_port(id, port);
-            }
-            return reply;
+        let host = match worker.authorize(subject) {
+            Ok(host) => host,
+            Err(error) => return crate::manage::management_error(error),
+        };
+        // Java inventory and SFTP restarts run on the host transport runtime.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            host.sftp().set_owner_runtime(runtime);
         }
-        let reply = crate::worker::dispatch_host(
-            worker.as_ref(),
-            subject,
-            crate::worker::WorkerRequest {
+        let reply = crate::manage::settings_v1::dispatch(
+            &host,
+            crate::manage::settings_v1::Request {
+                server: id,
                 method,
                 path: suffix,
                 query,
-                body: bytes,
                 idempotency_key: h("idempotency-key"),
                 if_match: h("if-match"),
-                // The host answers conditional worker reads itself, over the translated data.
-                if_none_match: if route.etag { None } else { h("if-none-match") },
-                range: h("range"),
-                if_range: h("if-range"),
+                if_none_match: h("if-none-match"),
+                body: bytes,
             },
-            self.tls.clone(),
-            peer.ip(),
-            self.downloads.clone(),
         );
-        if let Some(port) = new_port {
-            // 202 means the edit still awaits confirmation; only a finished edit moves the port.
-            if reply.status() == StatusCode::OK {
-                // A race with another server taking the port leaves the registry as it was;
-                // the next start reports the clash.
-                let _ = state.observe_game_port(id, port);
-            }
+        if let Some(port) = new_port
+            && reply.status() == StatusCode::OK
+        {
+            let _ = state.observe_game_port(id, port);
         }
         reply
     }

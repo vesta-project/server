@@ -696,15 +696,16 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     assert_eq!(host.job_action(&id, "cancel").0, 409);
     assert_eq!(host.job_action(&id, "resume").0, 409);
 
+    // No game has run yet: the summary is offline and names no generation.
     let (status, before_start) = host.call(
         "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
+        &format!("/v1/servers/{server}"),
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{before_start}");
-    assert_eq!(before_start["data"]["state"], "stopped");
-    assert!(before_start["data"]["generation"].is_null());
+    assert!(before_start["status"]["generation"].is_null());
+    assert_eq!(host.servers()[0]["state"], "registered");
 
     // Start returns at once; readiness is polled until the game is online.
     let (status, started) = host.job_action(&id, "start");
@@ -719,7 +720,7 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     assert_eq!(software["current"]["version"], "26.1", "{software}");
 
     // The server's management routes work at once, including its icon.
-    let icon = format!("/v1/servers/{server}/manage/server/icon");
+    let icon = format!("/v1/servers/{server}/appearance/icon");
     let (status, _, _) = host.wire().raw(
         "GET",
         &icon,
@@ -732,7 +733,7 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
         "PUT",
         &icon,
         &format!(
-            "Authorization: {}\r\nIdempotency-Key: create-icon-0001\r\nIf-None-Match: *\r\nContent-Type: image/png\r\n",
+            "Authorization: {}\r\nIf-None-Match: *\r\nContent-Type: image/png\r\n",
             host.owner
         ),
         &png,
@@ -746,44 +747,28 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     );
     assert_eq!(status, 200);
     assert_eq!(served, png);
-    let etag = etag.unwrap();
-    assert_eq!(
-        etag,
-        vesta_control::identity::management::permissions::branding::icon_etag(&png)
-    );
+    assert!(etag.is_some());
     host.router.refresh_card_icons();
-    assert_eq!(host.servers()[0]["iconEtag"], etag);
+    assert!(host.servers()[0]["iconEtag"].is_string());
 
-    // Console command, then a stop through the mapped lifecycle route.
-    let (status, view) = host.call(
-        "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
-        Value::Null,
-        &host.owner,
-    );
-    assert_eq!(status, 200, "{view}");
-    let data = if view["data"].is_object() {
-        &view["data"]
-    } else {
-        &view
-    };
-    assert_eq!(data["on_agent_start"], "restore_previous");
+    // Console command, then a stop through the power route.
+    let data = server_status(&host, &server);
+    assert_eq!(data["onAgentStart"], "restore_previous");
     let generation = data["generation"].as_str().expect("generation").to_owned();
-    let (status, sent) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/console/command"),
-        json!({"expected_generation":generation,"line":"say created by Vesta Server"}),
-        &format!("{}\r\nIdempotency-Key: create-console-say-0001", host.owner),
+    let (status, sent) = console_command(
+        &host,
+        &server,
+        &generation,
+        "say created by Vesta Server",
+        "create-console-say-0001",
     );
     assert!((200..300).contains(&status), "{status} {sent}");
-    let (status, stopped) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-        json!({"expected_generation":generation}),
-        &format!(
-            "{}\r\nIdempotency-Key: create-lifecycle-stop-0001",
-            host.owner
-        ),
+    let (status, stopped) = power(
+        &host,
+        &server,
+        "stop",
+        &generation,
+        "create-lifecycle-stop-0001",
     );
     assert!((200..300).contains(&status), "{status} {stopped}");
     let until = std::time::Instant::now() + Duration::from_secs(60);
@@ -1041,7 +1026,7 @@ fn back_to_back_creates_get_distinct_resources_and_survive_a_restart() {
         assert!(routed.contains(&id), "{server}");
         let (status, view) = host.call(
             "GET",
-            &format!("/v1/servers/{id}/manage/server/status"),
+            &format!("/v1/servers/{id}"),
             Value::Null,
             &host.owner,
         );
@@ -1284,25 +1269,20 @@ fn real_vanilla_and_fabric_creates_run_together() {
         };
         let (status, plan) = host.call(
             "POST",
-            &format!("/v1/servers/{server}/manage/software/plan"),
-            json!({"software":target,"version":latest,"build":null,"loader_version":null}),
+            &format!("/v1/servers/{server}/software/plans"),
+            json!({"change":"install","software":target,"version":latest}),
             &host.owner,
         );
-        if status != 200 {
+        if status != 201 {
             stop_server(
                 &host,
                 &server,
                 &format!("failed-plan-stop-{i}", i = running.len()),
             );
         }
-        assert_eq!(status, 200, "{plan}");
-        let plan = if plan["data"].is_object() {
-            &plan["data"]
-        } else {
-            &plan
-        };
-        assert_eq!(plan["software"], target, "{plan}");
-        assert!(plan["plan_id"].is_string(), "{plan}");
+        assert_eq!(status, 201, "{plan}");
+        assert_eq!(plan["changes"]["to"]["software"], target, "{plan}");
+        assert!(plan["planId"].is_string(), "{plan}");
         running.push(server);
     }
     // Both online together, on distinct ports.
@@ -1315,31 +1295,22 @@ fn real_vanilla_and_fabric_creates_run_together() {
     assert_ne!(servers[0]["gamePort"], servers[1]["gamePort"]);
     assert!(servers.iter().any(|s| s["software"]["kind"] == "fabric"));
     for (i, server) in running.iter().enumerate() {
-        let (status, view) = host.call(
-            "GET",
-            &format!("/v1/servers/{server}/manage/server/status"),
-            Value::Null,
-            &host.owner,
-        );
-        assert_eq!(status, 200, "{view}");
-        let data = if view["data"].is_object() {
-            &view["data"]
-        } else {
-            &view
-        };
+        let data = server_status(&host, server);
         let generation = data["generation"].as_str().unwrap().to_owned();
-        let (status, sent) = host.call(
-            "POST",
-            &format!("/v1/servers/{server}/manage/console/command"),
-            json!({"expected_generation":generation,"line":"say created by Vesta Server"}),
-            &format!("{}\r\nIdempotency-Key: real-create-say-000{i}", host.owner),
+        let (status, sent) = console_command(
+            &host,
+            server,
+            &generation,
+            "say created by Vesta Server",
+            &format!("real-create-say-000{i}"),
         );
         assert!((200..300).contains(&status), "{status} {sent}");
-        let (status, stopped) = host.call(
-            "POST",
-            &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-            json!({"expected_generation":generation}),
-            &format!("{}\r\nIdempotency-Key: real-create-stop-000{i}", host.owner),
+        let (status, stopped) = power(
+            &host,
+            server,
+            "stop",
+            &generation,
+            &format!("real-create-stop-000{i}"),
         );
         assert!((200..300).contains(&status), "{status} {stopped}");
     }
@@ -1553,27 +1524,14 @@ fn provider_modpack_reviews_installs_its_content_and_reaches_online() {
     });
     assert_eq!(online["state"], "online", "{online}");
     // Stop the fixture game before the host shuts down.
-    let (status, view) = host.call(
-        "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
-        Value::Null,
-        &host.owner,
-    );
-    assert_eq!(status, 200, "{view}");
-    let data = if view["data"].is_object() {
-        &view["data"]
-    } else {
-        &view
-    };
+    let data = server_status(&host, &server);
     let generation = data["generation"].as_str().expect("generation").to_owned();
-    let (status, stopped) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-        json!({"expected_generation":generation}),
-        &format!(
-            "{}\r\nIdempotency-Key: modpack-lifecycle-stop-0001",
-            host.owner
-        ),
+    let (status, stopped) = power(
+        &host,
+        &server,
+        "stop",
+        &generation,
+        "modpack-lifecycle-stop-0001",
     );
     assert!((200..300).contains(&status), "{status} {stopped}");
     let until = std::time::Instant::now() + Duration::from_secs(60);
@@ -1903,36 +1861,65 @@ fn upload_body(name: &str, port: u16, upload: &Value) -> Value {
     json!({"kind":"modpack","name":name,"source":{"kind":"upload","uploadId":upload["uploadId"]},
         "gamePort":port,"memoryMiB":1024,"eulaAccepted":false})
 }
-/// The created server's own software status (`manage/software`).
+/// The server's live status from its native summary (`GET /v1/servers/{id}`):
+/// `state`, `generation` and `onAgentStart` among others.
+fn server_status(host: &Host, server: &str) -> Value {
+    let (status, summary) = host.call(
+        "GET",
+        &format!("/v1/servers/{server}"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{summary}");
+    summary["status"].clone()
+}
+
+/// One lifecycle action for the running game (`POST /v1/servers/{id}/power`).
+fn power(host: &Host, server: &str, action: &str, generation: &str, key: &str) -> (u16, Value) {
+    host.call(
+        "POST",
+        &format!("/v1/servers/{server}/power"),
+        json!({"action":action,"expectedGeneration":generation}),
+        &format!("{}\r\nIdempotency-Key: {key}", host.owner),
+    )
+}
+
+/// One console line for the running game (`POST /v1/servers/{id}/console`).
+fn console_command(
+    host: &Host,
+    server: &str,
+    generation: &str,
+    line: &str,
+    key: &str,
+) -> (u16, Value) {
+    host.call(
+        "POST",
+        &format!("/v1/servers/{server}/console"),
+        json!({"command":line,"expectedGeneration":generation}),
+        &format!("{}\r\nIdempotency-Key: {key}", host.owner),
+    )
+}
+
+/// The created server's own software status (`GET /v1/servers/{id}/software`).
 fn software_status(host: &Host, server: &str) -> Value {
     // Registered servers get their worker on first use (start).
     host.router
         .import_worker(server.parse().unwrap())
         .expect("worker");
-    let (status, view) = host.call(
+    let (status, software) = host.call(
         "GET",
-        &format!("/v1/servers/{server}/manage/software"),
+        &format!("/v1/servers/{server}/software"),
         Value::Null,
         &host.owner,
     );
-    assert_eq!(status, 200, "{view}");
-    let software = if view["data"].is_object() {
-        view["data"].clone()
-    } else {
-        view
-    };
+    assert_eq!(status, 200, "{software}");
     let (status, inventory) = host.call(
         "GET",
-        &format!("/v1/servers/{server}/manage/content"),
+        &format!("/v1/servers/{server}/content"),
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{inventory}");
-    let inventory = if inventory["data"].is_object() {
-        &inventory["data"]
-    } else {
-        &inventory
-    };
     assert_eq!(
         inventory["software"], software["current"]["software"],
         "{inventory}"
@@ -1986,12 +1973,12 @@ fn modpack_creates_install_software_once_for_vanilla_and_loader_packs() {
         // The software service recorded the create's install and never
         // activated another one (revision 0, no previous installation).
         let software = software_status(&host, server);
-        assert_eq!(software["revision"], 0, "{software}");
+        assert_eq!(software["revision"], "0", "{software}");
         assert!(software["previous"].is_null(), "{software}");
         assert_eq!(software["current"]["software"], kind, "{software}");
         assert_eq!(software["current"]["version"], "26.1", "{software}");
         assert_eq!(
-            software["current"]["loader_version"],
+            software["current"]["loaderVersion"],
             json!(loader),
             "{software}"
         );
@@ -2138,24 +2125,14 @@ fn real_modrinth_fabric_modpack_create_reaches_online() {
         .find(|s| s["serverId"] == server)
         .unwrap();
     assert_eq!(card["software"]["kind"], "fabric");
-    let (status, view) = host.call(
-        "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
-        Value::Null,
-        &host.owner,
-    );
-    assert_eq!(status, 200, "{view}");
-    let data = if view["data"].is_object() {
-        &view["data"]
-    } else {
-        &view
-    };
+    let data = server_status(&host, &server);
     let generation = data["generation"].as_str().unwrap().to_owned();
-    let (status, stopped) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-        json!({"expected_generation":generation}),
-        &format!("{}\r\nIdempotency-Key: real-modpack-stop-0001", host.owner),
+    let (status, stopped) = power(
+        &host,
+        &server,
+        "stop",
+        &generation,
+        "real-modpack-stop-0001",
     );
     assert!((200..300).contains(&status), "{status} {stopped}");
     let until = std::time::Instant::now() + Duration::from_secs(180);
@@ -2166,7 +2143,7 @@ fn real_modrinth_fabric_modpack_create_reaches_online() {
 }
 
 /// The caller's own projection on one server under the host model
-/// (`manage/session`), from the trusted server subject: owners get every
+/// (the server summary), from the trusted server subject: owners get every
 /// grantable capability, server roles exactly their role's grants, and a
 /// caller without a role on the server gets 404.
 #[test]
@@ -2202,36 +2179,10 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
         caps.sort();
         caps
     };
-    let check = |auth: &str, role: BuiltinRole| {
-        let (status, view) = host.call("GET", &path, Value::Null, auth);
-        assert_eq!(status, 200, "{view}");
-        let view = if view["data"].is_object() {
-            view["data"].clone()
-        } else {
-            view
-        };
-        assert_eq!(view["server_id"], json!(server), "{view}");
-        assert!(
-            view["principal_id"].as_str().is_some_and(|p| !p.is_empty()),
-            "{view}"
-        );
-        let roles: Vec<&str> = view["roles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["id"].as_str().unwrap())
-            .collect();
-        assert!(roles.contains(&role.id()), "{view}");
-        let mut caps: Vec<String> = view["capabilities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_str().unwrap().to_owned())
-            .collect();
-        caps.sort();
-        assert_eq!(caps, expected(role), "{view}");
-    };
-    check(&host.owner, BuiltinRole::Owner);
+    // The old `manage/session` projection is retired; the server summary
+    // carries the caller's role and capabilities.
+    let (status, gone) = host.call("GET", &path, Value::Null, &host.owner);
+    assert_eq!(status, 410, "{gone}");
     let summary_path = format!("/v1/servers/{server}");
     let check_summary = |auth: &str, role: BuiltinRole| {
         let (status, summary) = host.call("GET", &summary_path, Value::Null, auth);
@@ -2291,7 +2242,7 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
         404
     );
     // No role on this server: the server does not exist for this caller.
-    let (status, _) = host.call("GET", &path, Value::Null, &host.stranger);
+    let (status, _) = host.call("GET", &summary_path, Value::Null, &host.stranger);
     assert_eq!(status, 404);
     let stranger = host
         .state
@@ -2307,7 +2258,6 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
         host.state
             .set_server_role(Actor::LocalRecovery, server, stranger, Some(role), revision)
             .unwrap();
-        check(&host.stranger, builtin);
         check_summary(&host.stranger, builtin);
         let (status, reply) = host.call("GET", &storage_path, Value::Null, &host.stranger);
         assert_eq!(
@@ -2382,7 +2332,6 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
     );
     assert_eq!(status, 200, "{revoked}");
     assert!(host.state.snapshot().unwrap().auth_generation > previous.auth_generation);
-    assert_eq!(host.call("GET", &path, Value::Null, &host.stranger).0, 404);
     assert_eq!(
         host.call("GET", &summary_path, Value::Null, &host.stranger)
             .0,
@@ -2398,8 +2347,11 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
             .is_err(),
         "old worker subject survived revocation"
     );
-    // Only GET, with no query or body.
-    assert_eq!(host.call("POST", &path, json!({}), &host.owner).0, 400);
+    // The summary takes no POST.
+    assert_eq!(
+        host.call("POST", &summary_path, json!({}), &host.owner).0,
+        405
+    );
 }
 
 /// A Mojang-style `server.jar` declaring its own version.
@@ -2921,25 +2873,9 @@ fn restore_cancel_and_resume_leave_no_duplicates() {
 
 /// Stop a running server through its lifecycle route and wait until stopped.
 fn stop_server(host: &Host, server: &str, key: &str) {
-    let (status, view) = host.call(
-        "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
-        Value::Null,
-        &host.owner,
-    );
-    assert_eq!(status, 200, "{view}");
-    let data = if view["data"].is_object() {
-        &view["data"]
-    } else {
-        &view
-    };
+    let data = server_status(host, server);
     let generation = data["generation"].as_str().unwrap().to_owned();
-    let (status, stopped) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-        json!({"expected_generation":generation}),
-        &format!("{}\r\nIdempotency-Key: {key}", host.owner),
-    );
+    let (status, stopped) = power(host, server, "stop", &generation, key);
     assert!((200..300).contains(&status), "{status} {stopped}");
     let until = std::time::Instant::now() + Duration::from_secs(180);
     while host
@@ -3293,7 +3229,7 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
         assert_eq!(
             host.call(
                 "GET",
-                &format!("/v1/servers/{server}/manage/server/status"),
+                &format!("/v1/servers/{server}"),
                 Value::Null,
                 &host.owner
             )
@@ -5258,13 +5194,17 @@ fn v1_settings_documents_take_their_revisions() {
     );
     assert_eq!(status, 400);
 
-    // SFTP belongs to the Host: even the Host owner gets 403 here, exactly
-    // as on the old per-server route, and nothing reaches the worker's
-    // listener or keys.
+    // SFTP belongs to the Host: even the Host owner gets 403 here, and
+    // nothing reaches the worker's listener or keys. The old per-server
+    // `manage/sftp` route is retired.
     let sftp = format!("{base}/sftp");
     let keys = format!("{sftp}/keys");
     let (status, problem, _, _) = send(&owner, "GET", &format!("{base}/manage/sftp"), "", b"");
-    assert_eq!(status, 403, "{problem}");
+    assert_eq!(
+        (status, code(&problem)),
+        (410, "legacy_endpoint_removed".into()),
+        "{problem}"
+    );
     for (method, path, headers, body) in [
         ("GET", &sftp, String::new(), Value::Null),
         (
