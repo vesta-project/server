@@ -2,6 +2,13 @@
 //! An unclean in-process session is never inferred stopped merely because OS locks
 //! vanished. In separate-supervision mode the agent never owns the game, so an
 //! unfinished supervised marker is recoverable; the supervisor keeps continuity.
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "Sessions markers remain for uninstall/create tests; per-server serve retired"
+    )
+)]
 use crate::local_files::{self, Result};
 use std::{
     collections::BTreeSet,

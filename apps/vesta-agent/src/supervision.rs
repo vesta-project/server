@@ -1,6 +1,10 @@
 //! Agent side of `[process] supervision = "separate"`: find or start the per-server
 //! supervisor, bind to it by launch-definition identity, and release it when idle.
 //! The agent never launches the game itself in this mode and never stops it on exit.
+#![allow(
+    dead_code,
+    reason = "attach/Release were serve-path helpers; Host still uses open_managed/observe/release"
+)]
 use crate::local_files::Result;
 use std::{ffi::OsStr, path::Path, sync::Arc, time::Duration};
 use vesta_control::{config::HostConfiguration, host::supervised_launch};

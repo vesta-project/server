@@ -65,18 +65,6 @@ pub(super) mod v1;
 pub(super) mod worlds_v1;
 
 static REQUEST: AtomicU64 = AtomicU64::new(1);
-pub(super) fn permission_endpoint(path: &str) -> bool {
-    permissions::implemented(path)
-}
-pub(super) fn file_endpoint(path: &str) -> bool {
-    files::implemented(path)
-}
-pub(super) fn metrics_endpoint(path: &str) -> bool {
-    metrics::implemented(path)
-}
-pub(super) fn automation_endpoint(path: &str) -> bool {
-    automation::implemented(path)
-}
 pub(super) fn implemented(path: &str) -> bool {
     crate::pack_sync::implemented(path)
         || pack_workspace::implemented(path)

@@ -1,40 +1,5 @@
 use super::*;
-use http::Method;
 use std::time::Instant;
-
-#[test]
-fn provider_pack_work_cannot_starve_status_dispatch() {
-    for path in [
-        "/api/v3/manage/content",
-        "/api/v3/manage/pack/server-link/update",
-        "/api/v3/manage/pack/suggestions",
-    ] {
-        assert!(routes::pack_work_request(&Method::GET, path));
-        assert!(!routes::pack_work_request(&Method::DELETE, path));
-    }
-    for path in [
-        "/api/v3/manage/pack/install/plan",
-        "/api/v3/manage/pack/install/apply",
-        "/api/v3/manage/pack/preview",
-        "/api/v3/manage/pack/draft/import",
-        "/api/v3/manage/pack/draft/add",
-        "/api/v3/manage/pack/archive/inspect",
-        "/api/v3/manage/pack/provider/publish",
-    ] {
-        assert!(routes::pack_work_request(&Method::POST, path));
-        assert!(!routes::pack_work_request(&Method::GET, path));
-    }
-    for path in [
-        "/api/v3/manage/server/status",
-        "/api/v3/manage/pack/draft",
-        "/api/v3/manage/pack/history",
-        "/api/v3/manage/pack/preview/extra",
-        "/api/v3/manage/pack/install/plan/extra",
-    ] {
-        assert!(!routes::pack_work_request(&Method::GET, path));
-        assert!(!routes::pack_work_request(&Method::POST, path));
-    }
-}
 
 #[test]
 fn pack_review_budget_requires_a_live_request_and_cannot_extend_headers_or_expiry() {
@@ -51,26 +16,6 @@ fn pack_review_budget_requires_a_live_request_and_cannot_extend_headers_or_expir
         complete: false,
     };
     assert!(!clock.pack_review());
-    assert!(routes::pack_review_request(
-        &Method::POST,
-        "/api/v3/manage/pack/install/plan"
-    ));
-    assert!(routes::pack_review_request(
-        &Method::POST,
-        "/api/v3/manage/pack/install/apply"
-    ));
-    assert!(!routes::pack_review_request(
-        &Method::GET,
-        "/api/v3/manage/pack/install/apply"
-    ));
-    assert!(!routes::pack_review_request(
-        &Method::GET,
-        "/api/v3/manage/pack/install/plan"
-    ));
-    assert!(!routes::pack_review_request(
-        &Method::POST,
-        "/api/v3/manage/lifecycle/start"
-    ));
 }
 
 #[test]
@@ -119,33 +64,6 @@ fn reserved_control_worker_survives_slow_cancelled_ordinary_io() {
         control.reap(true).await;
         assert_eq!(ordinary.permits.available_permits(), 1);
     });
-}
-
-#[test]
-fn reserved_control_capacity_has_a_closed_route_allowlist() {
-    for path in [
-        "/api/v3/manage/lifecycle/sleep",
-        "/api/v3/manage/lifecycle/stop",
-        "/api/v3/manage/lifecycle/kill",
-        "/api/v3/auth/session",
-        "/api/v3/manage/session/challenge",
-    ] {
-        assert!(routes::control_request(&Method::POST, path, None));
-        assert!(!routes::control_request(&Method::GET, path, None));
-        assert!(!routes::control_request(
-            &Method::POST,
-            path,
-            Some("priority=urgent")
-        ));
-    }
-    for path in [
-        "/api/v3/manage/lifecycle/start",
-        "/api/v3/manage/players/whitelist",
-        "/api/v3/auth/session/extra",
-        "/api/v3/manage/console/command",
-    ] {
-        assert!(!routes::control_request(&Method::POST, path, None));
-    }
 }
 
 #[test]

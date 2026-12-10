@@ -1,7 +1,7 @@
 //! Fresh signed latest-release statements and revision-pinned downloads.
 use crate::manage::{error, ok};
 use crate::{Reply, routes::Requester, tls::Material};
-use http::{Method, StatusCode};
+use http::StatusCode;
 use std::time::Instant;
 use vesta_control::{host::NetworkHost, packs::ArtifactFormat};
 
@@ -10,32 +10,6 @@ pub(crate) fn implemented(path: &str) -> bool {
         path,
         "/api/v3/manage/pack/sync" | "/api/v3/manage/pack/artifact"
     )
-}
-
-pub(crate) fn dispatch(
-    host: &NetworkHost,
-    method: &Method,
-    path: &str,
-    query: Option<&str>,
-    token: Option<&str>,
-    requester: Requester,
-    tls: &Material,
-) -> Reply {
-    if *method != Method::GET {
-        return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
-    }
-    dispatch_legacy_paired(host, path.ends_with("/sync"), query, token, requester, tls)
-}
-
-pub(crate) fn dispatch_legacy_paired(
-    host: &NetworkHost,
-    sync: bool,
-    query: Option<&str>,
-    token: Option<&str>,
-    requester: Requester,
-    tls: &Material,
-) -> Reply {
-    paired(host, sync, query, token, requester, tls, false)
 }
 
 pub(crate) fn dispatch_native(

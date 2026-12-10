@@ -19,7 +19,6 @@ mod output;
 mod recovery;
 #[cfg(windows)]
 use vesta_supervisor::pipe_security;
-mod serve;
 mod servers;
 mod sessions;
 mod shutdown;
@@ -115,27 +114,6 @@ fn main() -> ExitCode {
             .build()
             .expect("host runtime");
         return runtime.block_on(host_mode::run(std::path::Path::new(&dispatch_args[1])));
-    }
-    // Internal launch path for installer/service-started per-server agents only.
-    // Not public CLI grammar; group 5 removes it with the standalone listener.
-    if let Some(parsed) = serve::internal_invocation(&dispatch_args) {
-        let Ok((source, local_only, allow_local)) = parsed else {
-            eprintln!("{}", cli::USAGE);
-            return ExitCode::from(2);
-        };
-        let Ok(base) = std::env::current_dir() else {
-            eprintln!("configuration_failed: config_environment_unavailable");
-            return ExitCode::FAILURE;
-        };
-        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-        else {
-            eprintln!("local_runtime_unavailable");
-            return ExitCode::FAILURE;
-        };
-        return runtime.block_on(serve::run(&source, &base, local_only, allow_local));
     }
     let command = match cli::parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
