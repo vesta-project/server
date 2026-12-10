@@ -1682,7 +1682,7 @@ impl Application {
             },
             Handler::OwnersList => match state.owners(actor) {
                 Ok(owners) => routes::json(
-                    json!({"owners":owners.into_iter().map(|o|json!({"accountId":o.account_id,"role":host_role_name(o.role),"name":o.name})).collect::<Vec<_>>()}),
+                    json!({"items":owners.into_iter().map(|o|json!({"accountId":o.account_id,"role":host_role_name(o.role),"name":o.name})).collect::<Vec<_>>(),"next":null}),
                 ),
                 Err(_) => failure(StatusCode::FORBIDDEN, "forbidden"),
             },
@@ -1695,7 +1695,7 @@ impl Application {
             }
             Handler::Devices => match state.devices(actor) {
                 Ok(devices) => routes::json(
-                    json!({"devices":devices.into_iter().map(|d|json!({"deviceId":d.device_id,"accountId":d.account_id,"name":d.name,"revoked":d.revoked_at_ms.is_some(),"createdAt":chrono::DateTime::from_timestamp_millis(d.created_at_ms).map(|d|d.to_rfc3339())})).collect::<Vec<_>>(),"nextCursor":null}),
+                    json!({"items":devices.into_iter().map(|d|json!({"deviceId":d.device_id,"accountId":d.account_id,"name":d.name,"revoked":d.revoked_at_ms.is_some(),"createdAt":chrono::DateTime::from_timestamp_millis(d.created_at_ms).map(|d|d.to_rfc3339())})).collect::<Vec<_>>(),"next":null}),
                 ),
                 Err(_) => failure(StatusCode::FORBIDDEN, "forbidden"),
             },

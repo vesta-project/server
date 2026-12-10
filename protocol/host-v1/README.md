@@ -21,10 +21,10 @@ All new mutations require `Idempotency-Key` (UUID); persist actor+method+route+b
 | GET `/v1/host/operations/{operationId}` | Owner -> `{operationId,state:"running"|"complete"|"blocked"|"failed",error,authGeneration}` for a host mutation awaiting worker barriers; durable retry/status, never a server-operation alias. |
 | GET `/v1/host` | Bearer -> `{hostId,name,fingerprint,endpoints,authGeneration,capabilities,role,revision}`; owners also get `newDeviceSignIn:"account"|"approval"`. |
 | PATCH `/v1/host` | Owner `{name?,newDeviceSignIn?}` (at least one) -> `{hostId,name,newDeviceSignIn,revision}`. Name: control/bidi characters removed, whitespace collapsed, 1..63 UTF-8 bytes, else 400 `invalid_request`. Audited; renaming re-announces mDNS within seconds and changes discovery/`GET /v1/host` names. |
-| GET `/v1/host/owners` | Owner -> `{owners:[{accountId,role:"primary_owner"|"owner",name}]}`, primary first; `name` is the last Minecraft name verified on this host by claim or sign-in, or null. |
+| GET `/v1/host/owners` | Owner -> `{items:[{accountId,role:"primary_owner"|"owner",name}],next}`, primary first; `name` is the last Minecraft name verified on this host by claim or sign-in, or null. |
 | DELETE `/v1/host/servers/{serverId}` | Machine owner `{confirmName,idempotencyKey}` -> `{serverId,removedAt,restoreUntil}`; graceful stop and recoverable removal with a seven-day default. Advertised as capability `server-remove`; a 404 from a machine that lists it means the server is already gone. |
 | GET `/v1/host/servers?cursor=...` | Bearer -> `{servers:[{serverId,name,gamePort,state,role}],nextCursor}`; owners see all, others only current server grants. |
-| GET `/v1/host/devices` | Owner -> `{devices:[{deviceId,name,accountId,revoked,createdAt}],nextCursor}`; accountId is Minecraft UUID. |
+| GET `/v1/host/devices` | Owner -> `{items:[{deviceId,name,accountId,revoked,createdAt}],next}`; accountId is Minecraft UUID. |
 | DELETE `/v1/host/devices/{deviceId}` | Owner -> 204; primary-owner protection and barrier in identity.md. Self-revoke allowed. |
 | PUT `/v1/host/owners/{accountId}` | Primary owner, `{role:"owner"}` -> `{authGeneration,revision}`; DELETE demotes owner only. |
 | POST `/v1/host/ownership/transfer` | Primary owner, fresh device signature over targetAccountId, nonce, expiry and current revision -> `{authGeneration,revision}`; target must already be an owner. |

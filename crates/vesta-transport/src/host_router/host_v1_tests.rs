@@ -983,13 +983,13 @@ fn v1_unchanged_host_paths_answer_problem_details_with_the_same_bodies() {
     // Success bodies keep their shape.
     let (status, owners) = host.call("GET", "/v1/host/owners", Value::Null, &host.owner);
     assert_eq!(
-        (status, owners["owners"].is_array()),
+        (status, owners["items"].is_array()),
         (200, true),
         "{owners}"
     );
     let (status, devices) = host.call("GET", "/v1/host/devices", Value::Null, &host.owner);
     assert_eq!(
-        (status, devices["devices"].is_array()),
+        (status, devices["items"].is_array()),
         (200, true),
         "{devices}"
     );

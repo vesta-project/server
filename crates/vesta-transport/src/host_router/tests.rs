@@ -1793,7 +1793,7 @@ fn host_account_sign_in_enrolls_new_device_without_code() {
         Some(&laptop_session),
     );
     assert_eq!(status, 200);
-    let listed = devices["devices"]
+    let listed = devices["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -1806,7 +1806,7 @@ fn host_account_sign_in_enrolls_new_device_without_code() {
         wire.request("GET", "/v1/host/owners", Value::Null, Some(&laptop_session));
     assert_eq!(status, 200, "{owners}");
     assert_eq!(
-        owners["owners"],
+        owners["items"],
         json!([{"accountId":owner,"role":"primary_owner","name":"TestOwner"}])
     );
     drop(wire);
