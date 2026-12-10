@@ -6643,5 +6643,248 @@ fn v1_content_automations_and_notifications() {
     assert_eq!(status, 200, "{row}");
 }
 
+/// A ready server for the refusal tests below. The second device's account
+/// holds `role` on it.
+fn refusal_server(
+    host: &Host,
+    name: &str,
+    role: vesta_control::machine::owners::ServerRole,
+) -> String {
+    use vesta_control::machine::owners::Actor;
+    let job = host.create_plan(new_body(name, None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, &format!("{name}-create-key"), json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let account = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            account,
+            Some(role),
+            revision,
+        )
+        .unwrap();
+    server
+}
+
+/// One request as `auth`, backing off when the listener limits this peer.
+fn refusal_send(
+    host: &Host,
+    auth: &str,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+) -> (u16, Value, http::HeaderMap) {
+    let until = std::time::Instant::now() + Duration::from_secs(65);
+    loop {
+        let mut wire = host.wire();
+        let (status, bytes, _) = wire.raw(
+            method,
+            path,
+            &format!("Authorization: {auth}\r\n{headers}"),
+            body,
+        );
+        if status == 429 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        return (status, value, wire.3.clone());
+    }
+}
+
+/// The server's audit record, as its owner reads it.
+fn refusal_audit(host: &Host, server: &str) -> Vec<Value> {
+    let path = format!("/v1/servers/{server}/audit?limit=200");
+    let (status, page, _) = refusal_send(host, &host.owner, "GET", &path, "", b"");
+    assert_eq!(status, 200, "{page}");
+    page["items"].as_array().unwrap().clone()
+}
+
+/// Nothing recorded since `before` says a change was done.
+fn assert_nothing_done(before: &[Value], after: &[Value]) {
+    let done: Vec<_> = after[before.len()..]
+        .iter()
+        .filter(|item| matches!(item["outcome"].as_str(), Some("succeeded" | "accepted")))
+        .collect();
+    assert!(done.is_empty(), "{done:?}");
+}
+
+/// `access-sources.manage` guards the access-sources document: a viewer can
+/// neither read nor change it, and a refused change leaves it as it was.
+#[test]
+fn v1_access_sources_patch_is_refused_without_the_permission() {
+    use vesta_control::machine::owners::ServerRole;
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let server = refusal_server(&host, "AccessSources", ServerRole::Viewer);
+    let path = format!("/v1/servers/{server}/access-sources");
+    let (status, before, headers) = refusal_send(&host, &host.owner, "GET", &path, "", b"");
+    assert_eq!(status, 200, "{before}");
+    let etag = headers["etag"].to_str().unwrap().to_owned();
+    // Through a Host only the whitelist sync and its roles change.
+    let flipped = !before["syncWhitelist"].as_bool().unwrap();
+    let body = serde_json::to_vec(&json!({"syncWhitelist": flipped})).unwrap();
+    let matching = format!("If-Match: {etag}\r\n");
+    let audit = refusal_audit(&host, &server);
+
+    let (status, problem, _) = refusal_send(&host, &host.stranger, "GET", &path, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden")),
+        "{problem}"
+    );
+    let (status, problem, _) =
+        refusal_send(&host, &host.stranger, "PATCH", &path, &matching, &body);
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden")),
+        "{problem}"
+    );
+
+    let (status, after, headers) = refusal_send(&host, &host.owner, "GET", &path, "", b"");
+    assert_eq!((status, &after), (200, &before));
+    assert_eq!(headers["etag"].to_str().unwrap(), etag);
+    assert_nothing_done(&audit, &refusal_audit(&host, &server));
+    // The same request from the owner is a valid change.
+    let (status, changed, _) = refusal_send(&host, &host.owner, "PATCH", &path, &matching, &body);
+    assert_eq!(
+        (status, &changed["syncWhitelist"]),
+        (200, &json!(flipped)),
+        "{changed}"
+    );
+}
+
+/// `backups.restore` guards a backup point's metadata: a server admin (who
+/// can make backups but not restore them) cannot relabel or keep a point,
+/// and a refused change leaves the point as it was.
+#[test]
+fn v1_backup_point_metadata_patch_is_refused_without_the_permission() {
+    use vesta_control::machine::owners::ServerRole;
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let server = refusal_server(&host, "BackupPoint", ServerRole::Admin);
+    // One profile, and one point made by it.
+    let backups = format!("/v1/servers/{server}/backups");
+    let settings = format!("{backups}/settings");
+    let (status, current, headers) = refusal_send(&host, &host.owner, "GET", &settings, "", b"");
+    assert_eq!(status, 200, "{current}");
+    let profile = br#"{"profiles":[{"name":"daily","mode":"stopped","keepLast":7}],"initializeRepository":true}"#;
+    let revision = format!("If-Match: {}\r\n", headers["etag"].to_str().unwrap());
+    let (status, saved, _) =
+        refusal_send(&host, &host.owner, "PATCH", &settings, &revision, profile);
+    assert_eq!(status, 200, "{saved}");
+    let (status, run, _) = refusal_send(
+        &host,
+        &host.owner,
+        "POST",
+        &backups,
+        "Idempotency-Key: backup-point-refusal-0001\r\n",
+        b"{}",
+    );
+    assert_eq!(status, 202, "{run}");
+    let operation = format!(
+        "/v1/servers/{server}/operations/{}",
+        run["operationId"].as_str().unwrap()
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, op, _) = refusal_send(&host, &host.owner, "GET", &operation, "", b"");
+        if !matches!(op["state"].as_str(), Some("queued" | "running")) {
+            assert_eq!(op["state"], "succeeded", "{op}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "backup did not finish: {op}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let (status, list, _) = refusal_send(&host, &host.owner, "GET", &backups, "", b"");
+    assert_eq!(status, 200, "{list}");
+    let point = list["items"][0]["backupId"]
+        .as_str()
+        .expect("a backup point")
+        .to_owned();
+    let path = format!("{backups}/{point}/metadata");
+    let (status, before, headers) = refusal_send(&host, &host.owner, "GET", &path, "", b"");
+    assert_eq!(status, 200, "{before}");
+    let etag = headers["etag"].to_str().unwrap().to_owned();
+    let body = br#"{"label":"Before the update","kept":true}"#;
+    let matching = format!("If-Match: {etag}\r\n");
+    let audit = refusal_audit(&host, &server);
+
+    let (status, problem, _) = refusal_send(&host, &host.stranger, "PATCH", &path, &matching, body);
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden")),
+        "{problem}"
+    );
+
+    let (status, after, headers) = refusal_send(&host, &host.owner, "GET", &path, "", b"");
+    assert_eq!((status, &after), (200, &before));
+    assert_eq!(headers["etag"].to_str().unwrap(), etag);
+    assert_nothing_done(&audit, &refusal_audit(&host, &server));
+    // The same request from the owner is a valid change.
+    let (status, changed, _) = refusal_send(&host, &host.owner, "PATCH", &path, &matching, body);
+    assert_eq!(
+        (status, &changed["label"], &changed["kept"]),
+        (200, &json!("Before the update"), &json!(true)),
+        "{changed}"
+    );
+}
+
+/// Downloading a Java runtime is the owner's, like the other Java changes: a
+/// server admin is refused, and no download is queued.
+#[test]
+fn v1_java_download_is_refused_without_the_permission() {
+    use vesta_control::machine::owners::ServerRole;
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let server = refusal_server(&host, "JavaDownload", ServerRole::Admin);
+    let java = format!("/v1/servers/{server}/java");
+    let operations = format!("/v1/servers/{server}/operations");
+    let (status, before, _) = refusal_send(&host, &host.owner, "GET", &java, "", b"");
+    assert_eq!(status, 200, "{before}");
+    let (status, queued, _) = refusal_send(&host, &host.owner, "GET", &operations, "", b"");
+    assert_eq!(status, 200, "{queued}");
+    let audit = refusal_audit(&host, &server);
+
+    // The body and key are checked before the caller is: a 403 means this
+    // request was otherwise acceptable. (The owner's would start a real
+    // download, so it is not sent here.)
+    let (status, problem, _) = refusal_send(
+        &host,
+        &host.stranger,
+        "POST",
+        &format!("{java}/download"),
+        "Idempotency-Key: java-download-refused-0001\r\n",
+        br#"{"major":21}"#,
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden")),
+        "{problem}"
+    );
+
+    let (status, after, _) = refusal_send(&host, &host.owner, "GET", &java, "", b"");
+    assert_eq!((status, &after), (200, &before));
+    let (status, still, _) = refusal_send(&host, &host.owner, "GET", &operations, "", b"");
+    assert_eq!((status, &still), (200, &queued));
+    assert_nothing_done(&audit, &refusal_audit(&host, &server));
+}
+
 #[path = "host_v1_tests.rs"]
 mod host_v1;
