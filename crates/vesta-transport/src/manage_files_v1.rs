@@ -578,7 +578,20 @@ impl Call<'_> {
                 Ok(status) if status.path == path && status.precondition == precondition => {}
                 Ok(_) => return error(StatusCode::CONFLICT, "upload_mismatch"),
                 Err(FileError::NotFound) => {
-                    return error(StatusCode::NOT_FOUND, "upload_not_found");
+                    // Lost-reply retry: a successful finish retires the upload
+                    // row, so ask the keyed mutation for its receipt before
+                    // claiming the upload is unknown.
+                    return match files.mutate_remote(
+                        self.subject,
+                        &key,
+                        RemoteFileMutation::Finish { id: &id },
+                    ) {
+                        Ok(value) => self.written(&path, &value),
+                        Err(FileError::NotFound) => {
+                            error(StatusCode::NOT_FOUND, "upload_not_found")
+                        }
+                        Err(e) => problem(e),
+                    };
                 }
                 Err(e) => return problem(e),
             }
