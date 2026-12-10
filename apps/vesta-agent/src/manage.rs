@@ -12,7 +12,7 @@ use std::{
     process::ExitCode,
 };
 
-pub const USAGE: &str = "Server management\n\n  vesta manage <server_id|name> [command ...] [--install-root <root>]\n\n  start | stop | restart       Minecraft lifecycle\n  status                      Live agent and Minecraft status\n  agent stop                  Stop this server's local agent process\n  player_list                 Fresh bounded player query; unavailable stays unknown\n  config                      Open this server's configuration\n  devices list | revoke <device-id>\n  owner list | link --minecraft-uuid <uuid> [--role role]\n  owner unlink --minecraft-uuid <uuid> [--revoke-devices]\n  access show | set [access flags]\n  superadmin grant|revoke <user-id>\n  backup init | resolve [<job-id> --confirm <job-id>]\n  recovery export --output <file> [--passphrase-file <file>]\n  recovery import --input <file> --confirm <identity-id> [--passphrase-file <file>]\n  resolve-launch --confirm <server_id>\n  reset-restarts\n\n  help                        Show these commands\n  exit | quit | back           Return to your terminal\n\nThe prompt stays bound to one server. Exit/EOF does not stop it.\nCtrl+C and Ctrl+D leave a supported line-editor terminal.\nQuote paths containing spaces; backslashes remain literal. No OS shell expansion.\nCommands are not saved to history. Direct commands return their normal exit code.";
+pub const USAGE: &str = "Server management\n\n  vesta manage <server_id|name> [command ...] [--install-root <root>]\n\n  start | stop | restart       Minecraft lifecycle\n  status                      Live agent and Minecraft status\n  agent stop                  Stop this server's local agent process\n  agent startup status|manual Per-server agent startup policy (boot refused; use vesta-agent host)\n  player_list                 Fresh bounded player query; unavailable stays unknown\n  config                      Open this server's configuration\n  devices list | revoke <device-id>\n  owner list | link --minecraft-uuid <uuid> [--role role]\n  owner unlink --minecraft-uuid <uuid> [--revoke-devices]\n  access show | set [access flags]\n  superadmin grant|revoke <user-id>\n  backup init | resolve [<job-id> --confirm <job-id>]\n  recovery export --output <file> [--passphrase-file <file>]\n  recovery import --input <file> --confirm <identity-id> [--passphrase-file <file>]\n  resolve-launch --confirm <server_id>\n  reset-restarts\n\n  help                        Show these commands\n  exit | quit | back           Return to your terminal\n\nThe prompt stays bound to one server. Exit/EOF does not stop it.\nCtrl+C and Ctrl+D leave a supported line-editor terminal.\nQuote paths containing spaces; backslashes remain literal. No OS shell expansion.\nCommands are not saved to history. Direct commands return their normal exit code.";
 
 pub fn parse_list(args: &[OsString]) -> Result<Command, ()> {
     let mut root = None;
@@ -122,11 +122,30 @@ impl Scope {
         }
         if first == "agent" {
             let second = args.get(1).and_then(|s| s.to_str()).ok_or(())?;
-            if second != "stop" || args.len() != 2 {
+            if second == "stop" {
+                if args.len() != 2 {
+                    return Err(());
+                }
+                args[0] = "agent-stop".into();
+                args.remove(1);
+            } else if second == "startup" {
+                let choice = match args.get(2).and_then(|s| s.to_str()) {
+                    None if args.len() == 2 => None,
+                    Some("status") if args.len() == 3 => None,
+                    Some("manual") if args.len() == 3 => {
+                        Some(crate::cli::AgentStartupChoice::Manual)
+                    }
+                    Some("boot") if args.len() == 3 => Some(crate::cli::AgentStartupChoice::Boot),
+                    _ => return Err(()),
+                };
+                return Ok(Command::AgentStartup {
+                    name: self.name.clone(),
+                    root: self.root.clone(),
+                    choice,
+                });
+            } else {
                 return Err(());
             }
-            args[0] = "agent-stop".into();
-            args.remove(1);
         }
         let op = args[0].to_str().ok_or(())?;
         if op == "agent-stop" && args.len() == 1 {
@@ -377,10 +396,33 @@ mod tests {
             scope().command(&args(&["agent", "stop"])).unwrap(),
             Command::Shutdown(_)
         ));
+        assert!(matches!(
+            scope()
+                .command(&args(&["agent", "startup", "status"]))
+                .unwrap(),
+            Command::AgentStartup { choice: None, .. }
+        ));
+        assert!(matches!(
+            scope()
+                .command(&args(&["agent", "startup", "manual"]))
+                .unwrap(),
+            Command::AgentStartup {
+                choice: Some(crate::cli::AgentStartupChoice::Manual),
+                ..
+            }
+        ));
+        assert!(matches!(
+            scope()
+                .command(&args(&["agent", "startup", "boot"]))
+                .unwrap(),
+            Command::AgentStartup {
+                choice: Some(crate::cli::AgentStartupChoice::Boot),
+                ..
+            }
+        ));
         for refused in [
             vec!["agent", "start"],
-            vec!["agent", "startup", "boot"],
-            vec!["agent", "startup", "status"],
+            vec!["agent", "startup", "login"],
             vec!["agent", "stop", "another-server"],
         ] {
             assert!(scope().command(&args(&refused)).is_err(), "{refused:?}");

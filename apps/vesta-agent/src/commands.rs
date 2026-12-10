@@ -100,6 +100,9 @@ pub async fn run_with_format(command: Command, base: &Path, format: Format) -> E
             };
         }
         Command::Status(source) => return status::run(&source, base),
+        Command::AgentStartup { name, root, choice } => {
+            crate::agent_startup::command(&root, &name, choice)
+        }
         Command::Create(options) => servers::create(options, base).await,
         Command::ResolveLaunch {
             name,

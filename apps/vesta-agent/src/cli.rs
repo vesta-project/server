@@ -32,6 +32,11 @@ pub enum Command {
     Update(Vec<String>),
     Check(PathBuf),
     Status(PathBuf),
+    AgentStartup {
+        name: String,
+        root: PathBuf,
+        choice: Option<AgentStartupChoice>,
+    },
     Create(Create),
     Management {
         name: String,

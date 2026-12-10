@@ -1,15 +1,17 @@
 //! OS-local managed-agent startup policy. Never changes Minecraft startup or EULA.
 //! Per-server boot registration (`agent serve` units) is retired; use `vesta-agent host`.
+//! `agent startup status|manual` remains for inspecting and unregistering an old unit.
 use crate::{
     cli::AgentStartupChoice,
     local_files::{self, Result},
+    servers,
 };
 use std::{
     fs,
     io::{self, IsTerminal, Write},
     path::Path,
 };
-use vesta_setup::server_startup::Registration;
+use vesta_setup::server_startup::{self, Registration, Status};
 
 const RECEIPT: &str = "agent-startup.json";
 
@@ -63,6 +65,42 @@ pub fn disable_quiescent(directory: &Path) -> Result<()> {
             eprintln!("{error}");
             "local_agent_startup_removal_failed"
         })?;
+    }
+    Ok(())
+}
+
+/// `vesta manage <server> agent startup status|manual`. Boot stays refused.
+pub fn command(root: &Path, name: &str, choice: Option<AgentStartupChoice>) -> Result<()> {
+    let _registry = local_files::lock(&root.join("registry.lock"))?;
+    let server = servers::resolve(root, name)?;
+    match choice {
+        Some(AgentStartupChoice::Boot) => {
+            preflight(AgentStartupChoice::Boot)?;
+            return Err("local_agent_boot_startup_retired_use_vesta_agent_host");
+        }
+        Some(AgentStartupChoice::Manual) => {
+            let _lease = local_files::lock(
+                &servers::managed_lease(&server.directory).ok_or("local_record_invalid")?,
+            )?;
+            crate::sessions::require_stopped(&server.directory)?;
+            disable_quiescent(&server.directory)?;
+            println!("Agent startup: manual. Minecraft startup is unchanged.");
+        }
+        None => {
+            let enabled = match load(&server.directory)? {
+                None => false,
+                Some(registration) => {
+                    server_startup::status(&registration).map_err(|error| {
+                        eprintln!("{error}");
+                        "local_agent_startup_status_failed"
+                    })? == Status::Enabled
+                }
+            };
+            println!(
+                "Agent startup: {}. Minecraft startup is separate.",
+                if enabled { "machine boot" } else { "manual" }
+            );
+        }
     }
     Ok(())
 }
@@ -130,5 +168,31 @@ mod tests {
         );
         assert!(disable_quiescent(&directory).is_err());
         assert!(!temp.path().join("units").exists());
+    }
+    #[test]
+    fn status_and_manual_work_without_registration_and_boot_stays_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = "srv_0123456789abcdef0123456789abcdef";
+        let directory = root.join("instances").join(id);
+        fs::create_dir_all(root.join("names")).unwrap();
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            root.join("names").join("owned.json"),
+            serde_json::json!({"schema": 1, "instance": id}).to_string(),
+        )
+        .unwrap();
+        // Proven stop so manual unregister can take the operator lease.
+        crate::sessions::Sessions::begin([directory.clone()], false)
+            .unwrap()
+            .stopped()
+            .unwrap();
+        assert!(command(root, "owned", None).is_ok());
+        assert!(command(root, "owned", Some(AgentStartupChoice::Manual)).is_ok());
+        assert_eq!(
+            command(root, "owned", Some(AgentStartupChoice::Boot)).unwrap_err(),
+            "local_agent_boot_startup_retired_use_vesta_agent_host"
+        );
+        assert!(!directory.join(RECEIPT).exists());
     }
 }
