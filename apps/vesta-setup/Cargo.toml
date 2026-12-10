@@ -34,6 +34,8 @@ libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Test-only Host claim/session clients (PAKE and canonical signing bytes).
+vesta-host-client = { path = "../../crates/vesta-host-client" }
 
 [lints]
 workspace = true

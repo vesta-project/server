@@ -95,7 +95,7 @@ includes deviceId, but a fresh possession signature is still mandatory.
 
 ## Servers and management
 
-GET `/v1/host`, then GET `/v1/host/servers`. The latter returns only accessible
+GET `/v1/host`, then GET `/v1/servers` (the old `/v1/host/servers` is retired). The latter returns only accessible
 servers; owners also see servers registered later. Store `(hostId,serverId)`.
 For example GET `/v1/servers/{serverId}/manage/server/status`, or GET
 `/v1/servers/{serverId}/manage/server` for branding. Replace only the old
@@ -164,6 +164,9 @@ Every call uses the host bearer. Show the wizard only when GET `/v1/host` lists
 `import-jobs` in `capabilities` and `role` is `primary_owner` or `owner`. Poll at
 most every 2 seconds: the host allows 60 requests per minute per address and
 answers 429 `rate_limited` (with `Retry-After`) beyond that.
+
+Retired: the `/v1/host/imports/*` and `/v1/host/folders/*` steps below answer
+`410 legacy_endpoint_removed`. Import with `POST /v1/servers` instead.
 
 1. Pick a folder. GET `/v1/host/imports/candidates` for detected AMP or
    Minecraft folders (each with a `folderToken`), or browse: GET
@@ -300,7 +303,7 @@ Use public visibility to make the server discoverable by game port. GET `/v1/her
 
 A server grant change synchronizes its worker policy before returning success. Interim streams also close when the host authorization generation changes (within the existing 250ms polling interval), including removal/demotion of a server grant.
 
-Owner-only removal (capability `server-remove` in `GET /v1/host`; offer it only when listed, and treat `404 not_found` as already removed): `DELETE /v1/host/servers/{serverId}` with JSON `{ "confirmName": "exact current name", "idempotencyKey": "uuid" }` returns `200 { "serverId", "removedAt", "restoreUntil" }`. Durable retries return the original receipt. Errors: `403 forbidden`, `404 not_found`, `422 confirm_name_mismatch`, `409 server_busy` (active create/import/restore/backup/software job), or `409 idempotency_conflict` for changed retry input. The host gracefully stops the game, shuts down its worker, revokes server grants/invites, frees resources, and isolates the directory under `removed/`. See the removed servers contract below for retention and expiry. On the machine, `vesta servers removed` lists names and recovery times; `vesta servers restore <serverId>` restores a stopped server using the same name and port conflict handling as the HTTP route. Grants and invites are not restored.
+Retired (`410 legacy_endpoint_removed`; use `DELETE /v1/servers/{id}`): owner-only removal (capability `server-remove` in `GET /v1/host`; offer it only when listed, and treat `404 not_found` as already removed): `DELETE /v1/host/servers/{serverId}` with JSON `{ "confirmName": "exact current name", "idempotencyKey": "uuid" }` returns `200 { "serverId", "removedAt", "restoreUntil" }`. Durable retries return the original receipt. Errors: `403 forbidden`, `404 not_found`, `422 confirm_name_mismatch`, `409 server_busy` (active create/import/restore/backup/software job), or `409 idempotency_conflict` for changed retry input. The host gracefully stops the game, shuts down its worker, revokes server grants/invites, frees resources, and isolates the directory under `removed/`. See the removed servers contract below for retention and expiry. On the machine, `vesta servers removed` lists names and recovery times; `vesta servers restore <serverId>` restores a stopped server using the same name and port conflict handling as the HTTP route. Grants and invites are not restored.
 
 Host-backed `manage/users` rows expose `device_count` as the count of active host devices for that account, and `machine_owner: true` for machine owners (API v3 snake_case envelope). Counts contain no device names or IDs. The launcher may label these accounts ?Owner of <machine>?.
 

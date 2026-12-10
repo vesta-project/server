@@ -393,6 +393,393 @@ fn handle(
     Ok(result)
 }
 
+/// One request on the native member routes under `/v1/servers/{id}`.
+pub(super) struct V1Request<'a> {
+    pub server: Uuid,
+    pub method: &'a Method,
+    /// The path after `/v1/servers/{id}/`.
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub if_match: Option<&'a str>,
+    pub body: &'a [u8],
+    pub fingerprint: &'a str,
+}
+
+/// Object keys `snake_case` to `camelCase` at every depth.
+fn camel(value: serde_json::Value) -> serde_json::Value {
+    crate::manage::backups_v1::camel(value)
+}
+
+/// `/v1/servers/{id}/members`, `roles`, `invitations` and `devices`: the
+/// old `manage/users`, `roles`, `invitations` and `devices` on native paths,
+/// with today's rules. Every role or membership change takes the Host
+/// revision in `If-Match` (`428` without it, `412` with `currentRevision`
+/// when it is stale) instead of `expected_version` in the body.
+pub(super) fn dispatch_v1(router: &HostRouter, device: &Device, request: V1Request<'_>) -> Reply {
+    let V1Request {
+        server,
+        method,
+        path,
+        query,
+        if_match,
+        body,
+        fingerprint,
+    } = request;
+    let state = &router.identity.state;
+    let actor = Actor::Account(device.account_id);
+    let invalid = || failure(StatusCode::BAD_REQUEST, "invalid_request");
+    let current = || state.snapshot().ok().map(|s| s.revision.to_string());
+    let stale = || {
+        let mut reply = routes::json(json!({"error":{
+            "code":"precondition_failed","requestId":Uuid::new_v4(),"currentRevision":current()}}));
+        *reply.status_mut() = StatusCode::PRECONDITION_FAILED;
+        reply
+    };
+    // A refusal from the Host state: a stale revision names the current one.
+    let refused = |e: vesta_control::ControlError| {
+        let reply = access_error(e);
+        if reply.status() == StatusCode::PRECONDITION_FAILED {
+            stale()
+        } else {
+            reply
+        }
+    };
+    let expected = || -> Result<u64, Reply> {
+        let Some(raw) = if_match else {
+            return Err(failure(
+                StatusCode::PRECONDITION_REQUIRED,
+                "precondition_required",
+            ));
+        };
+        let raw = raw.trim();
+        let raw = raw
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(raw);
+        version(raw).map_err(|_| stale())
+    };
+    let segments = path.split('/').collect::<Vec<_>>();
+    let empty = body.is_empty();
+    if query.is_some() && segments != ["members"] {
+        return invalid();
+    }
+    let written = |snapshot: vesta_control::machine::HostSnapshot, mut value: serde_json::Value| {
+        if let Err(reply) = refresh(router, server, device) {
+            return reply;
+        }
+        value["revision"] = json!(snapshot.revision.to_string());
+        routes::json(camel(value))
+    };
+    match (method.as_str(), segments.as_slice()) {
+        ("GET", ["members"]) if empty => {
+            let rows = match state.server_access(actor, server) {
+                Ok(rows) => rows,
+                Err(e) => return access_error(e),
+            };
+            let (mut offset, mut limit) = (0usize, 50usize);
+            if let Some(query) = query {
+                for field in query.split('&') {
+                    match field.split_once('=') {
+                        Some(("limit", v)) => match v.parse::<usize>() {
+                            Ok(n) if (1..=100).contains(&n) && n.to_string() == v => limit = n,
+                            _ => return invalid(),
+                        },
+                        Some(("cursor", v)) => {
+                            match v.strip_prefix("m").and_then(|n| n.parse::<usize>().ok()) {
+                                Some(n) if n <= 1_000_000 && format!("m{n}") == v => offset = n,
+                                _ => return invalid(),
+                            }
+                        }
+                        _ => return invalid(),
+                    }
+                }
+            }
+            let counts = match state.active_device_counts() {
+                Ok(counts) => counts,
+                Err(e) => return access_error(e),
+            };
+            let revision = match state.snapshot() {
+                Ok(s) => s.revision,
+                Err(e) => return access_error(e),
+            };
+            let custom = match state.server_roles(server) {
+                Ok(custom) => custom,
+                Err(e) => return access_error(e),
+            };
+            let next =
+                (rows.len() > offset.saturating_add(limit)).then(|| format!("m{}", offset + limit));
+            let mut items = Vec::new();
+            for (id, role, name) in rows.into_iter().skip(offset).take(limit) {
+                let count = counts.get(&id.to_string()).copied().unwrap_or(0);
+                match user_row(
+                    state,
+                    server,
+                    &custom,
+                    id,
+                    role,
+                    name,
+                    revision,
+                    u64::from(count),
+                ) {
+                    Ok(mut row) => {
+                        if let Some(row) = row.as_object_mut() {
+                            row.remove("version");
+                        }
+                        items.push(camel(row));
+                    }
+                    Err(reply) => return reply,
+                }
+            }
+            routes::json(json!({"items":items,"next":next,"revision":revision.to_string()}))
+        }
+        ("PUT", ["members", target, action @ ("roles" | "overrides")]) => {
+            let Ok(target) = Uuid::parse_str(target) else {
+                return failure(StatusCode::NOT_FOUND, "member_not_found");
+            };
+            let rows = match state.server_access(actor, server) {
+                Ok(rows) => rows,
+                Err(e) => return access_error(e),
+            };
+            let expected = match expected() {
+                Ok(expected) => expected,
+                Err(reply) => return reply,
+            };
+            let result = if *action == "roles" {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Change {
+                    #[serde(default)]
+                    add: Vec<String>,
+                    #[serde(default)]
+                    remove: Vec<String>,
+                }
+                let Ok(input) = serde_json::from_slice::<Change>(body) else {
+                    return invalid();
+                };
+                if input.add.len() > 1 || input.remove.len() > 1 {
+                    return invalid();
+                }
+                state.assign_role(
+                    actor,
+                    server,
+                    target,
+                    input.add.first().map(String::as_str),
+                    input.remove.first().map(String::as_str),
+                    expected,
+                )
+            } else {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Change {
+                    overrides: Vec<Override>,
+                }
+                let Ok(input) = serde_json::from_slice::<Change>(body) else {
+                    return invalid();
+                };
+                state
+                    .set_capability_overrides(actor, server, target, expected, &input.overrides)
+                    .map(|(snapshot, role)| (snapshot, Some(role)))
+            };
+            let (snapshot, role) = match result {
+                Ok(value) => value,
+                Err(e) => return refused(e),
+            };
+            if let Err(reply) = refresh(router, server, device) {
+                return reply;
+            }
+            let name = rows
+                .into_iter()
+                .find(|(id, _, _)| *id == target)
+                .and_then(|(_, _, name)| name);
+            let counts = state.active_device_counts().unwrap_or_default();
+            let count = u64::from(counts.get(&target.to_string()).copied().unwrap_or(0));
+            let mut row = match role {
+                Some(role) => {
+                    let custom = match state.server_roles(server) {
+                        Ok(custom) => custom,
+                        Err(e) => return access_error(e),
+                    };
+                    match user_row(
+                        state,
+                        server,
+                        &custom,
+                        target,
+                        role,
+                        name,
+                        snapshot.revision,
+                        count,
+                    ) {
+                        Ok(row) => row,
+                        Err(reply) => return reply,
+                    }
+                }
+                // No role left: no longer a member.
+                None => {
+                    json!({"id":target,"display_name":name.clone().unwrap_or_else(||target.to_string()),
+                    "minecraft_accounts":[{"uuid":target,"name":name}],"roles":[],"overrides":[],
+                    "rank":0,"device_count":count,"machine_owner":false})
+                }
+            };
+            if let Some(row) = row.as_object_mut() {
+                row.remove("version");
+            }
+            let mut value = camel(row);
+            value["revision"] = json!(snapshot.revision.to_string());
+            routes::json(value)
+        }
+        // Per-server device lists are not offered, as on the old routes:
+        // members who manage access learn that; everyone else is refused.
+        ("GET", ["devices"]) | ("GET", ["members", _, "devices"]) if empty => {
+            match state.server_access(actor, server) {
+                Ok(_) => failure(StatusCode::NOT_FOUND, "not_supported"),
+                Err(e) => access_error(e),
+            }
+        }
+        ("GET", ["roles"]) if empty => match state.server_role_list(actor, server) {
+            Ok(value) => routes::json(json!({
+                "items": camel(value["roles"].clone()),
+                "next": null,
+                "revision": value["version"],
+            })),
+            Err(e) => access_error(e),
+        },
+        ("GET", ["roles", "capabilities"]) if empty => {
+            match state.check_server_access_view(actor, server) {
+                Ok(()) => routes::json(json!({
+                    "items": capability_catalog()["capabilities"].clone(),
+                    "next": null,
+                })),
+                Err(e) => access_error(e),
+            }
+        }
+        ("POST", ["roles"]) | ("PATCH", ["roles", _]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Fields {
+                name: Option<String>,
+                rank: Option<i32>,
+                capabilities: Option<Vec<vesta_control::machine::roles::Grant>>,
+            }
+            let Ok(input) = serde_json::from_slice::<Fields>(body) else {
+                return invalid();
+            };
+            let expected = match expected() {
+                Ok(expected) => expected,
+                Err(reply) => return reply,
+            };
+            let fields = RoleFields {
+                name: input.name,
+                rank: input.rank,
+                capabilities: input.capabilities,
+            };
+            let result = match segments.as_slice() {
+                ["roles", id] => match id.parse::<Uuid>() {
+                    Ok(id) => state.write_custom_role(actor, server, Some(id), expected, fields),
+                    Err(_) => state.write_builtin_role(actor, server, id, expected, Some(fields)),
+                },
+                _ => state.write_custom_role(actor, server, None, expected, fields),
+            };
+            match result {
+                Ok((snapshot, role)) => {
+                    let mut reply = written(snapshot, json!({"role": role}));
+                    if *method == Method::POST && reply.status() == StatusCode::OK {
+                        *reply.status_mut() = StatusCode::CREATED;
+                    }
+                    reply
+                }
+                Err(e) => refused(e),
+            }
+        }
+        ("POST", ["roles", id, "reset"]) => {
+            if !empty
+                && serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(body)
+                    .map_or(true, |m| !m.is_empty())
+            {
+                return invalid();
+            }
+            let expected = match expected() {
+                Ok(expected) => expected,
+                Err(reply) => return reply,
+            };
+            match state.write_builtin_role(actor, server, id, expected, None) {
+                Ok((snapshot, role)) => written(snapshot, json!({"role": role})),
+                Err(e) => refused(e),
+            }
+        }
+        ("DELETE", ["roles", _]) if empty => {
+            let id = match custom_id(path) {
+                Ok(id) => id,
+                Err(reply) => return reply,
+            };
+            let expected = match expected() {
+                Ok(expected) => expected,
+                Err(reply) => return reply,
+            };
+            match state.delete_custom_role(actor, server, id, expected) {
+                Ok(snapshot) => written(snapshot, json!({"id": id})),
+                Err(e) => refused(e),
+            }
+        }
+        ("GET", ["invitations"]) if empty => {
+            use vesta_control::machine::invites;
+            match invites::list(state, actor, server) {
+                Ok(value) => routes::json(json!({
+                    "items": camel(value["invitations"].clone()),
+                    "next": null,
+                })),
+                Err(e) => access_error(e),
+            }
+        }
+        ("POST", ["invitations"]) => {
+            use vesta_control::machine::invites;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields, rename_all = "camelCase")]
+            struct Create {
+                role: String,
+                expires_minutes: u16,
+                #[serde(default)]
+                multi_use: bool,
+                max_uses: Option<u32>,
+            }
+            let Ok(input) = serde_json::from_slice::<Create>(body) else {
+                return invalid();
+            };
+            let input = invites::CreateInvite {
+                role: input.role,
+                expires_minutes: input.expires_minutes,
+                multi_use: input.multi_use,
+                max_uses: input.max_uses,
+            };
+            match invites::issue(state, actor, server, fingerprint, input) {
+                Ok(value) => {
+                    let mut reply = routes::json(camel(value));
+                    *reply.status_mut() = StatusCode::CREATED;
+                    reply
+                }
+                Err(e) => access_error(e),
+            }
+        }
+        ("DELETE", ["invitations", id]) if empty => {
+            use vesta_control::machine::invites;
+            let Ok(id) = Uuid::parse_str(id) else {
+                return failure(StatusCode::NOT_FOUND, "invitation_not_found");
+            };
+            match invites::revoke(state, actor, server, id) {
+                Ok(()) => no_content(),
+                Err(e) => {
+                    let reply = access_error(e);
+                    if reply.status() == StatusCode::NOT_FOUND {
+                        failure(StatusCode::NOT_FOUND, "invitation_not_found")
+                    } else {
+                        reply
+                    }
+                }
+            }
+        }
+        _ => invalid(),
+    }
+}
+
 fn custom_id(path: &str) -> Result<Uuid, Reply> {
     let id = path.strip_prefix("roles/").unwrap_or_default();
     if id == "owner" || ServerRole::parse(id).is_ok() {

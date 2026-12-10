@@ -31,11 +31,90 @@ pub(super) fn initialize(db: &StateDatabase) -> Result<()> {
 fn unavailable() -> ReleaseError {
     PackError::Unavailable.into()
 }
+pub(super) fn summary(db: &StateDatabase) -> Result<(bool, ClientPackMode)> {
+    Ok(db.read_with(|tx| {
+        let c = tx.connection();
+        let configured: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='client_pack_config')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !configured {
+            let published = super::releases::current(c, db.server_id())?.is_some();
+            return Ok((
+                published,
+                if published {
+                    ClientPackMode::Custom
+                } else {
+                    ClientPackMode::None
+                },
+            ));
+        }
+        let raw: Option<String> = c
+            .query_row(
+                "SELECT body FROM client_pack_config WHERE server_id=?",
+                [db.server_id()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let config: ClientPackConfig = raw
+            .map(|r| serde_json::from_str(&r).map_err(|_| unavailable()))
+            .transpose()?
+            .unwrap_or_default();
+        let published = match config.mode {
+            ClientPackMode::None => false,
+            ClientPackMode::Custom => super::releases::current(c, db.server_id())?.is_some(),
+            ClientPackMode::ServerModpack => {
+                super::workspace::server_link::read_link(c, db.server_id())?
+                    .is_some_and(|link| link.installed.is_some())
+            }
+        };
+        Ok((published, config.mode))
+    })?)
+}
+
 pub(super) fn offered(
     db: &StateDatabase,
     artifacts: &PackArtifacts,
 ) -> Result<Option<PackRelease>> {
     Ok(db.write_with(|t| offered_in(t.connection(), db, artifacts))?)
+}
+
+/// Hash only the committed inputs to the offered pack. The events sampler
+/// must not prepare an artifact, advance the offering clock or read a blob.
+pub(super) fn offering_marker(db: &StateDatabase) -> Result<String> {
+    Ok(db.read_with(|snapshot| {
+        let c = snapshot.connection();
+        let config: Option<String> = c
+            .query_row(
+                "SELECT body FROM client_pack_config WHERE server_id=?",
+                [db.server_id()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mode = config
+            .as_deref()
+            .map(serde_json::from_str::<ClientPackConfig>)
+            .transpose()
+            .map_err(|_| unavailable())?
+            .map(|config| config.mode);
+        let release = super::releases::current(c, db.server_id())?.map(|r| {
+            (
+                r.revision(),
+                r.minimum_revision(),
+                r.artifact().sha256().to_hex(),
+            )
+        });
+        let installed = if mode == Some(ClientPackMode::ServerModpack) {
+            super::workspace::server_link::read_link(c, db.server_id())?
+                .and_then(|link| link.installed)
+        } else {
+            None
+        };
+        let source =
+            serde_json::to_vec(&(config, release, installed)).map_err(|_| unavailable())?;
+        Ok(super::workspace::digest(&source))
+    })?)
 }
 fn offered_in(
     c: &rusqlite::Connection,

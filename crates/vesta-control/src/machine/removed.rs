@@ -13,7 +13,8 @@ pub(super) mod lifecycle;
 #[cfg(target_os = "linux")]
 pub(crate) use lifecycle::refuse_nested_mounts;
 pub use lifecycle::{
-    PurgeRequest, RestoreRequest, list_page, purge_expired, queue_purge, reconcile, restore_remote,
+    PurgeRequest, RestoreRequest, list_page, purge_expired, purge_removal, queue_purge, reconcile,
+    restore_remote, restore_removal,
 };
 
 pub(crate) fn retained_root(path: &Path) -> Option<std::fs::ReadDir> {
@@ -73,6 +74,23 @@ impl Removed {
             .unwrap_or_else(|| self.name.clone())
     }
 
+    /// The validator of this removal. It names one removal of one server, so a
+    /// purge checked against it cannot reach a later removal of the same server.
+    /// Derived from the record, so tombstones written before it existed have one.
+    pub fn revision(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(
+            format!("vesta.removal.v1\0{}\0{}", self.server_id, self.removed_ms).as_bytes(),
+        );
+        hex::encode(&digest[..16])
+    }
+
+    /// The v1 removal: what `DELETE /v1/servers/{id}` answers and the list shows.
+    pub fn removal(&self) -> serde_json::Value {
+        serde_json::json!({"removalId":self.server_id,"serverId":self.server_id,"revision":self.revision(),
+            "removedAt":self.removed_at,"purgeAfter":self.restore_until})
+    }
+
     pub fn reply(&self) -> serde_json::Value {
         serde_json::json!({"serverId":self.server_id,"removedAt":self.removed_at,"restoreUntil":self.restore_until})
     }
@@ -114,6 +132,41 @@ pub fn prepare(
     measured_bytes: Option<u64>,
     branding_name: Option<&str>,
 ) -> JobResult<(Removed, bool)> {
+    prepare_inner(
+        host,
+        account,
+        server,
+        req,
+        measured_bytes,
+        branding_name,
+        true,
+    )
+}
+
+/// The v1 removal: always soft, and no typed name. The launcher decides when
+/// to ask; Undo restores. `req.confirm_name` only labels the receipt.
+pub fn prepare_unconfirmed(
+    host: &HostState,
+    account: Uuid,
+    server: Uuid,
+    req: &RemoveRequest,
+    branding_name: Option<&str>,
+) -> JobResult<(Removed, bool)> {
+    if req.permanently || req.keep_backups.is_some() {
+        return Err(JobError::INVALID);
+    }
+    prepare_inner(host, account, server, req, None, branding_name, false)
+}
+
+fn prepare_inner(
+    host: &HostState,
+    account: Uuid,
+    server: Uuid,
+    req: &RemoveRequest,
+    measured_bytes: Option<u64>,
+    branding_name: Option<&str>,
+    check_name: bool,
+) -> JobResult<(Removed, bool)> {
     if !req.permanently && req.keep_backups.is_some() {
         return Err(JobError::INVALID);
     }
@@ -123,7 +176,7 @@ pub fn prepare(
         schema(c)?;
         let receipt: Option<(String,String,String,bool)> = c.query_row("SELECT server,name,record,complete FROM machine_removal_receipts WHERE account=? AND key=?", params![account.to_string(), req.idempotency_key.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
         let pending = if let Some((id,name,record,complete)) = receipt {
-            if id != server.to_string() || name != req.confirm_name {
+            if id != server.to_string() || (check_name && name != req.confirm_name) {
                 result=Some(Err(JobError("idempotency_conflict"))); return Ok(());
             }
             let record: Removed=serde_json::from_str(&record).map_err(|_| super::state::reject(crate::IdentityErrorCode::InvalidRequest))?;
@@ -152,7 +205,7 @@ pub fn prepare(
                 &name
             }
         });
-        if confirmed != req.confirm_name { result=Some(Err(JobError("confirm_name_mismatch"))); return Ok(()); }
+        if check_name && confirmed != req.confirm_name { result=Some(Err(JobError("confirm_name_mismatch"))); return Ok(()); }
         let imports: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='machine_import_jobs')", [], |r| r.get(0))?;
         if imports && c.query_row("SELECT EXISTS(SELECT 1 FROM machine_import_jobs WHERE server_id=? AND state IN ('planning','applying','starting','interrupted'))", [server.to_string()], |r| r.get::<_,bool>(0))? { result=Some(Err(JobError("server_busy"))); return Ok(()); }
         if let Some(record)=pending { result=Some(Ok((record,false))); return Ok(()); }

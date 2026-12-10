@@ -7,14 +7,14 @@ use vesta_control::{content::*, host::NetworkHost, identity::Capability};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Install {
+pub(super) struct Install {
     #[serde(default)]
-    kind: ContentKind,
-    provider: String,
-    project_id: String,
-    version_id: String,
-    path: Option<String>,
-    expected_sha256: Option<String>,
+    pub kind: ContentKind,
+    pub provider: String,
+    pub project_id: String,
+    pub version_id: String,
+    pub path: Option<String>,
+    pub expected_sha256: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,47 +183,85 @@ pub(super) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
         {
             return error(StatusCode::BAD_REQUEST, "invalid_request");
         }
-        let provider = match input.provider.as_str() {
-            "modrinth" => Provider::Modrinth,
-            "curseforge" => Provider::Curseforge,
-            _ => return error(StatusCode::BAD_REQUEST, "invalid_request"),
-        };
-        let (family, _version) = match host.software().map(|s| s.content_target()).transpose() {
-            Ok(value) => value.unwrap_or((None, None)),
-            Err(_) => {
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "software_state_unavailable",
-                );
-            }
-        };
-        let world_name = if input.kind == ContentKind::Datapack {
-            match host.files().world(&subject) {
-                Ok(world) => world.name,
-                Err(e) => return super::files::file_error(e),
-            }
-        } else {
-            String::new()
-        };
-        let directory = match input.kind.directory(family.as_deref(), &world_name) {
-            Ok(dir) => dir,
-            Err(ContentError::ModsUnsupported) => {
-                return error(StatusCode::CONFLICT, "content_mods_unsupported");
-            }
-            Err(ContentError::PluginsUnsupported) => {
-                return error(StatusCode::CONFLICT, "content_plugins_unsupported");
-            }
-            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_request"),
-        };
-        let providers = UreqProviderClient::configured();
-        let http = UreqDownloadHttp::default();
-        let registry = TrustedSourceRegistry::default();
-        let installer = ContentInstaller::new(host.files(), &providers, &http, &registry);
         let replace = input.path.as_deref().zip(input.expected_sha256.as_deref());
-        return match installer.install_content(
-            host.runtime(),
+        return match install(
+            host,
             &subject,
             &key,
+            Install {
+                kind: input.kind,
+                provider: input.provider.clone(),
+                project_id: input.project_id.clone(),
+                version_id: input.version_id.clone(),
+                path: None,
+                expected_sha256: None,
+            },
+            replace,
+            super::files::file_error,
+        ) {
+            Ok(change) => value(Ok(change)),
+            Err(reply) => reply,
+        };
+    }
+    error(StatusCode::BAD_REQUEST, "invalid_request")
+}
+
+/// The provider install both API versions share: resolve, download, then
+/// stage the file (applied now while the game is stopped). `replace` names
+/// the file an update overwrites and its current SHA-256.
+#[allow(
+    clippy::result_large_err,
+    reason = "early error replies are returned directly as HTTP responses"
+)]
+pub(super) fn install(
+    host: &NetworkHost,
+    subject: &vesta_control::identity::Subject,
+    key: &str,
+    input: Install,
+    replace: Option<(&str, &str)>,
+    file_error: fn(vesta_control::files::FileError) -> Reply,
+) -> std::result::Result<ContentChange, Reply> {
+    let provider = match input.provider.as_str() {
+        "modrinth" => Provider::Modrinth,
+        "curseforge" => Provider::Curseforge,
+        _ => return Err(error(StatusCode::BAD_REQUEST, "invalid_request")),
+    };
+    let (family, _version) = match host.software().map(|s| s.content_target()).transpose() {
+        Ok(value) => value.unwrap_or((None, None)),
+        Err(_) => {
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "software_state_unavailable",
+            ));
+        }
+    };
+    let world_name = if input.kind == ContentKind::Datapack {
+        match host.files().world(subject) {
+            Ok(world) => world.name,
+            Err(e) => return Err(file_error(e)),
+        }
+    } else {
+        String::new()
+    };
+    let directory = match input.kind.directory(family.as_deref(), &world_name) {
+        Ok(dir) => dir,
+        Err(ContentError::ModsUnsupported) => {
+            return Err(error(StatusCode::CONFLICT, "content_mods_unsupported"));
+        }
+        Err(ContentError::PluginsUnsupported) => {
+            return Err(error(StatusCode::CONFLICT, "content_plugins_unsupported"));
+        }
+        Err(_) => return Err(error(StatusCode::BAD_REQUEST, "invalid_request")),
+    };
+    let providers = UreqProviderClient::configured();
+    let http = UreqDownloadHttp::default();
+    let registry = TrustedSourceRegistry::default();
+    let installer = ContentInstaller::new(host.files(), &providers, &http, &registry);
+    installer
+        .install_content(
+            host.runtime(),
+            subject,
+            key,
             &InstallRequest::Provider {
                 provider,
                 project_id: input.project_id,
@@ -232,42 +270,40 @@ pub(super) fn dispatch(host: &NetworkHost, request: Request<'_>) -> Reply {
             input.kind,
             &directory,
             replace,
-        ) {
-            Ok(change) => value(Ok(change)),
-            Err(ContentError::ProviderNotConfigured) => error(
+        )
+        .map_err(|e| match e {
+            ContentError::ProviderNotConfigured => error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "content_provider_not_configured",
             ),
-            Err(ContentError::UrlRefusal { rule, item }) => {
+            ContentError::UrlRefusal { rule, item } => {
                 super::pack_error(vesta_control::packs::ReleaseError::Refusal {
                     code: "content_pack_source_unsafe",
                     rule,
                     item,
                 })
             }
-            Err(ContentError::File(e)) => super::files::file_error(e),
-            Err(ContentError::TooLarge) => error(StatusCode::PAYLOAD_TOO_LARGE, "pack_too_large"),
-            Err(ContentError::DownloadUnavailable { .. }) => error(
+            ContentError::File(e) => file_error(e),
+            ContentError::TooLarge => error(StatusCode::PAYLOAD_TOO_LARGE, "pack_too_large"),
+            ContentError::DownloadUnavailable { .. } => error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "content_pack_download_unavailable",
             ),
-            Err(ContentError::HashMismatch) => {
+            ContentError::HashMismatch => {
                 error(StatusCode::BAD_GATEWAY, "content_pack_hash_mismatch")
             }
-            Err(ContentError::InvalidMetadata) => {
+            ContentError::InvalidMetadata => {
                 error(StatusCode::BAD_GATEWAY, "content_pack_metadata_invalid")
             }
-            Err(
-                ContentError::UnsafeFilename
-                | ContentError::DisallowedUrl
-                | ContentError::TooManyRedirects,
-            ) => error(StatusCode::BAD_GATEWAY, "content_pack_source_unsafe"),
-            Err(ContentError::DownloadFailed) => {
+            ContentError::UnsafeFilename
+            | ContentError::DisallowedUrl
+            | ContentError::TooManyRedirects => {
+                error(StatusCode::BAD_GATEWAY, "content_pack_source_unsafe")
+            }
+            ContentError::DownloadFailed => {
                 error(StatusCode::BAD_GATEWAY, "content_pack_download_failed")
             }
-            Err(ContentError::InvalidRequest) => error(StatusCode::BAD_REQUEST, "invalid_request"),
-            Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
-        };
-    }
-    error(StatusCode::BAD_REQUEST, "invalid_request")
+            ContentError::InvalidRequest => error(StatusCode::BAD_REQUEST, "invalid_request"),
+            _ => error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
+        })
 }

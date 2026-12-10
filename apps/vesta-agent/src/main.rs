@@ -19,7 +19,6 @@ mod output;
 mod recovery;
 #[cfg(windows)]
 use vesta_supervisor::pipe_security;
-mod serve;
 mod servers;
 mod sessions;
 mod shutdown;

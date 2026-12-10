@@ -1,7 +1,9 @@
-//! Host-level update control plane (`/v1/host/update*`) and SSE event stream.
+//! Host-level update control plane (`/v1/host/update*`). Update events reach
+//! clients as `host.update` on `GET /v1/events`; the old per-update SSE stream
+//! (`GET /v1/host/update/events`) is retired.
 //!
 //! Authorization:
-//! - `GET /v1/host/update` and `GET /v1/host/update/events` require `host.view`.
+//! - `GET /v1/host/update` requires `host.view`.
 //! - `POST /v1/host/update/{check,apply,cancel}` and `PATCH /v1/host/update/policy`
 //!   require `host.updates.manage` (granted automatically to Host Owners and delegable
 //!   at Host scope; never grantable on per-server roles).
@@ -12,10 +14,6 @@ use std::{
 };
 use tokio::sync::broadcast;
 
-/// Like the per-server streams, the update event stream outlives neither the
-/// session checks nor revocation for long: it ends and the client reconnects,
-/// receiving the full status again as its first event.
-const EVENTS_LIFETIME: Duration = Duration::from_secs(29);
 use vesta_control::{
     identity::Capability,
     machine::{
@@ -133,8 +131,10 @@ pub enum HostUpdateEvent {
 }
 
 impl HostUpdateEvent {
-    fn sse_frame(&self) -> Bytes {
-        let (event_name, data) = match self {
+    /// The event's name and JSON data, as `host.update` on the Host events
+    /// stream carries them.
+    pub(super) fn wire(&self) -> (&'static str, String) {
+        match self {
             Self::Status(s) => (
                 "update.status",
                 serde_json::to_string(s).unwrap_or_default(),
@@ -184,8 +184,7 @@ impl HostUpdateEvent {
                 "update.rolled_back",
                 serde_json::to_string(o).unwrap_or_default(),
             ),
-        };
-        Bytes::from(format!("event: {event_name}\ndata: {data}\n\n"))
+        }
     }
 }
 
@@ -647,25 +646,6 @@ impl HostUpdateController {
         let _ = self.events.send(HostUpdateEvent::Status(status.clone()));
         Ok(status)
     }
-
-    pub(crate) fn sse_response(
-        &self,
-        state: &HostState,
-        live_supervisions: &[LiveSupervisionInfo],
-    ) -> Reply {
-        // Subscribe before taking the snapshot so no event falls between them.
-        let rx = self.events.subscribe();
-        let initial = HostUpdateEvent::Status(self.status(state, live_supervisions)).sse_frame();
-        let (tx, body_rx) = tokio::sync::mpsc::channel::<Bytes>(32);
-        tokio::spawn(pump(initial, rx, tx, EVENTS_LIFETIME));
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/event-stream; charset=utf-8")
-            .header("cache-control", "no-cache")
-            .header("x-accel-buffering", "no")
-            .body(ReplyBody::Stream(body_rx))
-            .expect("valid SSE response")
-    }
 }
 
 /// Feed one SSE response: the initial status, then events and keep-alives
@@ -747,12 +727,6 @@ pub(super) fn dispatch(
                 serde_json::to_value(router.updates.status(state, &supervisions))
                     .expect("update status json"),
             )
-        }
-        (&Method::GET, "/v1/host/update/events") => {
-            if !host_caps.contains(&Capability::HostView) {
-                return failure(StatusCode::FORBIDDEN, "forbidden");
-            }
-            router.updates.sse_response(state, &supervisions)
         }
         (&Method::POST, "/v1/host/update/check") => {
             if !host_caps.contains(&Capability::HostUpdatesManage) {

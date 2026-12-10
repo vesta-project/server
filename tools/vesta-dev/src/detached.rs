@@ -1,7 +1,15 @@
 //! Windows dev-agent launch with an explicit inherited-handle allowlist.
 //! Rust's stable Command API inherits unrelated inheritable handles on Windows.
 //! Those include PowerShell pipeline handles that can hold the terminal open.
+//!
+//! Per-server `agent serve` restart is retired; this module stays for a
+//! Host-based vesta-dev follow-up and for `#[cfg(test)]` retention of the
+//! legacy restart body.
 #![allow(unsafe_code)]
+#![allow(
+    dead_code,
+    reason = "legacy per-server restart body retained until Host-based vesta-dev"
+)]
 
 use std::{
     cmp::Ordering,

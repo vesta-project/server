@@ -1,4 +1,7 @@
-//! Pending first-server onboarding using canonical account authority and hardened TLS.
+//! Machine Host launcher for installer first-run: the installed `vesta-agent host`
+//! owns Host claim (`/v1/host/discovery`, `/v1/host/claim`) and server creation
+//! (`POST /v1/servers`). Setup only publishes an absent-only machine `host.toml`,
+//! holds the host lock and supervises that one foreground child.
 //! No game process, machine-wide authority, or remote setup-code issuance.
 use crate::engine::{self, Receipt, Result};
 use fs2::FileExt;
@@ -82,7 +85,7 @@ pub(crate) fn acquire_host_lease(root: &Path) -> Result<HostLease> {
     })
 }
 pub fn serve(root: &Path) -> Result<()> {
-    // Covers the immutable bootstrap, selected setup wrapper and pending host.
+    // Covers the immutable bootstrap, selected setup wrapper and the Host child.
     // Keep the watchdog alive through all inner resource destructors.
     let monitor =
         vesta_control::shutdown_signal::ShutdownMonitor::register().map_err(str::to_owned)?;
@@ -110,9 +113,6 @@ fn serve_monitored(
     let receipt = engine::read_receipt(root)?;
     let lease = acquire_host_lease(root)?;
     crate::updates::start_check(root, &receipt.release_manifest_sha256);
-    if receipt.phase == "activated" {
-        return run_agent(root, &lease, &shutdown);
-    }
     // An explicit new host invocation consumes a previous clean stop request.
     // Hold the host lock first so a duplicate invocation cannot cancel a stop.
     let stop = root.join("private").join("stop-request");
@@ -123,158 +123,60 @@ fn serve_monitored(
         std::fs::remove_file(&stop).map_err(|_| "setup_restart_failed")?;
     }
     credentials(root, &receipt)?;
-    let state = vesta_state::StateDirectory::new(root.join("private/state"), None)
-        .map_err(|_| "setup_state_invalid")?;
-    let db = vesta_state::StateDatabase::open(state, Arc::new(vesta_state::SystemClock))
-        .map_err(|_| "setup_state_unavailable")?;
-    let setup = vesta_control::onboarding::FirstServerSetup::reserve_local(
-        db.clone(),
-        &receipt.installation_id,
-    )
-    .map_err(|_| "setup_identity_unavailable")?;
-    let local = root.join("private/first-server.json");
-    let provisioning = if local.exists() {
-        let input = serde_json::from_slice(&engine::read_private(&local, 16384)?)
-            .map_err(|_| "setup_local_configuration_invalid")?;
-        Some(
-            vesta_control::onboarding::provisioning::Provisioning::open(
-                setup.clone(),
-                root,
-                input,
-                receipt.answers.existing_server.as_deref(),
-                receipt.answers.port,
-            )
-            .map_err(|_| "setup_provisioning_unavailable")?,
-        )
-    } else {
-        None
-    };
-    let mut pending = vesta_transport::pending::PendingHost::new(setup)
-        .map_err(|_| "setup_identity_unavailable")?;
-    if let Some(service) = &provisioning {
-        pending = pending.with_provisioning(service.clone());
-    }
-    let listener = vesta_control::config::TlsListener::pending_local(
-        receipt.answers.port,
-        root.join("private/certificate.pem"),
-        root.join("private/key.pem"),
-    )
-    .map_err(|_| "setup_listener_invalid")?;
-    crate::activation::ensure_host_running(&shutdown)?;
-    let transport =
-        vesta_transport::Transport::start_pending_pinned(pending, &listener, &receipt.tls_sha256)
-            .map_err(|_| "setup_host_unavailable")?;
-    loop {
-        if monitor.current_request().is_none()
-            && let Some(service) = &provisioning
-        {
-            let completed=service.publish_ready(|id,server_id,host,launch|{
-                let consumer=serde_json::to_vec(&serde_json::json!({"schema":1,"installation_id":receipt.installation_id,"server_id":server_id,"job_id":id,"configuration":"host.toml","state":"private/state","launch_sha256":hex::encode(Sha256::digest(launch.as_bytes())),"host_sha256":hex::encode(Sha256::digest(host.as_bytes())),"installed_manifest_sha256":receipt.release_manifest_sha256})).map_err(|_|vesta_control::identity::management::permissions::PermissionError::Unavailable)?;
-                publish_document(root,"private/launch.toml",launch.as_bytes()).and_then(|_|publish_document(root,"host.toml",host.as_bytes())).and_then(|_|publish_document(root,"private/consumer.json",&consumer)).map_err(|_|vesta_control::identity::management::permissions::PermissionError::Unavailable)
-            }).map_err(|_|"setup_publication_incomplete")?;
-            if completed {
-                // Files/consumer and DB completion precede the start-admitting
-                // receipt. A lost receipt write is retried from complete state.
-                let mut activated = engine::read_receipt(root)?;
-                activated.phase = "activated".into();
-                engine::write_private(
-                    root,
-                    "setup.json",
-                    &serde_json::to_vec(&activated).map_err(|_| "setup_write_failed")?,
-                )?;
-            }
-        }
-        let stopping = root.join("private/stop-request");
-        let stop = stopping.exists()
-            && engine::read_private(&stopping, 128)
-                .is_ok_and(|b| b == receipt.installation_id.as_bytes());
-        let activated = engine::read_receipt(root)?.phase == "activated";
-        if stop || activated || monitor.current_request().is_some() {
-            if let Some(request) = monitor.current_request() {
-                watchdog.begin(request);
-            } else {
-                watchdog.begin_local();
-            }
-            if let Some(service) = &provisioning {
-                service.request_shutdown();
-            }
-            let mut remaining = transport;
-            loop {
-                let wait = watchdog.remaining().min(Duration::from_millis(100));
-                match remaining
-                    .shutdown(wait)
-                    .map_err(|_| "setup_shutdown_failed")?
-                {
-                    vesta_transport::TransportShutdown::Complete => break,
-                    vesta_transport::TransportShutdown::TimedOut(transport) => {
-                        remaining = transport
-                    }
-                }
-            }
-            if let Some(service) = &provisioning {
-                while !service
-                    .shutdown_poll()
-                    .map_err(|_| "setup_provisioning_shutdown_failed")?
-                {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-            db.close().map_err(|_| "setup_state_busy")?;
-            return if activated && monitor.current_request().is_none() {
-                run_agent(root, &lease, &shutdown)
-            } else {
-                Ok(())
-            };
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    ensure_host_config(root, &receipt)?;
+    run_agent(root, &receipt, &lease, &shutdown, watchdog)
 }
 
-/// Explicit OS-local runtime/entrypoint selection. Requires restarting a pending
-/// host so the listener's composition is immutable for its lifetime.
-pub fn configure_server(
-    root: &Path,
-    java: std::path::PathBuf,
-    adoption_jar: Option<String>,
-    adoption_argfile: Option<String>,
-    copied_export_confirmed: bool,
-) -> Result<()> {
-    let receipt = engine::read_receipt(root)?;
-    if receipt.phase == "activated" {
-        return Err("setup_already_activated_use_app".into());
-    }
-    let _lock = engine::lock_existing_installation(root)?;
-    engine::guard(&java)?;
-    if !java.is_file()
-        || [adoption_jar.as_ref(), adoption_argfile.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|p| vesta_control::files::RelativePath::parse(p).is_err())
-        || adoption_jar.is_some() && adoption_argfile.is_some()
+/// Host state directory, relative to `host.toml` (the installation root).
+const HOST_STATE: &str = "private/host-state";
+
+/// The machine Host configuration `vesta-agent host` reads (see
+/// `protocol/host-v1/LAUNCHER_GUIDE.md`). Paths are relative to `host.toml`, which
+/// sits at the installation root. First-run wizard installs stay loopback-only;
+/// an operator opens the Host to the LAN by editing `local-only`/`bind` and
+/// adding `discovery-interfaces`.
+fn host_configuration(receipt: &Receipt) -> String {
+    let mut text = format!(
+        "# Generated once by vesta-setup for `vesta-agent host`. Setup never overwrites this\n\
+         # file; edit it to change the Host and restart the host process.\n\
+         state = '{HOST_STATE}'\n\
+         certificate = 'private/certificate.pem'\n\
+         private-key = 'private/key.pem'\n\
+         bind = '127.0.0.1'\n\
+         port = {}\n\
+         local-only = true\n\
+         servers = 'servers'\n\
+         java-cache = 'java'\n",
+        receipt.answers.port
+    );
+    // A copied export chosen in the wizard becomes the Host's import root, so the
+    // owner can import it with `POST /v1/servers {"source":"import","path":...}`.
+    // TOML literal strings cannot hold `'`; such a path is left for the operator.
+    if let Some(path) = receipt
+        .answers
+        .existing_server
+        .as_deref()
+        .and_then(Path::to_str)
+        .filter(|p| !p.contains(['\'', '\n', '\r']))
     {
-        return Err("setup_local_configuration_invalid".into());
+        text.push_str(&format!("import-roots = ['{path}']\n"));
     }
-    if (adoption_jar.is_some() || adoption_argfile.is_some())
-        && receipt.answers.existing_server.is_none()
-    {
-        return Err("setup_copied_export_not_selected".into());
+    text
+}
+
+/// Absent-only: an existing `host.toml` (generated earlier or operator-edited) is
+/// never verified against the template and never replaced.
+pub(crate) fn ensure_host_config(root: &Path, receipt: &Receipt) -> Result<()> {
+    let target = root.join("host.toml");
+    engine::guard(&target)?;
+    if target.exists() {
+        return Ok(());
     }
-    if receipt.answers.existing_server.is_some()
-        && (!copied_export_confirmed || (adoption_jar.is_none() && adoption_argfile.is_none()))
-    {
-        return Err("setup_confirm_copied_export_required".into());
+    match publish_document(root, "host.toml", host_configuration(receipt).as_bytes()) {
+        // A concurrent operator write won the race; theirs stands.
+        Err(error) if error == "setup_publication_conflict" => Ok(()),
+        other => other,
     }
-    let config = vesta_control::onboarding::provisioning::LocalConfiguration {
-        java,
-        adoption_jar,
-        adoption_argfile,
-        copied_export_confirmed,
-    };
-    engine::write_private(
-        root,
-        "first-server.json",
-        &serde_json::to_vec(&config).map_err(|_| "setup_write_failed")?,
-    )
 }
 
 /// Generated documents publish absent-only, or verify an identical prior effect.
@@ -337,43 +239,48 @@ fn publish_document(root: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
     result
 }
 
-/// Explicit OS-local command only; never served by the pending HTTP routes.
-pub fn setup_code(root: &Path) -> Result<vesta_control::identity::management::PairCode> {
-    let receipt = engine::read_receipt(root)?;
-    if receipt.phase == "activated" {
-        return Err("setup_already_activated_use_app".into());
+/// Explicit OS-local command only; never served by any HTTP route. It is the
+/// Host's own protected local channel: `vesta-agent setup-code --state <host-state>`
+/// asks the running Host for a fresh claim code and prints it to this terminal.
+pub fn setup_code(root: &Path) -> Result<()> {
+    engine::read_receipt(root)?;
+    let agent = agent_path(root);
+    engine::guard(&agent)?;
+    // Spelled exactly as the Host derives it (`host.toml` state, relative to its
+    // directory): the Windows local channel name hashes this path text.
+    let base = host_base(root)?;
+    let status = Command::new(&agent)
+        .arg("setup-code")
+        .arg("--json")
+        .arg("--state")
+        .arg(base.join(HOST_STATE))
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|_| "setup_code_unavailable")?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("setup_code_unavailable".into())
     }
-    let state = vesta_state::StateDirectory::new(root.join("private/state"), None)
-        .map_err(|_| "setup_state_invalid")?;
-    let db = vesta_state::StateDatabase::open(state, Arc::new(vesta_state::SystemClock))
-        .map_err(|_| "setup_state_unavailable")?;
-    let setup = vesta_control::onboarding::FirstServerSetup::reserve_local(
-        db.clone(),
-        &receipt.installation_id,
-    )
-    .map_err(|_| "setup_identity_unavailable")?;
-    let result = setup
-        .management()
-        .issue_local(
-            vesta_control::identity::BuiltinRole::Owner,
-            vesta_control::identity::management::DEFAULT_PAIR_MINUTES,
-        )
-        .map_err(|_| "setup_code_unavailable".to_owned());
-    drop(setup);
-    db.close().map_err(|_| "setup_state_busy")?;
-    result
 }
 pub fn ready(receipt: &Receipt) -> bool {
     check_ready(receipt).unwrap_or(false)
 }
+/// Host readiness: the pinned local endpoint answers `GET /v1/host/discovery`
+/// with this installation's TLS fingerprint and a Host identity. The local
+/// credentials were already checked against the receipt while building the pin.
 fn check_ready(receipt: &Receipt) -> Result<bool> {
     let body = pinned_local_json(
         receipt,
         SocketAddr::from((Ipv4Addr::LOCALHOST, receipt.answers.port)),
-        "/api/v3/setup",
+        "/v1/host/discovery",
     )?;
-    Ok(body["installation_id"] == receipt.installation_id
-        && body["status"] == "awaiting_app_onboarding")
+    Ok(body["fingerprint"] == receipt.tls_sha256
+        && body["protocol"] == "host-v1"
+        && body["hostId"]
+            .as_str()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()))
 }
 pub(crate) fn pinned_local_json(
     receipt: &Receipt,
@@ -381,10 +288,7 @@ pub(crate) fn pinned_local_json(
     path: &str,
 ) -> Result<serde_json::Value> {
     if !address.ip().is_loopback()
-        || !matches!(
-            path,
-            "/api/v3/setup" | "/api/v3/update-health" | "/api/v3/status"
-        )
+        || !matches!(path, "/v1/host/discovery" | "/v1/setup/update-health")
     {
         return Err("setup_probe_target_refused".into());
     }
@@ -455,64 +359,73 @@ pub fn stop(root: &Path) -> Result<()> {
     }
     engine::write_private(root, "stop-request", receipt.installation_id.as_bytes())
 }
+/// RETIRED: the first-server activation handoff no longer exists. The Host is
+/// claimed and creates servers over `/v1/host/claim` and `POST /v1/servers`.
 pub fn activate(root: &Path) -> Result<()> {
-    let mut receipt = engine::read_receipt(root)?;
-    if receipt.phase != "ready" || !ready(&receipt) {
-        return Err("setup_pending_host_not_ready".into());
-    }
-    let source = root.join("host.toml");
-    engine::guard(&source)?;
-    let agent = root.join("bin").join(if cfg!(windows) {
+    engine::read_receipt(root)?;
+    Err("setup_activate_retired_use_host_claim".into())
+}
+/// One spelling of the installation root for everything that must agree on the
+/// Host's state path text. The Windows local channel name hashes that text, so the
+/// Host child and `setup-code` both use the resolved root without a verbatim prefix,
+/// however the caller spelled `--root` (short names, mixed separators, `\\?\`).
+fn host_base(root: &Path) -> Result<std::path::PathBuf> {
+    engine::guard(root)?;
+    let resolved = root.canonicalize().map_err(|_| "setup_path_invalid")?;
+    Ok(std::path::PathBuf::from(crate::paths::display(&resolved)))
+}
+fn agent_path(root: &Path) -> std::path::PathBuf {
+    root.join("bin").join(if cfg!(windows) {
         "vesta-agent.exe"
     } else {
         "vesta-agent"
-    });
-    engine::guard(&agent)?;
-    let result = Command::new(&agent)
-        .arg("check-config")
-        .arg(&source)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|_| "setup_agent_configuration_invalid")?;
-    if !result.success() {
-        return Err("setup_agent_configuration_invalid".into());
-    }
-    receipt.phase = "activated".into();
-    engine::write_private(
-        root,
-        "setup.json",
-        &serde_json::to_vec_pretty(&receipt).map_err(|_| "setup_write_failed")?,
-    )
+    })
 }
+/// Runs `vesta-agent host <root>/host.toml` in the foreground, holding the host
+/// lock through `lease`. The explicit local stop request is forwarded to the child
+/// as an interrupt; the process watchdog bounds the drain.
 fn run_agent(
     root: &Path,
+    receipt: &Receipt,
     lease: &HostLease,
     shutdown: &vesta_control::shutdown_signal::ShutdownObserver,
+    watchdog: &vesta_control::process_shutdown::ExitWatchdog,
 ) -> Result<()> {
     crate::activation::ensure_host_running(shutdown)?;
     if crate::activation::run_registered(root, lease, shutdown)?.is_some() {
         return Ok(());
     }
-    let agent = root.join("bin").join(if cfg!(windows) {
-        "vesta-agent.exe"
-    } else {
-        "vesta-agent"
-    });
-    let source = root.join("host.toml");
+    let agent = agent_path(root);
+    let source = host_base(root)?.join("host.toml");
     engine::guard(&agent)?;
     engine::guard(&source)?;
     crate::activation::ensure_host_running(shutdown)?;
     let mut child = Command::new(agent)
-        .arg("serve")
+        .arg("host")
         .arg(source)
         .current_dir(root)
         .stdin(Stdio::null())
         .spawn()
         .map_err(|_| "setup_agent_start_failed")?;
-    let result = vesta_control::process_shutdown::wait_owned_child(&mut child, shutdown);
+    let stopping = root.join("private").join("stop-request");
+    let installation = receipt.installation_id.clone();
+    let mut last = std::time::Instant::now();
+    let result = vesta_control::process_shutdown::wait_owned_child_with_local_stop(
+        &mut child,
+        shutdown,
+        || {
+            if last.elapsed() < Duration::from_millis(100) {
+                return false;
+            }
+            last = std::time::Instant::now();
+            let requested = stopping.exists()
+                && engine::read_private(&stopping, 128).is_ok_and(|b| b == installation.as_bytes());
+            if requested {
+                watchdog.begin_local();
+            }
+            requested
+        },
+    );
     if result.success() {
         Ok(())
     } else {
@@ -523,6 +436,69 @@ fn run_agent(
 #[cfg(test)]
 mod publication_tests {
     use super::*;
+    fn receipt(root: &Path, port: u16) -> Receipt {
+        Receipt {
+            schema: 1,
+            installation_id: "1".repeat(32),
+            answers: engine::Answers {
+                schema: 1,
+                root: root.to_owned(),
+                existing_server: None,
+                startup: engine::Startup::Manual,
+                port,
+                external_probe: None,
+            },
+            release_version: "fixture".into(),
+            release_manifest_sha256: "2".repeat(64),
+            phase: "installed".into(),
+            tls_sha256: "3".repeat(64),
+            startup_registered: false,
+            external_status: Default::default(),
+        }
+    }
+    #[test]
+    fn machine_host_configuration_is_loopback_only_relative_and_absent_only() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("private")).unwrap();
+        ensure_host_config(root.path(), &receipt(root.path(), 8443)).unwrap();
+        let text = std::fs::read_to_string(root.path().join("host.toml")).unwrap();
+        for line in [
+            "state = 'private/host-state'",
+            "certificate = 'private/certificate.pem'",
+            "private-key = 'private/key.pem'",
+            "bind = '127.0.0.1'",
+            "port = 8443",
+            "local-only = true",
+            "servers = 'servers'",
+            "java-cache = 'java'",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        assert!(!text.contains("import-roots"), "{text}");
+        // A copied export chosen in the wizard becomes the Host import root.
+        let mut with_export = receipt(root.path(), 8443);
+        with_export.answers.existing_server = Some(root.path().join("copied-export"));
+        let text = host_configuration(&with_export);
+        let expected = format!(
+            "import-roots = ['{}']",
+            root.path().join("copied-export").to_str().unwrap()
+        );
+        assert!(text.lines().any(|l| l == expected), "{text}");
+        // Existing (generated or operator-edited) configuration is never touched,
+        // even when it no longer matches what setup would generate.
+        std::fs::write(root.path().join("host.toml"), b"state = 'mine'\n").unwrap();
+        ensure_host_config(root.path(), &receipt(root.path(), 9000)).unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("host.toml")).unwrap(),
+            b"state = 'mine'\n"
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("private"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
     #[test]
     fn generated_documents_are_idempotent_and_never_replace_foreign_configuration() {
         let root = tempfile::tempdir().unwrap();

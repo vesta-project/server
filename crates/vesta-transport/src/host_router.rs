@@ -22,17 +22,23 @@ use vesta_control::{
     worker::{ServerSubject, ServerWorker, Worker, WorkerHandle},
 };
 mod access;
+mod create_v1;
 mod creates;
 mod enablement;
-mod host_access;
+mod events_v1;
 mod imports;
 mod owners;
+mod people_v1;
+mod problem;
 mod public_access;
 mod removed;
 mod route_table;
+mod server_reads;
+mod server_settings;
 mod startup;
 mod storage;
 pub mod updates;
+mod uploads_v1;
 
 /// Builds the in-process worker for a registered imported server.
 pub type WorkerFactory = dyn Fn(Uuid, bool) -> Result<Worker, JobError> + Send + Sync;
@@ -60,10 +66,18 @@ pub struct HostRouter {
     catalogue: Option<Arc<dyn vesta_control::machine::creates::Catalogue>>,
     creator: Option<Arc<dyn vesta_control::machine::creates::CreateInstaller>>,
     removal_lock: Arc<Mutex<()>>,
+    /// Unfinished `/v1/host/uploads` (finished ones are in the job store).
+    host_uploads: Arc<uploads_v1::Uploads>,
+    /// `Idempotency-Key` receipts of `POST /v1/servers`.
+    create_receipts: Arc<create_v1::Receipts>,
     storage: Arc<storage::Measurements>,
+    storage_plans: Arc<Mutex<storage::Plans>>,
+    card_icons: Arc<Mutex<std::collections::HashMap<Uuid, server_reads::CardIcons>>>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     update_barrier: Arc<vesta_control::machine::UpdateBarrier>,
     updates: Arc<updates::HostUpdateController>,
+    /// The Host events stream (`GET /v1/events`).
+    events: Arc<events_v1::Events>,
 }
 impl HostRouter {
     pub fn new(identity: Arc<HostIdentity>, name: String, folders: Arc<FolderBrowser>) -> Self {
@@ -80,10 +94,15 @@ impl HostRouter {
             catalogue: None,
             creator: None,
             removal_lock: Default::default(),
+            host_uploads: Default::default(),
+            create_receipts: Default::default(),
             storage: Default::default(),
+            storage_plans: Default::default(),
+            card_icons: Default::default(),
             stopping: Default::default(),
             update_barrier,
             updates,
+            events: Default::default(),
         }
     }
     pub fn with_update_barrier(
@@ -214,6 +233,8 @@ impl HostRouter {
     pub fn request_shutdown(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        // Host event streams end now; clients resume after the restart (reset).
+        self.events.stop();
         if let Some(jobs) = self.imports() {
             jobs.request_shutdown();
         }
@@ -307,37 +328,6 @@ impl HostRouter {
         owned.push(worker);
         Ok(handle)
     }
-    /// Owner/role-filtered server cards: registry facts plus the software
-    /// recorded by the job that created or imported the server, the Minecraft
-    /// version its software runs now (else the recorded one), and the branding icon ETag observed from its worker. Unknown
-    /// values are null.
-    fn server_cards(
-        &self,
-        entries: Vec<(vesta_control::machine::registry::ServerEntry, EffectiveRole)>,
-    ) -> Vec<serde_json::Value> {
-        let facts = self
-            .imports()
-            .and_then(|jobs| jobs.server_facts().ok())
-            .unwrap_or_default();
-        let workers = self.workers.lock().map(|w| w.clone()).unwrap_or_default();
-        entries
-            .into_iter()
-            .map(|(e, r)| {
-                let fact = facts.get(&e.server_id).cloned().unwrap_or_default();
-                let worker = workers.iter().find(|w| w.server_id() == e.server_id);
-                let name = self.branding_name(e.server_id, worker.map(Arc::as_ref)).unwrap_or(e.name);
-                let icon = worker.and_then(|w| w.icon_etag());
-                let game_icon = worker.and_then(|w| w.game_icon_etag());
-                let icon_source = worker.map(|w| w.icon_source()).unwrap_or_default();
-                // What the server runs now; the create fact only knows what it started as.
-                let minecraft = worker.and_then(|w| w.minecraft_version()).or(fact.minecraft_version);
-                json!({"serverId":e.server_id,"name":name,"gamePort":e.game_port,
-                    "state":format!("{:?}",e.state).to_lowercase(),"enabled":e.state != vesta_control::machine::registry::ServerState::Disabled,"role":role_name(r),
-                    "software":fact.software.map(|(kind,version)|json!({"kind":kind,"version":version})),
-                    "minecraftVersion":minecraft,"iconEtag":icon,"gameIconEtag":game_icon,"iconSource":icon_source})
-            })
-            .collect()
-    }
 
     fn branding_name(&self, id: Uuid, worker: Option<&dyn ServerWorker>) -> Option<String> {
         use vesta_control::identity::management::permissions::branding::managed_name;
@@ -412,6 +402,8 @@ impl HostRouter {
         taken
     }
     fn refresh_worker_policies(&self, server: Option<Uuid>) -> Result<(), Reply> {
+        // Grants changed: Host event streams recheck before their next delivery.
+        self.events.authority_changed();
         let unavailable = || failure(StatusCode::SERVICE_UNAVAILABLE, "worker_unavailable");
         let workers = self.workers.lock().map_err(|_| unavailable())?.clone();
         for worker in workers {
@@ -476,7 +468,7 @@ struct HostStream {
 }
 impl Transport {
     pub fn start_host(router: HostRouter, listener: &TlsListener) -> Result<Self, TransportError> {
-        pending::start_small_application(listener, None, move |tls, config| {
+        small_listener::start_small_application(listener, None, move |tls, config| {
             let cpus = thread::available_parallelism().map_or(1, |n| n.get());
             let runtime = tokio::runtime::Handle::current();
             let app = Arc::new(Application {
@@ -529,13 +521,21 @@ impl Transport {
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(2));
                 let mut projected_generation = None;
+                let mut next_icons = std::time::Instant::now();
                 loop {
                     tick.tick().await;
                     let Some(router) = weak.upgrade().map(|a| a.router.clone()) else {
                         break;
                     };
+                    let sample_icons = std::time::Instant::now() >= next_icons;
+                    if sample_icons {
+                        next_icons = std::time::Instant::now() + Duration::from_secs(10);
+                    }
                     if let Ok(generation) = tokio::task::spawn_blocking(move || {
                         router.refresh_server_states();
+                        if sample_icons {
+                            router.refresh_card_icons();
+                        }
                         let Ok(snapshot) = router.identity.state.snapshot() else {
                             return projected_generation;
                         };
@@ -616,6 +616,15 @@ fn failure(status: StatusCode, code: &str) -> Reply {
     *reply.status_mut() = status;
     reply
 }
+/// Refuse further requests on this connection when the body was not fully read.
+fn failure_close(status: StatusCode, code: &str) -> Reply {
+    let mut reply = failure(status, code);
+    reply.headers_mut().insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("close"),
+    );
+    reply
+}
 fn output<T: Serialize>(result: vesta_control::machine::sessions::Result<T>) -> Reply {
     match result {
         Ok(value) => routes::json(serde_json::to_value(value).expect("wire response")),
@@ -691,13 +700,17 @@ fn conditional_read(
     let ReplyBody::Bytes(bytes) = reply.body() else {
         return reply;
     };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return reply;
+    let digest = if route.native() {
+        Sha256::digest(bytes)
+    } else {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return reply;
+        };
+        let Some(data) = value.get("data") else {
+            return reply;
+        };
+        Sha256::digest(serde_json::to_vec(data).expect("JSON value"))
     };
-    let Some(data) = value.get("data") else {
-        return reply;
-    };
-    let digest = Sha256::digest(serde_json::to_vec(data).expect("JSON value"));
     let tag = format!("\"{digest:x}\"");
     if headers
         .get_all(IF_NONE_MATCH)
@@ -715,9 +728,14 @@ fn conditional_read(
         *reply.body_mut() = ReplyBody::Bytes(Bytes::new());
         reply.headers_mut().remove(CONTENT_LENGTH);
     }
+    let tag = if route.native() {
+        tag
+    } else {
+        format!("W/{tag}")
+    };
     reply
         .headers_mut()
-        .insert(ETAG, format!("W/{tag}").parse().expect("SHA-256 validator"));
+        .insert(ETAG, tag.parse().expect("SHA-256 validator"));
     reply
 }
 /// Build the complete snapshot, including every active device, in stable order.
@@ -834,6 +852,27 @@ impl Application {
     }
 
     async fn route(self: &Arc<Self>, request: Request<Incoming>, peer: SocketAddr) -> Reply {
+        let route = route_table::lookup(request.method(), request.uri().path());
+        // A link status read without a session (over PAKE, or with nothing at
+        // all) is anonymous: its errors name only a code.
+        let anonymous =
+            matches!(route.handler, Handler::Links) && routes::bearer(request.headers()).is_none();
+        let reply = self.route_request(route, request, peer).await;
+        if anonymous {
+            problem::anonymous(reply)
+        } else if route.problem_errors() {
+            problem::normalize(reply)
+        } else {
+            reply
+        }
+    }
+
+    async fn route_request(
+        self: &Arc<Self>,
+        route: &'static Route,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Reply {
         if self.router.is_stopping() {
             return failure(StatusCode::SERVICE_UNAVAILABLE, "host_stopping");
         }
@@ -853,14 +892,23 @@ impl Application {
         if !request.uri().path().starts_with('/') {
             return failure(StatusCode::BAD_REQUEST, "invalid_request");
         }
-        let route = route_table::lookup(request.method(), request.uri().path());
         match route.handler {
+            Handler::NativeMethod(allow) => {
+                let mut reply =
+                    problem::reply(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+                reply
+                    .headers_mut()
+                    .insert(http::header::ALLOW, http::HeaderValue::from_static(allow));
+                return reply;
+            }
             // Server pack uploads stream to a host-private file (up to 2 GiB)
             // instead of the bounded in-memory request body.
-            Handler::CreateUpload if request.uri().query().is_none() => {
-                return self.create_upload(route, request).await;
+            // So do the chunks of a `/v1/host/uploads` upload.
+            Handler::HostUploadChunk => return self.host_upload_chunk(route, request).await,
+            Handler::Stream(_) if !route.query && request.uri().query().is_some() => {
+                return problem::reply(StatusCode::BAD_REQUEST, "invalid_request");
             }
-            Handler::Stream => return self.stream(request, peer).await,
+            Handler::Stream(kind) => return self.stream(request, peer, kind).await,
             _ => {}
         }
         let method = request.method().clone();
@@ -895,7 +943,8 @@ impl Application {
         };
         let reserve = match hyper::body::Body::size_hint(request.body()).exact() {
             Some(size) if size > u64::from(maximum) => {
-                return failure(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+                // Unread body bytes must not be interpreted as a pipelined request.
+                return failure_close(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
             }
             Some(size) => size as u32,
             None => maximum,
@@ -921,7 +970,7 @@ impl Application {
             };
             if let Ok(data) = frame.into_data() {
                 if data.len() > reserve as usize - bytes.len() {
-                    return failure(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+                    return failure_close(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
                 }
                 bytes.extend_from_slice(&data);
             } else {
@@ -944,156 +993,6 @@ impl Application {
             conditional_read(route, &method, &headers, reply)
         })
         .await
-    }
-    /// `POST /v1/host/creates/uploads`: owner-only raw server pack archive.
-    async fn create_upload(
-        self: &Arc<Self>,
-        route: &'static Route,
-        request: Request<Incoming>,
-    ) -> Reply {
-        let headers = request.headers();
-        if headers.get_all("authorization").iter().count() > 1 {
-            return failure(StatusCode::UNAUTHORIZED, "invalid_session");
-        }
-        let Some(token) = routes::bearer(headers) else {
-            return failure(StatusCode::UNAUTHORIZED, "invalid_session");
-        };
-        let token = zeroize::Zeroizing::new(token.to_owned());
-        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-        let valid_type = header("content-type") == Some("application/octet-stream");
-        let kind = header("x-upload-kind").map(str::to_owned);
-        let too_large = hyper::body::Body::size_hint(request.body()).lower()
-            > vesta_control::machine::imports::jobs::UPLOAD_MAX_BYTES;
-        let (send, receive) = tokio::sync::mpsc::channel(2);
-        let app = self.clone();
-        let job = self.upload_jobs.run(move || {
-            app.create_upload_sync(
-                route,
-                &token,
-                valid_type,
-                kind.as_deref(),
-                too_large,
-                receive,
-            )
-        });
-        tokio::pin!(job);
-        let feed = async move {
-            let mut body = request.into_body();
-            while let Some(frame) = body.frame().await {
-                let Ok(frame) = frame else {
-                    return;
-                };
-                if let Ok(data) = frame.into_data()
-                    && send.send(Some(data)).await.is_err()
-                {
-                    return;
-                }
-            }
-            let _ = send.send(None).await;
-        };
-        let result = tokio::select! {
-            reply = &mut job => reply,
-            () = feed => job.await,
-        };
-        result.unwrap_or_else(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "transport_busy"))
-    }
-
-    fn create_upload_sync(
-        &self,
-        route: &Route,
-        token: &str,
-        valid_type: bool,
-        kind: Option<&str>,
-        too_large: bool,
-        mut chunks: tokio::sync::mpsc::Receiver<Option<Bytes>>,
-    ) -> Reply {
-        let identity = &self.router.identity;
-        let Ok(device) = identity.authenticate(token) else {
-            return failure(StatusCode::UNAUTHORIZED, "invalid_session");
-        };
-        if let Err(reply) = self.check_device_rate(device.device_id) {
-            return reply;
-        }
-        let owner = identity.state.host_role(device.account_id).ok().flatten();
-        let delegated = match route.scope {
-            Scope::OwnerOr(_) => identity
-                .state
-                .host_capabilities(Actor::Account(device.account_id))
-                .unwrap_or_default(),
-            _ => Default::default(),
-        };
-        if !scope_allows(route.scope, owner, &delegated) {
-            return failure(StatusCode::FORBIDDEN, "forbidden");
-        }
-        if !valid_type {
-            return failure(StatusCode::BAD_REQUEST, "invalid_request");
-        }
-        let Some(kind) = kind else {
-            return failure(StatusCode::BAD_REQUEST, "invalid_request");
-        };
-        if too_large {
-            return failure(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
-        }
-        let (Some(jobs), Some(_)) = (self.router.imports(), self.router.creator.as_ref()) else {
-            return failure(StatusCode::SERVICE_UNAVAILABLE, "creates_unavailable");
-        };
-        let Ok(snapshot) = identity.state.snapshot() else {
-            return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-        };
-        let binding = OwnerBinding {
-            host_id: snapshot.host_id.to_string(),
-            account_id: device.account_id.to_string(),
-            device_id: device.device_id.to_string(),
-        };
-        let mut upload = match jobs.begin_create_upload(&binding, kind) {
-            Ok(upload) => upload,
-            Err(e) if e.code() == "create_jobs_saturated" => {
-                let reply = failure(StatusCode::SERVICE_UNAVAILABLE, e.code());
-                return match jobs.create_upload_retry_after().ok().flatten() {
-                    Some(wait) => with_retry_after(reply, wait),
-                    None => reply,
-                };
-            }
-            Err(e) => {
-                return failure(
-                    match e.code() {
-                        "not_supported_yet" => StatusCode::NOT_IMPLEMENTED,
-                        "invalid_request" => StatusCode::BAD_REQUEST,
-                        "forbidden" => StatusCode::FORBIDDEN,
-                        _ => StatusCode::SERVICE_UNAVAILABLE,
-                    },
-                    e.code(),
-                );
-            }
-        };
-        loop {
-            let data = match chunks.blocking_recv() {
-                Some(Some(data)) => data,
-                Some(None) => break,
-                None => return failure(StatusCode::BAD_REQUEST, "invalid_request"),
-            };
-            if let Err(e) = upload.write(&data) {
-                return match e.code() {
-                    "request_too_large" => failure(StatusCode::PAYLOAD_TOO_LARGE, e.code()),
-                    "insufficient_space" => failure(StatusCode::SERVICE_UNAVAILABLE, e.code()),
-                    _ => failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-                };
-            }
-        }
-        match upload.finish() {
-            Ok(accepted) => {
-                let mut reply = routes::json(json!({
-                    "uploadId": accepted.upload_id,
-                    "expiresAt": chrono::DateTime::from_timestamp_millis(accepted.expires_at as i64)
-                        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-                }));
-                *reply.status_mut() = StatusCode::CREATED;
-                reply
-            }
-            Err(e) if e == JobError::INVALID => failure(StatusCode::BAD_REQUEST, "invalid_request"),
-            Err(e) if e == JobError::FORBIDDEN => failure(StatusCode::FORBIDDEN, "forbidden"),
-            Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        }
     }
     #[allow(clippy::too_many_arguments)]
     fn dispatch_sync(
@@ -1130,12 +1029,15 @@ impl Application {
         }
         // Anonymous routes.
         match route.handler {
+            Handler::Retired if route.auth == Auth::Public => {
+                return problem::reply(StatusCode::GONE, "legacy_endpoint_removed");
+            }
             Handler::Here => return public_access::here(self, query, peer),
             Handler::Discovery => {
                 let Ok(s) = state.snapshot() else {
                     return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable");
                 };
-                let mut value = json!({"hostId":s.host_id,"fingerprint":self.tls.fingerprint().unwrap_or_default(),"protocol":"host-v1"});
+                let mut value = json!({"hostId":s.host_id,"fingerprint":self.tls.fingerprint().unwrap_or_default(),"protocol":"host-v1","contractId":"vesta-api-v1"});
                 if lan(peer.ip()) {
                     value["name"] = json!(self.router.display_name());
                     value["claimState"] = json!(if s.primary_account_id.is_none() {
@@ -1274,15 +1176,22 @@ impl Application {
         };
         // A pack ticket stands in for its session only on the artifact download
         // it was issued for. Elsewhere it is not a credential.
+        // A ticket used on another server's path is refused without being spent.
         let ticket = if route.ticket && method == Method::GET {
-            self.tickets.lock().unwrap().remove(raw_token)
+            let mut tickets = self.tickets.lock().unwrap();
+            match tickets.get(raw_token) {
+                Some((_, server, _, _)) if !path.starts_with(&format!("/v1/servers/{server}/")) => {
+                    return failure(StatusCode::UNAUTHORIZED, "invalid_session");
+                }
+                Some(_) => tickets.remove(raw_token),
+                None => None,
+            }
         } else {
             None
         };
-        let resolved = if let Some((session, server, generation, until)) = ticket {
+        let resolved = if let Some((session, _, generation, until)) = ticket {
             if until <= std::time::Instant::now()
                 || state.snapshot().map(|s| s.auth_generation).ok() != Some(generation)
-                || !path.starts_with(&format!("/v1/servers/{server}/"))
             {
                 return failure(StatusCode::UNAUTHORIZED, "invalid_session");
             }
@@ -1303,7 +1212,7 @@ impl Application {
         }
         // Destructive calls are recorded before they run; without the record they do not run.
         // The target is the route path only: query text is caller-supplied and never kept.
-        let audit = match route.destructive {
+        let audit = match route.destructive_for(path, bytes) {
             Some(action) => match state.begin_destructive_call(
                 action,
                 device.account_id,
@@ -1320,6 +1229,11 @@ impl Application {
         );
         if let Some(sequence) = audit {
             let _ = state.finish_destructive_call(sequence, reply.status().as_u16());
+        }
+        // A change through the API shows on the Host events stream without
+        // waiting for the next sample.
+        if !matches!(*method, Method::GET | Method::HEAD) && reply.status().is_success() {
+            self.router.events.nudge();
         }
         reply
     }
@@ -1348,65 +1262,56 @@ impl Application {
             };
         }
         match route.handler {
-            Handler::Realtime => {
-                return failure(StatusCode::NOT_IMPLEMENTED, "realtime_multiplexer_deferred");
+            Handler::Retired => {
+                return problem::reply(StatusCode::GONE, "legacy_endpoint_removed");
+            }
+            Handler::Events => {
+                return events_v1::open(&self.router, device, token, headers);
             }
             Handler::Logout => {
-                return match identity.logout(token) {
+                let result = identity.logout(token);
+                // Streams opened with this session close now, not at their next check.
+                self.router.events.authority_changed();
+                return match result {
                     Ok(()) => no_content(),
                     Err(e) => failure(StatusCode::UNAUTHORIZED, e.0),
                 };
             }
-            Handler::ServerList => {
+            Handler::Cards => {
                 self.router.refresh_server_states();
-                return match state.visible_servers(device.account_id) {
-                    Ok(entries) => routes::json(
-                        json!({"servers":self.router.server_cards(entries),"nextCursor":null}),
-                    ),
-                    Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
-                };
+                return self.router.cards(device);
             }
-            Handler::RemovedServers => {
-                return removed::removed_routes(
-                    &self.router,
-                    device,
-                    method,
-                    path,
-                    query,
-                    headers,
-                    bytes,
-                );
+            Handler::ServerSummary => return self.router.server_summary(device, path),
+            Handler::ServerSettings => {
+                return server_settings::patch(self, device, path, headers, bytes);
             }
-            Handler::RemoveServer => return removed::dispatch(&self.router, device, path, bytes),
             Handler::ServerEnablement
             | Handler::ServerDefaultAccess
             | Handler::ServerAccess
             | Handler::ServerStartup
             | Handler::ServerStorage
             | Handler::PackTicket
-            | Handler::Worker => {
+            | Handler::PackSync
+            | Handler::PackArtifact
+            | Handler::ServerPower
+            | Handler::ServerOperations
+            | Handler::ServerFiles
+            | Handler::ServerBackups
+            | Handler::ServerWorlds
+            | Handler::ServerSoftware
+            | Handler::ServerPack
+            | Handler::ServerResourcePacks
+            | Handler::ServerContent
+            | Handler::ServerAutomation
+            | Handler::ServerDocuments
+            | Handler::ServerStorageV1
+            | Handler::ServerPlayers
+            | Handler::ServerConsole
+            | Handler::ServerMetrics
+            | Handler::ServerMembers => {
                 return self.dispatch_server(
                     route, method, path, query, headers, peer, bytes, token, device,
                 );
-            }
-            Handler::HostAccess => {
-                let actor = Actor::Account(device.account_id);
-                let suffix = path.strip_prefix("/v1/host/manage/").unwrap_or_default();
-                if method == Method::GET {
-                    return host_access::dispatch(
-                        &self.router,
-                        actor,
-                        method,
-                        suffix,
-                        query,
-                        bytes,
-                    );
-                }
-                let _admission = match self.router.removal_lock.lock() {
-                    Ok(lock) => lock,
-                    Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-                };
-                return host_access::dispatch(&self.router, actor, method, suffix, query, bytes);
             }
             _ => {}
         }
@@ -1426,6 +1331,39 @@ impl Application {
                     return failure(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable");
                 };
                 let mut capabilities = vec![
+                    "server-reads-v1",
+                    "server-power-v1",
+                    "server-operations-v1",
+                    "server-settings-v1",
+                    "server-files-v1",
+                    "server-backups-v1",
+                    "server-worlds-v1",
+                    "server-software-v1",
+                    "server-pack-v1",
+                    "server-resource-packs-v1",
+                    // Settings documents with their own revisions (slice 4e-1).
+                    "server-appearance-v1",
+                    "server-motd-v1",
+                    "server-sleep-v1",
+                    "server-eula-v1",
+                    "server-properties-v1",
+                    "server-java-v1",
+                    "server-audit-v1",
+                    // Players, moderation lists, console, metrics and
+                    // members on their own paths (slice 4e-2).
+                    "server-players-v1",
+                    "server-console-v1",
+                    "server-metrics-v1",
+                    "server-members-v1",
+                    // Content with update plans, automations (runs are
+                    // operations) and the notification inbox (slice 4e-3).
+                    "server-content-v1",
+                    "server-automation-v1",
+                    "server-notifications-v1",
+                    // Host people and roles on native paths, and the Host
+                    // audit (slice 4e-4).
+                    "host-people-v1",
+                    "host-audit-v1",
                     "host-access",
                     "role-presets",
                     "server-enablement",
@@ -1436,19 +1374,30 @@ impl Application {
                     "removed-server-retention",
                     "console-history",
                     "host-updates",
+                    // `GET /v1/events`: cards, operations, invalidations and
+                    // update notices on one stream (step 5).
+                    "host-events-v1",
                 ];
                 if self.router.imports.is_some() {
                     capabilities.extend(["removed-servers", "server-purge", "storage"]);
+                    // Soft `DELETE /v1/servers/{id}`, `/v1/removed-servers`, and
+                    // cleanup through reviewed plans.
+                    capabilities.extend(["removed-servers-v1", "storage-cleanup-v1"]);
                     capabilities.push("import-jobs");
+                    // `POST /v1/servers` as a Host operation, the import picker
+                    // and uploads before a server exists (slice 4e-4).
+                    capabilities.push("server-create-v1");
                     // Removal needs the job store (busy checks, servers root); listed so launchers
                     // can tell an older machine (no route) from a server that is already gone (404).
                     capabilities.push("server-remove");
                     if self.router.creator.is_some() && self.router.catalogue.is_some() {
                         capabilities.push("create-jobs");
+                        capabilities.push("catalogue-v1");
                     }
                 }
                 if self.router.imports.is_some() {
                     capabilities.extend(["server-storage", "storage-cleanup"]);
+                    capabilities.push("server-storage-v1");
                 }
                 let mut value = json!({"hostId":s.host_id,"name":self.router.display_name(),"fingerprint":self.tls.fingerprint().unwrap_or_default(),"endpoints":[],"authGeneration":s.auth_generation.to_string(),"revision":s.revision.to_string(),"role":owner.map(host_role_name),"capabilities":capabilities});
                 value["hostCapabilities"] =
@@ -1473,12 +1422,42 @@ impl Application {
             return failure(StatusCode::FORBIDDEN, "forbidden");
         }
         match route.handler {
-            Handler::StorageCleanup => {
-                storage::cleanup(&self.router, device, query, headers, bytes)
+            Handler::StoragePlans => {
+                storage::plans(&self.router, device, path, query, headers, bytes)
+            }
+            Handler::RemoveServerV1 => {
+                removed::remove_v1(&self.router, device, path, query, headers, bytes)
+            }
+            Handler::RemovedServersV1 => {
+                removed::removed_v1(&self.router, device, method, path, query, headers, bytes)
             }
             Handler::Storage => storage::dispatch(&self.router, method, path, bytes),
-            Handler::Creates => {
-                creates::dispatch(&self.router, device, method, path, query, headers, bytes)
+            Handler::CreateServerV1 => {
+                create_v1::create(&self.router, device, query, headers, bytes)
+            }
+            Handler::HostOperationsV1 => {
+                create_v1::operations(&self.router, device, method, path, query, headers, bytes)
+            }
+            Handler::HostUploadsV1 => {
+                uploads_v1::dispatch(&self.router, device, method, path, query, bytes)
+            }
+            Handler::HostFoldersV1 => create_v1::folders(&self.router, device, path, query),
+            Handler::CatalogueV1 => create_v1::catalogue(&self.router, device, path, query),
+            Handler::HostAuditV1 => people_v1::audit(&self.router, query),
+            Handler::HostPeopleV1 => {
+                let if_match = headers
+                    .get(http::header::IF_MATCH)
+                    .and_then(|v| v.to_str().ok());
+                // Changes are serialized with removal, as the old routes are.
+                let _admission = if *method == Method::GET {
+                    None
+                } else {
+                    match self.router.removal_lock.lock() {
+                        Ok(lock) => Some(lock),
+                        Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                    }
+                };
+                people_v1::dispatch(&self.router, device, method, path, query, if_match, bytes)
             }
             Handler::HostSettings => match state.update_settings(actor, input!()) {
                 Ok(settings) => match state.snapshot() {
@@ -1494,7 +1473,7 @@ impl Application {
             },
             Handler::OwnersList => match state.owners(actor) {
                 Ok(owners) => routes::json(
-                    json!({"owners":owners.into_iter().map(|o|json!({"accountId":o.account_id,"role":host_role_name(o.role),"name":o.name})).collect::<Vec<_>>()}),
+                    json!({"items":owners.into_iter().map(|o|json!({"accountId":o.account_id,"role":host_role_name(o.role),"name":o.name})).collect::<Vec<_>>(),"next":null}),
                 ),
                 Err(_) => failure(StatusCode::FORBIDDEN, "forbidden"),
             },
@@ -1502,12 +1481,9 @@ impl Application {
                 .ownership
                 .dispatch(&self.router, device, method, path, headers, bytes)
                 .unwrap_or_else(|| failure(StatusCode::NOT_FOUND, "not_found")),
-            Handler::Imports => {
-                imports::dispatch(&self.router, device, method, path, headers, bytes)
-            }
             Handler::Devices => match state.devices(actor) {
                 Ok(devices) => routes::json(
-                    json!({"devices":devices.into_iter().map(|d|json!({"deviceId":d.device_id,"accountId":d.account_id,"name":d.name,"revoked":d.revoked_at_ms.is_some(),"createdAt":chrono::DateTime::from_timestamp_millis(d.created_at_ms).map(|d|d.to_rfc3339())})).collect::<Vec<_>>(),"nextCursor":null}),
+                    json!({"items":devices.into_iter().map(|d|json!({"deviceId":d.device_id,"accountId":d.account_id,"name":d.name,"revoked":d.revoked_at_ms.is_some(),"createdAt":chrono::DateTime::from_timestamp_millis(d.created_at_ms).map(|d|d.to_rfc3339())})).collect::<Vec<_>>(),"next":null}),
                 ),
                 Err(_) => failure(StatusCode::FORBIDDEN, "forbidden"),
             },
@@ -1542,7 +1518,7 @@ impl Application {
         }
     }
 
-    /// `/v1/servers/{serverId}/...`: answered by the host or forwarded to the worker.
+    /// `/v1/servers/{serverId}/...`: answered by the host or by the server's worker handle.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_server(
         &self,
@@ -1570,17 +1546,26 @@ impl Application {
                 Err(_) => return failure(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             }
         };
+        // Native routes name the missing thing, so a client can tell an
+        // unknown server from a route an older Host does not have.
+        let not_found = || {
+            if route.native() {
+                problem::reply(StatusCode::NOT_FOUND, "server_not_found")
+            } else {
+                failure(StatusCode::NOT_FOUND, "not_found")
+            }
+        };
         let Some((id, suffix)) = rest.split_once('/') else {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+            return not_found();
         };
         let Ok(id) = Uuid::parse_str(id) else {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+            return not_found();
         };
         if !state
             .effective_role(device.account_id, id)
             .is_ok_and(|r| r.is_some())
         {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+            return not_found();
         }
         match route.handler {
             Handler::ServerEnablement => {
@@ -1601,6 +1586,21 @@ impl Application {
                     &self.tls.fingerprint().unwrap_or_default(),
                 )
                 .unwrap_or_else(|| failure(StatusCode::NOT_FOUND, "not_found"));
+            }
+            Handler::ServerMembers => {
+                return access::dispatch_v1(
+                    &self.router,
+                    device,
+                    access::V1Request {
+                        server: id,
+                        method,
+                        path: suffix,
+                        query,
+                        if_match: h("if-match"),
+                        body: bytes,
+                        fingerprint: &self.tls.fingerprint().unwrap_or_default(),
+                    },
+                );
             }
             _ => {}
         }
@@ -1634,7 +1634,210 @@ impl Application {
             Ok(s) => s,
             Err(e) => return e,
         };
-        if route.handler == Handler::ServerStorage && self.router.imports().is_some() {
+        if matches!(
+            route.handler,
+            Handler::ServerPower | Handler::ServerOperations
+        ) {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::v1::dispatch(
+                &host,
+                crate::manage::v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    idempotency_key: h("idempotency-key"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerFiles {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::files_v1::dispatch(
+                &host,
+                crate::manage::files_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    idempotency_key: h("idempotency-key"),
+                    if_match: h("if-match"),
+                    if_none_match: h("if-none-match"),
+                    range: h("range"),
+                    if_range: h("if-range"),
+                    content_range: h("content-range"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerSoftware {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::software_v1::dispatch(
+                &host,
+                crate::manage::software_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerPack {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            // An install runs on the host transport runtime.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                host.sftp().set_owner_runtime(runtime);
+            }
+            return crate::manage::pack_v1::dispatch(
+                &host,
+                crate::manage::pack_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerContent {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            // An install downloads on the host transport runtime.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                host.sftp().set_owner_runtime(runtime);
+            }
+            return crate::manage::content_v1::dispatch(
+                &host,
+                crate::manage::content_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    idempotency_key: h("idempotency-key"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerAutomation {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::automation_v1::dispatch(
+                &host,
+                crate::manage::automation_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    idempotency_key: h("idempotency-key"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerResourcePacks {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::resource_packs_v1::dispatch(
+                &host,
+                crate::manage::resource_packs_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    if_match: h("if-match"),
+                    idempotency_key: h("idempotency-key"),
+                    body: bytes,
+                },
+            );
+        }
+        if matches!(
+            route.handler,
+            Handler::ServerBackups | Handler::ServerWorlds
+        ) {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return if route.handler == Handler::ServerBackups {
+                crate::manage::backups_v1::dispatch(
+                    &host,
+                    crate::manage::backups_v1::Request {
+                        server: id,
+                        method,
+                        path: suffix,
+                        query,
+                        idempotency_key: h("idempotency-key"),
+                        if_match: h("if-match"),
+                        body: bytes,
+                    },
+                )
+            } else {
+                crate::manage::worlds_v1::dispatch(
+                    &host,
+                    crate::manage::worlds_v1::Request {
+                        server: id,
+                        method,
+                        path: suffix,
+                        query,
+                        idempotency_key: h("idempotency-key"),
+                        if_match: h("if-match"),
+                        body: bytes,
+                    },
+                )
+            };
+        }
+        if matches!(
+            route.handler,
+            Handler::ServerPlayers | Handler::ServerConsole | Handler::ServerMetrics
+        ) {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::manage::players_v1::dispatch(
+                &host,
+                crate::manage::players_v1::Request {
+                    server: id,
+                    method,
+                    path: suffix,
+                    query,
+                    idempotency_key: h("idempotency-key"),
+                    if_match: h("if-match"),
+                    if_none_match: h("if-none-match"),
+                    body: bytes,
+                },
+            );
+        }
+        if route.handler == Handler::ServerStorageV1 && self.router.imports().is_none() {
+            return problem::reply(StatusCode::NOT_FOUND, "not_found");
+        }
+        if matches!(
+            route.handler,
+            Handler::ServerStorage | Handler::ServerStorageV1
+        ) && self.router.imports().is_some()
+        {
             use vesta_control::identity::Capability;
             if method != Method::GET || query.is_some() || !bytes.is_empty() {
                 return crate::manage::error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -1650,9 +1853,15 @@ impl Application {
             {
                 return crate::manage::management_error(error);
             }
-            return self.router.storage.server_details(id);
+            return self
+                .router
+                .storage
+                .server_details(id, route.handler == Handler::ServerStorageV1);
         }
         if route.handler == Handler::PackTicket {
+            if !bytes.is_empty() {
+                return problem::reply(StatusCode::BAD_REQUEST, "invalid_request");
+            }
             let host = match worker.authorize(subject.clone()) {
                 Ok(host) => host,
                 Err(error) => return crate::manage::management_error(error),
@@ -1686,23 +1895,52 @@ impl Application {
                 json!({"ticket":ticket,"artifactUrl":format!("/v1/servers/{id}/pack/artifact")}),
             );
         }
+        if matches!(route.handler, Handler::PackSync | Handler::PackArtifact) {
+            let host = match worker.authorize(subject) {
+                Ok(host) => host,
+                Err(error) => return crate::manage::management_error(error),
+            };
+            return crate::pack_sync::dispatch_native(
+                &host,
+                route.handler == Handler::PackSync,
+                query,
+                routes::Requester {
+                    downloads: self.downloads.clone(),
+                    peer: peer.ip(),
+                },
+                &self.tls,
+            );
+        }
+        // Only the settings documents are left. `ServerStorage` reaches here
+        // when the Host has no import runtime, and the old forwarding to a
+        // worker is gone: the route has nothing to answer with.
+        if route.handler != Handler::ServerDocuments {
+            return failure(StatusCode::NOT_FOUND, "not_found");
+        }
         // Changing server-port in the server's settings: the port must be free on this
         // machine (no other server holds it, nothing is listening), and the registry,
-        // which allocates ports for new servers, follows the change.
-        let new_port = (suffix == "manage/config/server-properties" && *method == Method::PATCH)
-            .then(|| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-            .flatten()
-            .and_then(|body| {
-                let value = &body["changes"]["server-port"];
-                value
-                    .as_u64()
-                    .or_else(|| value.as_str()?.trim().parse().ok())
-            })
-            .and_then(|port| u16::try_from(port).ok())
-            .filter(|port| *port > 0);
-        let new_port = match new_port {
-            Some(port) => match state.server(id) {
-                Ok(Some(entry)) if entry.game_port == port => None,
+        // which allocates ports for new servers, follows the committed properties.
+        let properties_patch = *method == Method::PATCH && suffix == "properties";
+        let host = match worker.authorize(subject) {
+            Ok(host) => host,
+            Err(error) => return crate::manage::management_error(error),
+        };
+        // Java inventory and SFTP restarts run on the host transport runtime.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            host.sftp().set_owner_runtime(runtime);
+        }
+        // Port preflight runs only after If-Match and config.edit admission.
+        let requested_port = if properties_patch {
+            match crate::manage::settings_v1::admit_properties_port(&host, h("if-match"), bytes) {
+                Ok(port) => port,
+                Err(reply) => return reply,
+            }
+        } else {
+            None
+        };
+        if let Some(port) = requested_port {
+            match state.server(id) {
+                Ok(Some(entry)) if entry.game_port == port => {}
                 Ok(Some(_)) => {
                     if state.game_port_taken(id, port).unwrap_or(true) {
                         return port_conflict("game_port_in_use");
@@ -1713,44 +1951,54 @@ impl Application {
                         &std::collections::BTreeSet::new(),
                     );
                     match probe.state {
-                        "free" => Some(port),
+                        "free" => {}
                         "occupied" => return port_conflict("game_port_in_use"),
                         _ => return port_conflict("port_state_unknown"),
                     }
                 }
-                _ => None,
-            },
-            None => None,
-        };
-        let reply = crate::worker::dispatch_host(
-            worker.as_ref(),
-            subject,
-            crate::worker::WorkerRequest {
+                _ => {}
+            }
+            return self.router.storage.server_details(id);
+        }
+        let reply = crate::manage::settings_v1::dispatch(
+            &host,
+            crate::manage::settings_v1::Request {
+                server: id,
                 method,
                 path: suffix,
                 query,
-                body: bytes,
                 idempotency_key: h("idempotency-key"),
                 if_match: h("if-match"),
-                // The host answers conditional worker reads itself, over the translated data.
-                if_none_match: if route.etag { None } else { h("if-none-match") },
-                range: h("range"),
-                if_range: h("if-range"),
+                if_none_match: h("if-none-match"),
+                body: bytes,
             },
-            self.tls.clone(),
-            peer.ip(),
-            self.downloads.clone(),
         );
-        if let Some(port) = new_port {
-            // 202 means the edit still awaits confirmation; only a finished edit moves the port.
-            if reply.status() == StatusCode::OK {
-                // A race with another server taking the port leaves the registry as it was;
-                // the next start reports the clash.
-                let _ = state.observe_game_port(id, port);
-            }
+        // Sync the registry from the committed document, never from a replayed body.
+        let requested_port_in_body = properties_patch
+            && serde_json::from_slice::<serde_json::Value>(bytes)
+                .ok()
+                .is_some_and(|body| !body["values"]["server-port"].is_null());
+        if requested_port_in_body
+            && reply.status() == StatusCode::OK
+            && let Some(port) = committed_properties_port(&reply)
+        {
+            let _ = state.observe_game_port(id, port);
         }
         reply
     }
+}
+
+/// `server-port` from a successful properties document body.
+fn committed_properties_port(reply: &Reply) -> Option<u16> {
+    let crate::ReplyBody::Bytes(bytes) = reply.body() else {
+        return None;
+    };
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let port = &value["values"]["server-port"];
+    port.as_u64()
+        .or_else(|| port.as_str()?.trim().parse().ok())
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port > 0)
 }
 fn lan(ip: std::net::IpAddr) -> bool {
     // A dual-stack listener reports IPv4 peers as IPv4-mapped IPv6 addresses.
@@ -1763,7 +2011,12 @@ fn lan(ip: std::net::IpAddr) -> bool {
 }
 
 impl Application {
-    async fn stream(self: &Arc<Self>, mut request: Request<Incoming>, peer: SocketAddr) -> Reply {
+    async fn stream(
+        self: &Arc<Self>,
+        mut request: Request<Incoming>,
+        peer: SocketAddr,
+        kind: realtime::StreamKind,
+    ) -> Reply {
         if request.headers().get_all("authorization").iter().count() != 1 {
             return failure(StatusCode::UNAUTHORIZED, "invalid_session");
         }
@@ -1776,17 +2029,11 @@ impl Application {
             .path()
             .strip_prefix("/v1/servers/")
             .unwrap_or("");
-        let Some((id, suffix)) = rest.split_once('/') else {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+        let Some((id, _)) = rest.split_once('/') else {
+            return failure(StatusCode::NOT_FOUND, "server_not_found");
         };
-        if !matches!(
-            suffix,
-            "manage/console/stream" | "manage/files/follow" | "manage/metrics/stream" | "realtime"
-        ) {
-            return failure(StatusCode::NOT_FOUND, "not_found");
-        }
         let Ok(id) = Uuid::parse_str(id) else {
-            return failure(StatusCode::NOT_FOUND, "not_found");
+            return failure(StatusCode::NOT_FOUND, "server_not_found");
         };
         let app = self.clone();
         let session = token.clone();
@@ -1805,7 +2052,7 @@ impl Application {
                     .effective_role(d.account_id, id)
                     .is_ok_and(|r| r.is_some())
                 {
-                    return Err(failure(StatusCode::NOT_FOUND, "not_found"));
+                    return Err(failure(StatusCode::NOT_FOUND, "server_not_found"));
                 }
                 if router.identity.state.server(id).is_ok_and(|entry| {
                     entry.is_some_and(|entry| {
@@ -1834,29 +2081,11 @@ impl Application {
             Ok(Err(e)) => return e,
             _ => return failure(StatusCode::SERVICE_UNAVAILABLE, "host_busy"),
         };
-        let pack = suffix == "realtime";
-        let query = request
-            .uri()
-            .query()
-            .map(|q| format!("?{q}"))
-            .unwrap_or_default();
-        *request.uri_mut() = if pack {
-            format!("/api/v2/realtime{query}")
-        } else {
-            format!("/api/v3/{suffix}{query}")
-        }
-        .parse()
-        .unwrap();
-        request.headers_mut().insert(
-            "authorization",
-            http::HeaderValue::from_static("Bearer host-trusted-subject-marker-000000000000000"),
-        );
         let (stop, stopped) = watch::channel(false);
         let runtime = tokio::runtime::Handle::current();
         let downloads = Arc::new(Downloads::new(DOWNLOADS));
         let shared = Arc::new(Shared {
             host,
-            storage: Default::default(),
             tls: self.tls.clone(),
             max_body: 4 * 1024 * 1024,
             bodies: self.bodies.clone(),
@@ -1904,13 +2133,15 @@ impl Application {
                 reservation: Arc::downgrade(&reservation),
             });
         }
-        if pack {
-            let ticket = shared.host.with_policy(|p| {
+        // The legacy Host pack socket still uses the existing realtime ticket
+        // producer. Native pack refresh subscribes to Host events instead.
+        if kind == realtime::StreamKind::Pack {
+            let ticket = shared.host.with_policy(|policy| {
                 shared.host.sessions().issue_ticket_for(
-                    "host-trusted-subject-marker-000000000000000",
+                    "trusted-worker",
                     vesta_control::pack_access::TicketPurpose::Realtime,
                     std::time::Instant::now(),
-                    p,
+                    policy,
                 )
             });
             let Ok(Ok(ticket)) = ticket else {
@@ -1918,27 +2149,44 @@ impl Application {
             };
             request.headers_mut().insert(
                 "authorization",
-                format!("Bearer {}", ticket.expose()).parse().unwrap(),
+                format!("Bearer {}", ticket.expose())
+                    .parse()
+                    .expect("ticket header"),
             );
         }
-        let reply = realtime::upgrade(request, shared, Some(reservation)).await;
+        let reply = realtime::upgrade(request, shared, kind, Some(reservation)).await;
         if reply.status() != StatusCode::SWITCHING_PROTOCOLS {
             return reply;
         }
         // Host revocation closes streams; short worker subject expiry also bounds
         // them. H07 replaces this polling seam with the revocation barrier.
         let identity = self.router.identity.clone();
+        let server = id;
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let until = tokio::time::Instant::now() + Duration::from_secs(29);
             loop {
                 tick.tick().await;
+                let authed = identity.authenticate(&token);
+                let snapshot = identity.state.snapshot();
+                let generation_ok = snapshot
+                    .as_ref()
+                    .is_ok_and(|s| s.auth_generation == generation);
+                let member = identity
+                    .state
+                    .effective_role(account, server)
+                    .is_ok_and(|role| role.is_some());
+                let enabled = identity.state.server(server).is_ok_and(|entry| {
+                    entry.is_some_and(|entry| {
+                        entry.state != vesta_control::machine::registry::ServerState::Disabled
+                    })
+                });
                 if tokio::time::Instant::now() >= until
-                    || identity.authenticate(&token).is_err()
-                    || !identity
-                        .state
-                        .snapshot()
-                        .is_ok_and(|s| s.auth_generation == generation)
+                    || authed.is_err()
+                    || !generation_ok
+                    || !member
+                    || !enabled
                 {
                     let _ = stop.send(true);
                     break;

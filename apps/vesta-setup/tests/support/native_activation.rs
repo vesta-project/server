@@ -1,18 +1,19 @@
 //! Explicit native acceptance: actual locally built Vesta processes, inert game files.
-//! No game starts; fixture account binding replaces only Mojang verification.
+//! Installer first-run is the machine Host (`vesta-agent host`): the owner claims it
+//! and creates servers over `/v1/host/claim` and `POST /v1/servers`. No game starts and
+//! the Minecraft EULA is never accepted; the only fixture is the claim itself, which
+//! seeds the Host's own state with an owner device where a real claim would need a
+//! signed-in Mojang profile (the PAKE claim exchange is exercised in `setup.rs`).
+use super::host_wire::{HostWire, host_session};
 use super::*;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use std::{
-    io::{Read, Write},
-    sync::Arc,
-};
-use vesta_control::{
-    identity::{BuiltinRole, management::session_message},
-    onboarding::FirstServerSetup,
-};
-use vesta_state::{StateDatabase, StateDirectory, SystemClock};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use vesta_control::machine::HostState;
+use vesta_state::SystemClock;
 
-fn native_bundle(dir: &std::path::Path, version: &str, bad_agent: bool) -> Bundle {
+const ACCOUNT: &str = "11111111-2222-4333-8444-555555555555";
+
+fn native_bundle(dir: &std::path::Path, version: &str) -> Bundle {
     let mut bundle = Bundle::new(false);
     bundle.manifest.version = version.into();
     bundle.manifest.files.clear();
@@ -22,16 +23,7 @@ fn native_bundle(dir: &std::path::Path, version: &str, bad_agent: bool) -> Bundl
         } else {
             stem.into()
         };
-        let from = if bad_agent && stem == "vesta-agent" {
-            if cfg!(windows) {
-                "vesta-setup.exe"
-            } else {
-                "vesta-setup"
-            }
-        } else {
-            &name
-        };
-        let bytes = fs::read(dir.join(from)).expect("explicit native component build required");
+        let bytes = fs::read(dir.join(&name)).expect("explicit native component build required");
         fs::write(bundle.temp.path().join(&name), &bytes).unwrap();
         #[cfg(unix)]
         {
@@ -91,130 +83,62 @@ fn executable(root: &std::path::Path, stem: &str) -> PathBuf {
         stem.into()
     })
 }
-fn try_tls(
-    receipt: &Receipt,
-    method: &str,
-    path: &str,
-    body: &serde_json::Value,
-    token: Option<&str>,
-) -> Result<(u16, serde_json::Value), &'static str> {
-    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
-    let cert = fs::read(receipt.answers.root.join("private/certificate.pem"))
-        .map_err(|_| "fixture certificate")?;
-    let certificates = CertificateDer::pem_slice_iter(&cert)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "fixture certificate")?;
-    assert_eq!(
-        hex::encode(Sha256::digest(certificates[0].as_ref())),
-        receipt.tls_sha256
-    );
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in certificates {
-        roots.add(certificate).map_err(|_| "fixture certificate")?;
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| "fixture TLS")?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let connection =
-        rustls::ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
-            .map_err(|_| "fixture TLS")?;
-    let socket = std::net::TcpStream::connect_timeout(
-        &([127, 0, 0, 1], receipt.answers.port).into(),
-        Duration::from_secs(2),
-    )
-    .map_err(|_| "fixture TCP unavailable")?;
-    socket
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .map_err(|_| "fixture socket")?;
-    socket
-        .set_write_timeout(Some(Duration::from_secs(4)))
-        .map_err(|_| "fixture socket")?;
-    let mut stream = rustls::StreamOwned::new(connection, socket);
-    let bytes = if method == "GET" || body.is_null() {
-        Vec::new()
-    } else {
-        serde_json::to_vec(body).unwrap()
-    };
-    let authorization = token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
-    write!(stream,"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{authorization}\r\n",bytes.len()).map_err(|_|"fixture TLS write")?;
-    stream.write_all(&bytes).map_err(|_| "fixture TLS write")?;
-    let mut output = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => {
-                output.extend_from_slice(&buffer[..n]);
-                if output.len() >= 65536 {
-                    return Err("fixture response bound");
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(_) => return Err("fixture TLS read"),
-        }
-    }
-    let split = output
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("fixture response framing")?;
-    let status = std::str::from_utf8(&output[..split])
-        .map_err(|_| "fixture response framing")?
-        .split_whitespace()
-        .nth(1)
-        .ok_or("fixture response status")?
-        .parse()
-        .map_err(|_| "fixture response status")?;
-    Ok((
-        status,
-        serde_json::from_slice(&output[split + 4..]).map_err(|_| "fixture response JSON")?,
-    ))
-}
-fn tls(
-    receipt: &Receipt,
-    method: &str,
-    path: &str,
-    body: &serde_json::Value,
-    token: Option<&str>,
-) -> (u16, serde_json::Value) {
-    try_tls(receipt, method, path, body, token).expect("owned pinned TLS request")
-}
 
+/// Conditions probe the live Host (`host::ready`) as well as files, and the Host
+/// rate-limits one peer to a bounded request budget per minute; poll gently.
 fn wait<F: FnMut() -> bool>(mut condition: F, label: &str) {
     let until = Instant::now() + Duration::from_secs(35);
     while !condition() {
         assert!(Instant::now() < until, "owned timeout: {label}");
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
-fn session(receipt: &Receipt, device: &str, key: &Ed25519KeyPair) -> String {
-    let (code, reply) = tls(
-        receipt,
-        "POST",
-        "/api/v3/manage/session/challenge",
-        &serde_json::json!({"device_id":device}),
-        None,
+fn stopped(root: &std::path::Path) {
+    use fs2::FileExt;
+    wait(
+        || {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root.join("private/host.lock"))
+                .unwrap();
+            file.try_lock_exclusive().is_ok()
+        },
+        "host lease release",
     );
-    assert_eq!(code, 200);
-    let message = session_message(
-        reply["server_id"].as_str().unwrap(),
-        reply["nonce"].as_str().unwrap(),
-    );
-    let (code, reply) = tls(
-        receipt,
-        "POST",
-        "/api/v3/manage/session",
-        &serde_json::json!({"device_id":device,"nonce":reply["nonce"],"signature":URL_SAFE_NO_PAD.encode(key.sign(&message).as_ref())}),
-        None,
-    );
-    assert_eq!(code, 200);
-    reply["token"].as_str().unwrap().into()
 }
+
+/// One request on its own pinned connection. `headers` are complete lines.
+fn call(
+    receipt: &Receipt,
+    method: &str,
+    path: &str,
+    body: &Value,
+    authorization: Option<&str>,
+    headers: &str,
+) -> (u16, Value) {
+    // The Host admits one peer a bounded number of requests per minute; a client
+    // honours 429 and retries (every request here is idempotent or keyed).
+    let mut last = (0, Value::Null);
+    for _ in 0..40 {
+        last = HostWire::connect(receipt)
+            .expect("owned pinned Host connection")
+            .request_with(method, path, body, authorization, headers)
+            .expect("owned pinned Host request");
+        if last.0 != 429 {
+            return last;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    last
+}
+fn discovery(receipt: &Receipt) -> Value {
+    let (status, body) = call(receipt, "GET", "/v1/host/discovery", &Value::Null, None, "");
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// The installed `vesta-setup host` process, supervising `vesta-agent host`.
 struct Running {
     root: PathBuf,
     child: Option<std::process::Child>,
@@ -241,18 +165,10 @@ impl Running {
             active: true,
         }
     }
+    /// The explicit local stop request: setup forwards it to the Host child as an
+    /// interrupt and the Host drains. Never a process kill.
     fn stop(&mut self) {
-        if self.root.join("host.toml").exists() {
-            let status = Command::new(executable(&self.root, "vesta"))
-                .current_dir(&self.root)
-                .arg("shutdown")
-                .arg(self.root.join("host.toml"))
-                .status()
-                .unwrap();
-            assert!(status.success());
-        } else {
-            host::stop(&self.root).unwrap();
-        }
+        host::stop(&self.root).unwrap();
         if let Some(child) = self.child.as_mut() {
             wait(
                 || child.try_wait().unwrap().is_some(),
@@ -268,72 +184,148 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         if self.active {
-            // Exact trusted fixture build can stop its local IPC even while a bootstrap
-            // update lock is busy. This is test cleanup, not production dispatch policy.
-            let direct = PathBuf::from(std::env::var_os("VESTA_NATIVE_COMPONENTS_DIR").unwrap())
-                .join(if cfg!(windows) { "vesta.exe" } else { "vesta" });
-            let _ = Command::new(direct)
-                .current_dir(&self.root)
-                .arg("shutdown")
-                .arg(self.root.join("host.toml"))
-                .status();
             let _ = host::stop(&self.root);
         }
     }
 }
-fn cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let owned_root = root.to_owned();
-    let owned_args: Vec<_> = args.iter().map(|a| a.to_string()).collect();
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let reader = std::thread::spawn(move || {
-        let output = Command::new(executable(&owned_root, "vesta-setup"))
-            .current_dir(&owned_root)
-            .args(owned_args)
-            .arg("--root")
-            .arg(&owned_root)
-            .output();
-        let _ = tx.send(output);
-    });
-    let result = rx.recv_timeout(Duration::from_secs(35));
-    if result.is_err() {
-        // Failure cleanup only: gracefully stop this exact owned fixture so a
-        // regressed inherited pipe can close. Never kill a process or mask timeout.
-        let controller = PathBuf::from(std::env::var_os("VESTA_NATIVE_COMPONENTS_DIR").unwrap())
-            .join(if cfg!(windows) { "vesta.exe" } else { "vesta" });
-        let _ = Command::new(controller)
-            .current_dir(root)
-            .arg("shutdown")
-            .arg(root.join("host.toml"))
-            .status();
-        let _ = rx.recv_timeout(Duration::from_secs(5));
-        panic!("captured CLI exceeded35s; detached host must not retain capture handles");
+
+/// Stand-in for a completed claim on the stopped Host: the owner device is enrolled
+/// in the Host's own state exactly as `claim_in` does after a verified account proof.
+/// Returns `(hostId, deviceId, device key)`.
+fn seed_owner(root: &std::path::Path) -> (String, String, Ed25519KeyPair) {
+    let state = HostState::open(root.join("private/host-state"), Arc::new(SystemClock)).unwrap();
+    let host_id = state.snapshot().unwrap().host_id;
+    let key = Ed25519KeyPair::from_seed_unchecked(&[57; 32]).unwrap();
+    let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+    let device = state
+        .claim(
+            uuid::Uuid::parse_str(ACCOUNT).unwrap(),
+            "Owned native owner",
+            public,
+        )
+        .unwrap();
+    state.database().close().unwrap();
+    (host_id.to_string(), device.device_id.to_string(), key)
+}
+fn owner_session(receipt: &Receipt, host_id: &str, device: &str, key: &Ed25519KeyPair) -> String {
+    let mut wire = HostWire::connect(receipt).unwrap();
+    format!("Bearer {}", host_session(&mut wire, host_id, device, key))
+}
+fn key_header(name: &str) -> String {
+    format!("Idempotency-Key: {name}-0123456789abcdef\r\n")
+}
+
+/// `POST /v1/servers` (the plan) and wait for the review. Planning only reads and
+/// stages; it starts no game and accepts nothing.
+fn plan(receipt: &Receipt, bearer: &str, body: &Value, timeout: Duration) -> Value {
+    let (status, accepted) = call(
+        receipt,
+        "POST",
+        "/v1/servers",
+        body,
+        Some(bearer),
+        &key_header("owned-plan"),
+    );
+    assert_eq!(status, 202, "{accepted}");
+    assert_eq!(accepted["state"], "planning", "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let until = Instant::now() + timeout;
+    loop {
+        let (status, job) = call(
+            receipt,
+            "GET",
+            &format!("/v1/host/operations/{id}"),
+            &Value::Null,
+            Some(bearer),
+            "",
+        );
+        assert_eq!(status, 200, "{job}");
+        assert_ne!(job["state"], "failed", "owned planning failed: {job}");
+        // `blocked` is a finished review whose blockers must be resolved first.
+        if matches!(job["state"].as_str(), Some("review" | "blocked")) {
+            return job;
+        }
+        assert!(
+            job["state"] == "planning" && Instant::now() < until,
+            "owned planning did not reach review: {job}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
     }
-    reader.join().unwrap();
-    result.unwrap().unwrap()
+}
+/// Apply requires the owner's own EULA acceptance. The owned harness never gives
+/// it, so apply must refuse and leave the job exactly as reviewed. A job that is
+/// still blocked is refused for its blockers instead.
+fn apply_without_eula_is_refused(receipt: &Receipt, bearer: &str, job: &Value) {
+    let state = job["state"].clone();
+    let digest = job["review"]["digest"].as_str().unwrap_or("none");
+    let (status, refused) = call(
+        receipt,
+        "POST",
+        &format!(
+            "/v1/host/operations/{}/apply",
+            job["operationId"].as_str().unwrap()
+        ),
+        &json!({"acknowledgedWarnings":job["review"]["warnings"],"eulaAccepted":false}),
+        Some(bearer),
+        &format!("{}If-Match: \"{digest}\"\r\n", key_header("owned-apply")),
+    );
+    assert!((400..500).contains(&status), "{status} {refused}");
+    if state == "review" {
+        assert_eq!(refused["code"], "eula_required", "{refused}");
+    }
+    let (status, still) = call(
+        receipt,
+        "GET",
+        &format!(
+            "/v1/host/operations/{}",
+            job["operationId"].as_str().unwrap()
+        ),
+        &Value::Null,
+        Some(bearer),
+        "",
+    );
+    assert_eq!(status, 200, "{still}");
+    assert_eq!(still["state"], state, "{still}");
+}
+/// No file under `dir` says `eula=true`.
+fn assert_no_accepted_eula(dir: &std::path::Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            assert_no_accepted_eula(&path);
+        } else if path.file_name().is_some_and(|n| n == "eula.txt") {
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("eula=true"), "{}", path.display());
+        }
+    }
 }
 
-fn stopped(root: &std::path::Path) {
-    use fs2::FileExt;
-    wait(
-        || {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(root.join("private/host.lock"))
-                .unwrap();
-            file.try_lock_exclusive().is_ok()
-        },
-        "host lease release",
-    );
+/// Prepares a native installation and returns it with its first Host identity,
+/// after a graceful stop so the Host state can be seeded.
+fn native_install(
+    temp: &std::path::Path,
+    dir: &std::path::Path,
+    existing: Option<PathBuf>,
+) -> (PathBuf, Receipt, String) {
+    let baseline = native_bundle(dir, "1.0.0-owned");
+    metadata(&baseline, 10);
+    let release = release::load(baseline.source()).unwrap();
+    let root = temp.join("installation");
+    let mut a = answers(root.clone());
+    a.existing_server = existing;
+    let receipt = engine::prepare(&a, &release, &mut |_, _, _, _| {}).unwrap();
+    assert_eq!(receipt.phase, "ready");
+    assert!(host::ready(&receipt), "native Host answers discovery");
+    let first = discovery(&receipt);
+    assert_eq!(first["claimState"], "unclaimed");
+    assert_eq!(first["fingerprint"], receipt.tls_sha256);
+    let host_id = first["hostId"].as_str().unwrap().to_owned();
+    host::stop(&root).unwrap();
+    wait(|| !host::ready(&receipt), "initial Host stop");
+    stopped(&root);
+    (root, receipt, host_id)
 }
-
-#[test]
-#[ignore = "Explicit four-component native build and owned fixture root required; never starts Minecraft"]
-fn native_copy_onboarding_signed_update_and_failed_agent_recovery_preserve_identity() {
-    let dir = PathBuf::from(
-        std::env::var_os("VESTA_NATIVE_COMPONENTS_DIR")
-            .expect("set to explicit final-source native build"),
-    );
+fn owned_parent() -> PathBuf {
     let parent = PathBuf::from(
         std::env::var_os("VESTA_NATIVE_FIXTURE_PARENT")
             .expect("set to explicitly owned audit root"),
@@ -344,534 +336,179 @@ fn native_copy_onboarding_signed_update_and_failed_agent_recovery_preserve_ident
             .trim(),
         "remaining-backend-20261110"
     );
+    parent
+}
+fn native_components() -> PathBuf {
+    PathBuf::from(
+        std::env::var_os("VESTA_NATIVE_COMPONENTS_DIR")
+            .expect("set to explicit final-source native build"),
+    )
+}
+
+#[test]
+#[ignore = "Explicit four-component native build and owned fixture root required; never starts Minecraft"]
+fn native_host_claim_copy_import_plan_and_restart_preserve_identity() {
+    let dir = native_components();
     let temp = tempfile::Builder::new()
-        .prefix("native-activation-")
-        .tempdir_in(&parent)
+        .prefix("native-host-")
+        .tempdir_in(owned_parent())
         .unwrap()
         .keep();
     println!("owned native evidence root: {}", temp.display());
-    fs::write(temp.join("ownership.json"),serde_json::to_vec_pretty(&serde_json::json!({"owner":"remaining-backend-20261110","purpose":"native onboarding/update fixture; inert game; loopback only","root":temp,"components":dir})).unwrap()).unwrap();
+    fs::write(temp.join("ownership.json"),serde_json::to_vec_pretty(&json!({"owner":"remaining-backend-20261110","purpose":"native Host claim/import fixture; inert game; loopback only","root":temp,"components":dir})).unwrap()).unwrap();
     let source = temp.join("copied-export");
     fs::create_dir(&source).unwrap();
-    for (name, bytes) in [
+    let witnesses = [
         ("server.jar", b"inert never executed".as_slice()),
         ("eula.txt", b"eula=false\n"),
         ("world/level.dat", b"world witness"),
         ("config/owned.toml", b"config witness"),
         ("world/datapacks/renamed.zip.disabled", b"disabled witness"),
-    ] {
+    ];
+    for (name, bytes) in witnesses {
         let path = source.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
-    let baseline = native_bundle(&dir, "1.0.0-owned", false);
-    metadata(&baseline, 10);
-    let release = release::load(baseline.source()).unwrap();
-    let root = temp.join("installation");
-    let mut a = answers(root.clone());
-    a.existing_server = Some(source.clone());
-    let receipt = engine::prepare(&a, &release, &mut |_, _, _, _| {}).unwrap();
-    host::stop(&root).unwrap();
-    wait(|| !host::ready(&receipt), "initial pending stop");
-    stopped(&root);
-    let java = temp.join(if cfg!(windows) { "java.exe" } else { "java" });
-    fs::copy(
-        dir.join(if cfg!(windows) { "vesta.exe" } else { "vesta" }),
-        &java,
-    )
-    .unwrap();
-    host::configure_server(&root, java, Some("server.jar".into()), None, true).unwrap();
-    let (enrolled, key, server_id) = seed_account(&root, &receipt);
+
+    let (root, receipt, host_id) = native_install(&temp, &dir, Some(source.clone()));
+    let configuration = fs::read_to_string(root.join("host.toml")).unwrap();
+    assert!(
+        configuration.contains("local-only = true"),
+        "{configuration}"
+    );
+    assert!(
+        configuration.contains("import-roots = ["),
+        "the wizard's copied export is the Host import root: {configuration}"
+    );
+
+    let (seeded_host, device, key) = seed_owner(&root);
+    assert_eq!(seeded_host, host_id, "claim seeds the identity setup saw");
     let mut running = Running::start(&root);
-    wait(|| host::ready(&receipt), "configured pending ready");
-    let token = session(&receipt, &enrolled.device_id, &key);
-    assert_eq!(
-        tls(
-            &receipt,
-            "POST",
-            "/api/v3/setup/claim",
-            &serde_json::Value::Null,
-            Some(&token)
-        )
-        .0,
-        200
-    );
-    let (code, job) = tls(
-        &receipt,
-        "POST",
-        "/api/v3/setup/plan",
-        &serde_json::json!({"kind":"adopt_copy","name":"Owned native copy","minecraft_version":"1.21.1"}),
-        Some(&token),
-    );
-    assert_eq!(code, 202);
-    let id = job["id"].as_str().unwrap();
-    let path = format!("/api/v3/setup/jobs/{id}");
-    let mut review = serde_json::Value::Null;
-    wait(
-        || {
-            let (code, j) = tls(
-                &receipt,
-                "GET",
-                &path,
-                &serde_json::Value::Null,
-                Some(&token),
-            );
-            assert_eq!(code, 200);
-            assert_ne!(j["state"], "failed", "owned preparation failed");
-            let ready = j["state"] == "review";
-            review = j;
-            ready
-        },
-        "copy review",
-    );
-    let input = serde_json::json!({"job_id":id,"confirmation":review["confirmation"],"idempotency_key":"owned-native-copy","acknowledge_warnings":true,"acknowledge_legacy_checksum":false});
-    assert_eq!(
-        tls(
-            &receipt,
-            "POST",
-            "/api/v3/setup/apply",
-            &input,
-            Some(&token)
-        )
-        .0,
-        202
-    );
-    wait(
-        || {
-            try_tls(
-                &receipt,
-                "GET",
-                "/api/v3/status",
-                &serde_json::Value::Null,
-                None,
-            )
-            .is_ok_and(|r| r.0 == 200)
-        },
-        "managed TLS bind",
-    );
-    let (code, status) = tls(
+    wait(|| host::ready(&receipt), "Host ready after claim");
+    let claimed = discovery(&receipt);
+    assert_eq!(claimed["claimState"], "claimed");
+    assert_eq!(claimed["hostId"], host_id);
+    assert_eq!(claimed["fingerprint"], receipt.tls_sha256);
+    let bearer = owner_session(&receipt, &host_id, &device, &key);
+    let (status, listed) = call(
         &receipt,
         "GET",
-        "/api/v3/status",
-        &serde_json::Value::Null,
-        None,
+        "/v1/servers",
+        &Value::Null,
+        Some(&bearer),
+        "",
     );
-    assert_eq!(code, 200);
-    assert_eq!(status["server_id"], server_id);
-    assert_eq!(engine::read_receipt(&root).unwrap().phase, "activated");
-    let _ = session(&receipt, &enrolled.device_id, &key);
-    running.stop();
-    stopped(&root);
-    assert!(!root.join("operator-session-pending").exists());
-    let good = native_bundle(&dir, "1.0.1-owned", false);
-    metadata(&good, 11);
-    let output = cli(
-        &root,
-        &[
-            "update",
-            "stage",
-            "--bundle-dir",
-            good.temp.path().to_str().unwrap(),
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "stage failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let output = cli(
-        &root,
-        &[
-            "update",
-            "activate",
-            "--manifest-sha256",
-            &good.source().manifest_sha256,
-            "--idempotency-key",
-            "owned-good",
-            "--restart",
-            "off",
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "activation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let accepted: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(accepted["state"], "restart_pending");
-    let mut running = Running::start(&root);
-    let store = vesta_update::UpdateStore::open(&root.join("private/update-state")).unwrap();
-    wait(
-        || {
-            store
-                .activation_status(accepted["id"].as_str().unwrap())
-                .unwrap()
-                .state
-                == "healthy"
-        },
-        "candidate native readiness commit",
-    );
-    assert_eq!(
-        tls(
-            &receipt,
-            "GET",
-            "/api/v3/status",
-            &serde_json::Value::Null,
-            None
-        )
-        .1["server_id"],
-        server_id
-    );
-    let _ = session(&receipt, &enrolled.device_id, &key);
-    running.stop();
-    stopped(&root);
-    let bad = native_bundle(&dir, "1.0.2-owned", true);
-    metadata(&bad, 12);
-    let output = cli(
-        &root,
-        &[
-            "update",
-            "stage",
-            "--bundle-dir",
-            bad.temp.path().to_str().unwrap(),
-        ],
-    );
-    assert!(output.status.success());
-    let output = cli(
-        &root,
-        &[
-            "update",
-            "activate",
-            "--manifest-sha256",
-            &bad.source().manifest_sha256,
-            "--idempotency-key",
-            "owned-bad-agent",
-            "--restart",
-            "on",
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "bad-agent preflight failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let failed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(failed["state"], "restart_pending");
-    let mut running = Running {
-        root: root.clone(),
-        child: None,
-        active: true,
-    };
-    wait(
-        || {
-            store
-                .activation_status(failed["id"].as_str().unwrap())
-                .unwrap()
-                .state
-                == "recovered"
-        },
-        "failed candidate exact prior recovery",
-    );
-    wait(
-        || {
-            try_tls(
-                &receipt,
-                "GET",
-                "/api/v3/status",
-                &serde_json::Value::Null,
-                None,
-            )
-            .is_ok_and(|r| r.0 == 200)
-        },
-        "fallback actual TLS bind",
-    );
-    assert_eq!(
-        tls(
-            &receipt,
-            "GET",
-            "/api/v3/status",
-            &serde_json::Value::Null,
-            None
-        )
-        .1["server_id"],
-        server_id
-    );
-    let _ = session(&receipt, &enrolled.device_id, &key);
-    running.stop();
-    stopped(&root);
-    assert_eq!(
-        store.trust().unwrap().sequence,
-        12,
-        "recovery never lowers accepted floor"
-    );
-    assert_eq!(
-        store
-            .active_payload(&receipt.installation_id, now())
-            .unwrap()
-            .unwrap()
-            .manifest_sha256(),
-        good.source().manifest_sha256
-    );
-    for (name, bytes) in [
-        ("world/level.dat", b"world witness".as_slice()),
-        ("config/owned.toml", b"config witness"),
-        ("world/datapacks/renamed.zip.disabled", b"disabled witness"),
-        ("eula.txt", b"eula=false\n"),
-    ] {
-        assert_eq!(fs::read(source.join(name)).unwrap(), bytes);
-        assert_eq!(
-            fs::read(root.join("servers/first/game").join(name)).unwrap(),
-            bytes
-        );
-    }
-    let db = StateDatabase::open(
-        StateDirectory::new(root.join("private/state"), None).unwrap(),
-        Arc::new(SystemClock),
-    )
-    .unwrap();
-    assert_eq!(db.server_id(), server_id);
-    assert_eq!(
-        db.read(|c| c
-            .query_row(
-                "SELECT state FROM setup_provisioning WHERE id=?",
-                [id],
-                |r| r.get::<_, String>(0)
-            )
-            .map_err(Into::into))
-            .unwrap(),
-        "complete"
-    );
-    db.close().unwrap();
-    println!(
-        "native copy, signed candidate readiness, exact prior recovery and account/file continuity passed; no Minecraft start"
-    );
-}
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["items"], json!([]));
 
-fn seed_account(
-    root: &std::path::Path,
-    receipt: &Receipt,
-) -> (
-    vesta_control::identity::management::Enrolled,
-    Ed25519KeyPair,
-    String,
-) {
-    let db = StateDatabase::open(
-        StateDirectory::new(root.join("private/state"), None).unwrap(),
-        Arc::new(SystemClock),
-    )
-    .unwrap();
-    let setup = FirstServerSetup::reserve_local(db.clone(), &receipt.installation_id).unwrap();
-    let key = Ed25519KeyPair::from_seed_unchecked(&[57; 32]).unwrap();
-    let invitation = setup
-        .management()
-        .issue_local(BuiltinRole::Owner, 10)
-        .unwrap();
-    let enrolled = setup
-        .management()
-        .enroll(
-            invitation.secret.expose(),
-            "Owned native account fixture",
-            &URL_SAFE_NO_PAD.encode(key.public_key().as_ref()),
-        )
-        .unwrap();
-    // Test-only Mojang substitution: no constructor/bypass exposed to remote users.
-    let account = "11111111-2222-4333-8444-555555555555";
-    db.write(|c|{c.execute("INSERT INTO user_minecraft_accounts(server_id,minecraft_uuid,principal_id) VALUES(?,?,?)",(&enrolled.server_id,account,&enrolled.principal_id))?;c.execute("UPDATE management_device_keys SET linked_minecraft_uuid=? WHERE device_id=?",(account,&enrolled.device_id))?;Ok(())}).unwrap();
-    let server_id = db.server_id().to_owned();
-    drop(setup);
-    db.close().unwrap();
-    drop(db);
-    (enrolled, key, server_id)
+    let job = plan(
+        &receipt,
+        &bearer,
+        &json!({"source":"import","name":"Owned native copy","path":source.to_str().unwrap()}),
+        Duration::from_secs(60),
+    );
+    // The inert fixture has no runnable server, so the Host reviews it as blocked
+    // (no Java/software resolvable); a real export reaches `review`. Either way the
+    // Host planned it from the import root the wizard recorded, and apply refuses.
+    assert!(
+        matches!(job["state"].as_str(), Some("review" | "blocked")),
+        "{job}"
+    );
+    assert_eq!(job["kind"], "server.import", "{job}");
+    apply_without_eula_is_refused(&receipt, &bearer, &job);
+    let (status, listed) = call(
+        &receipt,
+        "GET",
+        "/v1/servers",
+        &Value::Null,
+        Some(&bearer),
+        "",
+    );
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(
+        listed["items"],
+        json!([]),
+        "nothing registered before apply"
+    );
+
+    // Identity survives a graceful restart; sessions do not and sign in again.
+    running.stop();
+    let mut running = Running::start(&root);
+    wait(|| host::ready(&receipt), "Host ready after restart");
+    let again = discovery(&receipt);
+    assert_eq!(again["hostId"], host_id);
+    assert_eq!(again["fingerprint"], receipt.tls_sha256);
+    assert_eq!(again["claimState"], "claimed");
+    let (status, _) = call(
+        &receipt,
+        "GET",
+        "/v1/servers",
+        &Value::Null,
+        Some(&bearer),
+        "",
+    );
+    assert!(
+        matches!(status, 401 | 403),
+        "sessions do not survive a Host restart: {status}"
+    );
+    let _ = owner_session(&receipt, &host_id, &device, &key);
+    running.stop();
+
+    for (name, bytes) in witnesses {
+        assert_eq!(fs::read(source.join(name)).unwrap(), bytes);
+    }
+    assert_no_accepted_eula(&temp);
+    println!(
+        "native Host claim, copied-export plan, EULA refusal and restart identity passed; no Minecraft start"
+    );
 }
 
 #[test]
-#[ignore = "Explicit native build, retained audit Java21 and bounded public Mojang download; never starts Minecraft"]
-fn native_pending_install_uses_actual_mojang_provider_and_hands_off_without_accepting_eula() {
-    let dir = PathBuf::from(
-        std::env::var_os("VESTA_NATIVE_COMPONENTS_DIR")
-            .expect("explicit final-source build required"),
-    );
-    let java = PathBuf::from(
-        std::env::var_os("VESTA_NATIVE_JAVA21").expect("explicit retained audit Java21 required"),
-    );
-    assert!(java.is_file());
-    let parent = PathBuf::from(std::env::var_os("VESTA_NATIVE_FIXTURE_PARENT").unwrap());
-    assert_eq!(
-        fs::read_to_string(parent.join("OWNED-BY-VESTA-AUDIT"))
-            .unwrap()
-            .trim(),
-        "remaining-backend-20261110"
-    );
+#[ignore = "Explicit native build and bounded public Mojang manifest read; never starts Minecraft"]
+fn native_host_new_server_plan_uses_actual_mojang_provider_and_refuses_unaccepted_eula() {
+    let dir = native_components();
     let temp = tempfile::Builder::new()
         .prefix("native-new-server-")
-        .tempdir_in(&parent)
+        .tempdir_in(owned_parent())
         .unwrap()
         .keep();
     println!("owned new-server evidence root: {}", temp.display());
-    fs::write(temp.join("ownership.json"),serde_json::to_vec_pretty(&serde_json::json!({"owner":"remaining-backend-20261110","purpose":"native first-server Mojang1.21.1 install; no Minecraft execution","root":temp,"components":dir})).unwrap()).unwrap();
-    let bundle = native_bundle(&dir, "1.0.0-owned", false);
-    metadata(&bundle, 10);
-    let release = release::load(bundle.source()).unwrap();
-    let root = temp.join("installation");
-    let a = answers(root.clone());
-    let receipt = engine::prepare(&a, &release, &mut |_, _, _, _| {}).unwrap();
-    host::stop(&root).unwrap();
-    wait(|| !host::ready(&receipt), "pending stop");
-    stopped(&root);
-    host::configure_server(&root, java, None, None, false).unwrap();
-    let (enrolled, key, server_id) = seed_account(&root, &receipt);
+    fs::write(temp.join("ownership.json"),serde_json::to_vec_pretty(&json!({"owner":"remaining-backend-20261110","purpose":"native Host new-server plan against Mojang 1.21.1; no Minecraft execution","root":temp,"components":dir})).unwrap()).unwrap();
+    let (root, receipt, host_id) = native_install(&temp, &dir, None);
+    let (_, device, key) = seed_owner(&root);
     let mut running = Running::start(&root);
-    wait(|| host::ready(&receipt), "pending configured runtime");
-    let token = session(&receipt, &enrolled.device_id, &key);
-    assert_eq!(
-        tls(
-            &receipt,
-            "POST",
-            "/api/v3/setup/claim",
-            &serde_json::Value::Null,
-            Some(&token)
-        )
-        .0,
-        200
-    );
+    wait(|| host::ready(&receipt), "Host ready after claim");
+    let bearer = owner_session(&receipt, &host_id, &device, &key);
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let started = Instant::now();
-    let (code, job) = tls(
+    let job = plan(
         &receipt,
-        "POST",
-        "/api/v3/setup/plan",
-        &serde_json::json!({"kind":"install","name":"Owned vanilla install","software":"vanilla","version":"1.21.1","build":null,"loader_version":null,"experimental":false}),
-        Some(&token),
+        &bearer,
+        &json!({"source":"new","name":"Owned vanilla install","minecraftVersion":"1.21.1",
+            "software":{"kind":"vanilla","build":null,"loaderVersion":null},
+            "gamePort":port,"memoryMiB":1024}),
+        Duration::from_secs(180),
     );
-    assert_eq!(code, 202);
-    let id = job["id"].as_str().unwrap().to_owned();
-    let path = format!("/api/v3/setup/jobs/{id}");
-    let until = Instant::now() + Duration::from_secs(180);
-    let review = loop {
-        let (code, job) = tls(
-            &receipt,
-            "GET",
-            &path,
-            &serde_json::Value::Null,
-            Some(&token),
-        );
-        assert_eq!(code, 200);
-        assert_ne!(
-            job["state"], "failed",
-            "owned Mojang preparation failed: phase={} code={}",
-            job["phase"], job["error"]
-        );
-        if job["state"] == "review" {
-            break job;
-        }
-        assert!(Instant::now() < until, "owned preparation deadline");
-        std::thread::sleep(Duration::from_millis(1000));
-    };
-    assert_eq!(review["review"]["minecraft_version"], "1.21.1");
-    assert_eq!(review["review"]["software"], "vanilla");
-    assert!(
-        review["review"]["bytes"].as_u64().unwrap() < 128 * 1024 * 1024,
-        "bounded fixture download budget"
-    );
+    let summary = &job["review"]["summary"];
+    assert_eq!(summary["minecraftVersion"], "1.21.1", "{job}");
+    assert_eq!(summary["software"]["kind"], "vanilla", "{job}");
     let preparation_ms = started.elapsed().as_millis();
-    let apply_start = Instant::now();
-    assert_eq!(tls(&receipt,"POST","/api/v3/setup/apply",&serde_json::json!({"job_id":id,"confirmation":review["confirmation"],"idempotency_key":"owned-native-mojang","acknowledge_warnings":true,"acknowledge_legacy_checksum":true}),Some(&token)).0,202);
-    let until = Instant::now() + Duration::from_secs(180);
-    loop {
-        if try_tls(
-            &receipt,
-            "GET",
-            "/api/v3/status",
-            &serde_json::Value::Null,
-            None,
-        )
-        .is_ok_and(|(code, status)| code == 200 && status["server_id"] == server_id)
-        {
-            break;
-        }
-        if let Ok((code, job)) = try_tls(
-            &receipt,
-            "GET",
-            &path,
-            &serde_json::Value::Null,
-            Some(&token),
-        ) {
-            if code == 200 {
-                assert_ne!(
-                    job["state"], "failed",
-                    "owned Mojang installation failed: phase={} code={}",
-                    job["phase"], job["error"]
-                );
-            } else {
-                assert_eq!(
-                    code, 404,
-                    "pending route may retire only during identity-pinned managed handoff"
-                );
-            }
-        }
-        assert!(Instant::now() < until, "owned install deadline");
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    wait(
-        || {
-            try_tls(
-                &receipt,
-                "GET",
-                "/api/v3/status",
-                &serde_json::Value::Null,
-                None,
-            )
-            .is_ok_and(|r| r.0 == 200)
-        },
-        "real installed agent",
-    );
-    assert_eq!(
-        tls(
-            &receipt,
-            "GET",
-            "/api/v3/status",
-            &serde_json::Value::Null,
-            None
-        )
-        .1["server_id"],
-        server_id
-    );
-    let _ = session(&receipt, &enrolled.device_id, &key);
+    apply_without_eula_is_refused(&receipt, &bearer, &job);
     running.stop();
-    stopped(&root);
-    let db = StateDatabase::open(
-        StateDirectory::new(root.join("private/state"), None).unwrap(),
-        Arc::new(SystemClock),
-    )
-    .unwrap();
-    let raw = db
-        .read(|c| {
-            c.query_row(
-                "SELECT completion FROM setup_provisioning WHERE id=? AND state='complete'",
-                [&id],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(Into::into)
-        })
-        .unwrap();
-    let completion: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let artifacts = completion["artifacts"].as_array().unwrap();
-    assert!(!artifacts.is_empty());
-    for artifact in artifacts {
-        let bytes = fs::read(artifact["path"].as_str().unwrap()).unwrap();
-        assert_eq!(bytes.len() as u64, artifact["size"].as_u64().unwrap());
-        assert_eq!(hex::encode(Sha256::digest(bytes)), artifact["sha256"]);
-    }
-    assert_eq!(
-        fs::read(root.join("servers/first/game/eula.txt")).unwrap(),
-        b"# Read https://www.minecraft.net/eula before accepting.\neula=false\n"
+    assert!(
+        !root
+            .join("servers")
+            .read_dir()
+            .is_ok_and(|mut d| d.next().is_some())
     );
-    assert!(!root.join("servers/first/game/world").exists());
-    assert!(!root.join("operator-session-pending").exists());
-    db.close().unwrap();
-    fs::write(temp.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"provider":"mojang","minecraft":"1.21.1","preparation_ms":preparation_ms,"apply_and_handoff_ms":apply_start.elapsed().as_millis(),"review":review["review"],"artifacts":artifacts,"game_started":false,"microsoft_verification":"fixture binding"})).unwrap()).unwrap();
+    assert_no_accepted_eula(&temp);
+    fs::write(temp.join("result.json"),serde_json::to_vec_pretty(&json!({"provider":"mojang","minecraft":"1.21.1","preparation_ms":preparation_ms,"review":job["review"],"game_started":false,"eula_accepted":false,"microsoft_verification":"fixture claim"})).unwrap()).unwrap();
     println!(
-        "native Mojang preparation={}ms apply/handoff={}ms; exact artifacts, completed DB, EULA false; no game start",
-        preparation_ms,
-        apply_start.elapsed().as_millis()
+        "native Mojang plan={preparation_ms}ms; EULA refused, nothing registered; no game start"
     );
 }

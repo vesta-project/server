@@ -365,33 +365,65 @@ async fn cancelled_catalogue_waiter_releases_bounded_admission() {
     );
 }
 
+/// Hooks writing a real native launch document, as custom jars need.
+struct CustomHooks(Arc<NativeState>);
+impl RuntimeHooks for CustomHooks {
+    fn launch_document(&self, launch: &ManagedLaunch) -> Result<String> {
+        Ok(format!(
+            "[minecraft]\nworking-directory={}\n[launch]\nkind='native'\nexecutable={}\nargs={}\nstop='console-stop'\n",
+            toml::Value::String(launch.working_directory.to_string_lossy().into()),
+            toml::Value::String(launch.java.to_string_lossy().into()),
+            toml::Value::Array(
+                launch
+                    .args
+                    .iter()
+                    .cloned()
+                    .map(toml::Value::String)
+                    .collect()
+            )
+        ))
+    }
+    fn acquire_stopped(&self) -> Result<Box<dyn StoppedGuard>> {
+        Hooks(self.0.clone()).acquire_stopped()
+    }
+    fn recovery_block(&self, blocked: bool) -> Result<()> {
+        Hooks(self.0.clone()).recovery_block(blocked)
+    }
+}
+/// A software service whose original launch is a native document, so a
+/// custom jar can be switched to and back.
+fn custom_service(f: &Fixture) -> SoftwareService {
+    let original = format!(
+        "[minecraft]\nworking-directory={}\n[launch]\nkind='native'\nexecutable={}\nargs=[]\nstop='console-stop'\n",
+        toml::Value::String(f.game.to_string_lossy().into()),
+        toml::Value::String(std::env::current_exe().unwrap().to_string_lossy().into())
+    );
+    *f.native.document.lock().unwrap() = original.clone();
+    SoftwareService::open(
+        f.db.clone(),
+        f.installer.clone(),
+        std::env::current_exe().unwrap(),
+        f.game.clone(),
+        original,
+        Arc::new(CustomHooks(f.native.clone())),
+    )
+    .unwrap()
+}
+fn jar_bytes(main: &str) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(
+        "META-INF/MANIFEST.MF",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    write!(zip, "Manifest-Version: 1.0\r\nMain-Class: {main}\r\n\r\n").unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
 #[test]
 fn custom_jar_is_confirmed_owner_only_and_restores_managed_with_java() {
     use std::io::{Cursor, Write};
-    struct CustomHooks(Arc<NativeState>);
-    impl RuntimeHooks for CustomHooks {
-        fn launch_document(&self, launch: &ManagedLaunch) -> Result<String> {
-            Ok(format!(
-                "[minecraft]\nworking-directory={}\n[launch]\nkind='native'\nexecutable={}\nargs={}\nstop='console-stop'\n",
-                toml::Value::String(launch.working_directory.to_string_lossy().into()),
-                toml::Value::String(launch.java.to_string_lossy().into()),
-                toml::Value::Array(
-                    launch
-                        .args
-                        .iter()
-                        .cloned()
-                        .map(toml::Value::String)
-                        .collect()
-                )
-            ))
-        }
-        fn acquire_stopped(&self) -> Result<Box<dyn StoppedGuard>> {
-            Hooks(self.0.clone()).acquire_stopped()
-        }
-        fn recovery_block(&self, blocked: bool) -> Result<()> {
-            Hooks(self.0.clone()).recovery_block(blocked)
-        }
-    }
     let f = Fixture::new();
     let original = format!(
         "[minecraft]\nworking-directory={}\n[launch]\nkind='native'\nexecutable={}\nargs=[]\nstop='console-stop'\n",
@@ -1155,6 +1187,309 @@ fn shutdown_signal_does_not_wait_for_software_admission_lock() {
         );
     });
     let until = Instant::now() + Duration::from_secs(5);
+    while !service.is_shutdown_complete() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+use serde_json::json;
+fn plan_now(h: &SoftwareHandle, subject: &Subject, change: Change) -> Result<ReviewedPlan> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(h.plan_v1(subject, change))
+}
+type Applied = std::result::Result<Job, PlanApplyError<&'static str>>;
+fn apply_now(h: &SoftwareHandle, subject: &Subject, plan: &str, digest: &str) -> Applied {
+    h.apply_v1(subject, plan, digest, |_| Err("no upload in this plan"))
+}
+
+#[test]
+fn v1_plan_applies_only_with_its_digest_once_and_never_stale() {
+    let f = Fixture::new();
+    let service = f.open();
+    let h = service.handle();
+    f.previous("previous launch");
+    assert!(matches!(
+        plan_now(&h, &viewer(), Change::Rollback),
+        Err(SoftwareError::Forbidden)
+    ));
+    let plan = plan_now(&h, &owner(), Change::Rollback).unwrap();
+    let value = &plan.value;
+    assert_eq!(value["planId"], plan.plan_id);
+    assert_eq!(value["digest"], plan.digest);
+    assert_eq!(value["change"], "rollback");
+    assert_eq!(value["revision"], "0");
+    assert_eq!(value["applicable"], true);
+    assert_eq!(value["changes"]["to"]["version"], "1.21.4");
+    assert_eq!(value["changes"]["replace"], json!(["launch"]));
+    assert_eq!(
+        value["changes"]["keep"],
+        json!(["world", "configuration", "content"])
+    );
+    assert!(value.get("confirmationToken").is_none());
+    assert!(!value.to_string().contains("confirmation"));
+    assert_eq!(f.native.calls.load(Ordering::SeqCst), 0);
+
+    // Another digest, another caller or another device: nothing runs.
+    assert!(matches!(
+        apply_now(&h, &owner(), &plan.plan_id, &"0".repeat(64)),
+        Err(PlanApplyError::PreconditionFailed)
+    ));
+    assert!(matches!(
+        apply_now(&h, &viewer(), &plan.plan_id, &plan.digest),
+        Err(PlanApplyError::Software(SoftwareError::Forbidden))
+    ));
+    assert!(matches!(
+        apply_now(&h, &actor(DEVICE2), &plan.plan_id, &plan.digest),
+        Err(PlanApplyError::NotFound)
+    ));
+    assert!(matches!(
+        apply_now(
+            &h,
+            &owner(),
+            &uuid::Uuid::new_v4().to_string(),
+            &plan.digest
+        ),
+        Err(PlanApplyError::NotFound)
+    ));
+    // A second plan made at the same revision goes stale once the first runs.
+    let second = plan_now(&h, &actor(DEVICE2), Change::Rollback).unwrap();
+    let job = apply_now(&h, &owner(), &plan.plan_id, &plan.digest).unwrap();
+    assert_eq!(finished(&h, &job.id).state, "succeeded");
+    assert_eq!(*f.native.document.lock().unwrap(), "previous launch");
+    // Applying again returns the same job and runs nothing more.
+    assert_eq!(
+        apply_now(&h, &owner(), &plan.plan_id, &plan.digest)
+            .unwrap()
+            .id,
+        job.id
+    );
+    assert!(matches!(
+        apply_now(&h, &actor(DEVICE2), &second.plan_id, &second.digest),
+        Err(PlanApplyError::Stale)
+    ));
+    assert_eq!(f.native.calls.load(Ordering::SeqCst), 1);
+
+    // The job is in the operations read model, filtered by kind and actor.
+    let page = h
+        .jobs_page_v1(
+            &owner(),
+            None,
+            false,
+            10,
+            &["rollback"],
+            &[],
+            Some(PRINCIPAL),
+        )
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(
+        (page[0].0.id.as_str(), page[0].1.as_str()),
+        (job.id.as_str(), PRINCIPAL)
+    );
+    assert!(
+        h.jobs_page_v1(&owner(), None, false, 10, &["custom_jar"], &[], None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        h.jobs_page_v1(
+            &owner(),
+            Some((page[0].0.created_at_ms, &job.id)),
+            false,
+            10,
+            &[],
+            &[],
+            None
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(h.job_v1(&owner(), &job.id).unwrap().unwrap().0.id, job.id);
+    assert!(h.job_v1(&owner(), "missing").unwrap().is_none());
+    assert!(matches!(
+        h.job_v1(&viewer(), &job.id),
+        Err(SoftwareError::Forbidden)
+    ));
+    f.unchanged();
+}
+
+#[test]
+fn v1_expired_plans_say_so_and_unchanged_plans_without_previous_are_refused() {
+    let f = Fixture::new();
+    let service = f.open();
+    let h = service.handle();
+    assert!(matches!(
+        plan_now(&h, &owner(), Change::Rollback),
+        Err(SoftwareError::PreviousUnavailable)
+    ));
+    f.previous("previous launch");
+    let plan = plan_now(&h, &owner(), Change::Rollback).unwrap();
+    h.age_v1_plans(PLAN_TTL_MS + 1);
+    assert!(matches!(
+        apply_now(&h, &owner(), &plan.plan_id, &plan.digest),
+        Err(PlanApplyError::Expired)
+    ));
+    // Long expired plans are forgotten.
+    h.age_v1_plans(31 * 60 * 1000);
+    assert!(matches!(
+        apply_now(&h, &owner(), &plan.plan_id, &plan.digest),
+        Err(PlanApplyError::NotFound)
+    ));
+    assert_eq!(f.native.calls.load(Ordering::SeqCst), 0);
+    // An update keeps the software the server runs; the original has none.
+    assert!(matches!(
+        plan_now(
+            &h,
+            &owner(),
+            Change::Update(PlanRequest {
+                software: Software::Paper,
+                version: "1.21.4".into(),
+                build: None,
+                loader_version: None,
+                experimental: false,
+            })
+        ),
+        Err(SoftwareError::InvalidRequest)
+    ));
+    f.unchanged();
+}
+
+#[test]
+fn v1_custom_jar_from_a_path_or_an_upload_and_back_to_managed() {
+    let f = Fixture::new();
+    let service = custom_service(&f);
+    let h = service.handle();
+    std::fs::write(f.game.join("custom.jar"), jar_bytes("example.Server")).unwrap();
+    let plan = plan_now(
+        &h,
+        &owner(),
+        Change::CustomJar(JarSource::Path("custom.jar".into())),
+    )
+    .unwrap();
+    assert_eq!(plan.value["details"]["mainClass"], "example.Server");
+    assert_eq!(
+        plan.value["changes"]["to"]["customJar"],
+        json!({"path":"custom.jar"})
+    );
+    assert_eq!(plan.value["changes"]["to"]["managed"], false);
+    let job = apply_now(&h, &owner(), &plan.plan_id, &plan.digest).unwrap();
+    assert_eq!(finished(&h, &job.id).state, "succeeded");
+    assert_eq!(job.kind, "custom_jar");
+
+    // An uploaded jar is written only when the plan applies, and must be the
+    // reviewed bytes.
+    let bytes = jar_bytes("example.Uploaded");
+    let sha = hex::encode(sha2::Sha256::digest(&bytes));
+    let upload = |sha: &str| {
+        Change::CustomJar(JarSource::Upload(UploadedJar {
+            upload_id: "upload-1".into(),
+            path: "uploaded.jar".into(),
+            size: bytes.len() as u64,
+            sha256: sha.into(),
+        }))
+    };
+    assert!(matches!(
+        plan_now(
+            &h,
+            &owner(),
+            Change::CustomJar(JarSource::Upload(UploadedJar {
+                upload_id: "upload-1".into(),
+                path: "../escape.jar".into(),
+                size: 1,
+                sha256: sha.clone(),
+            }))
+        ),
+        Err(SoftwareError::InvalidRequest)
+    ));
+    let other = plan_now(&h, &owner(), upload(&"0".repeat(64))).unwrap();
+    let planned = plan_now(&h, &owner(), upload(&sha)).unwrap();
+    assert!(!f.game.join("uploaded.jar").exists());
+    assert_eq!(planned.value["changes"]["write"][0]["path"], "uploaded.jar");
+    assert_eq!(planned.value["changes"]["keep"][3], "customJarFile");
+    // A failed write runs nothing.
+    assert!(matches!(
+        h.apply_v1(&owner(), &planned.plan_id, &planned.digest, |_| Err(
+            "disk full"
+        )),
+        Err(PlanApplyError::Commit("disk full"))
+    ));
+    // Bytes that are not the reviewed ones are stale.
+    let write =
+        |jar: &UploadedJar| std::fs::write(f.game.join(&jar.path), &bytes).map_err(|_| "write");
+    assert!(matches!(
+        h.apply_v1(&owner(), &other.plan_id, &other.digest, write),
+        Err(PlanApplyError::Stale)
+    ));
+    let job = h
+        .apply_v1(&owner(), &planned.plan_id, &planned.digest, write)
+        .unwrap();
+    assert_eq!(finished(&h, &job.id).state, "succeeded");
+    assert_eq!(
+        h.status(&owner()).unwrap().current.custom_jar.unwrap().path,
+        "uploaded.jar"
+    );
+
+    let back = plan_now(&h, &owner(), Change::RestoreManaged).unwrap();
+    assert_eq!(back.value["change"], "restoreManaged");
+    assert!(back.value["changes"]["to"]["customJar"].is_null());
+    let job = apply_now(&h, &owner(), &back.plan_id, &back.digest).unwrap();
+    assert_eq!(finished(&h, &job.id).state, "succeeded");
+    assert_eq!(job.kind, "restore_managed");
+    assert!(h.status(&owner()).unwrap().current.custom_jar.is_none());
+}
+
+#[test]
+fn v1_java_selection_is_admitted_only_at_the_revision_read() {
+    let f = Fixture::new();
+    let service = f.open();
+    let h = service.handle();
+    let revision = h.status(&owner()).unwrap().revision;
+    let before = h.jobs(&owner()).unwrap().len();
+    let java = std::env::current_exe().unwrap();
+    assert!(matches!(
+        h.java_select_v1(
+            &owner(),
+            JavaTarget::Select(java.clone()),
+            revision + 1,
+            "v1-java-stale",
+        ),
+        Err(SoftwareError::RevisionConflict)
+    ));
+    assert_eq!(h.jobs(&owner()).unwrap().len(), before, "nothing admitted");
+    let job = h
+        .java_select_v1(
+            &owner(),
+            JavaTarget::Select(java.clone()),
+            revision,
+            "v1-java-current",
+        )
+        .unwrap();
+    // Sent again, the same job; a different revision under that key is a
+    // different request.
+    let again = h
+        .java_select_v1(
+            &owner(),
+            JavaTarget::Select(java.clone()),
+            revision,
+            "v1-java-current",
+        )
+        .unwrap();
+    assert_eq!(again.id, job.id);
+    assert!(matches!(
+        h.java_select_v1(
+            &owner(),
+            JavaTarget::Select(java),
+            revision + 1,
+            "v1-java-current",
+        ),
+        Err(SoftwareError::IdempotencyConflict)
+    ));
+    service.request_shutdown();
+    let until = Instant::now() + Duration::from_secs(10);
     while !service.is_shutdown_complete() {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(5));

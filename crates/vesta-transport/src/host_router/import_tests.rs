@@ -16,6 +16,12 @@ use vesta_control::{
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
+/// A distinct `Idempotency-Key` (16 to 128 characters) that stays the same for
+/// the same `name`, so a test can replay one request.
+fn idem(name: &str) -> String {
+    format!("{name}-0123456789abcdef")
+}
+
 struct FakeCatalogue;
 impl vesta_control::machine::creates::Catalogue for FakeCatalogue {
     fn minecraft(&self) -> Result<Vec<vesta_server_install::MinecraftVersion>, JobError> {
@@ -91,12 +97,12 @@ fn catalogue_marks_source_built_kinds_requires_git_without_git() {
     );
     let (status, value) = host.call(
         "GET",
-        "/v1/host/catalogue/software?minecraftVersion=26.1",
+        "/v1/catalogue/software?minecraftVersion=26.1",
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{value}");
-    for kind in value["kinds"].as_array().unwrap() {
+    for kind in value["items"].as_array().unwrap() {
         if kind["kind"] == "bukkit" || kind["kind"] == "spigot" {
             assert_eq!(kind["available"], false, "{kind}");
             assert_eq!(kind["unavailableReason"], "requires_git", "{kind}");
@@ -343,23 +349,24 @@ impl Host {
             std::thread::sleep(Duration::from_secs(2).min(remaining));
         }
     }
+    /// The token of a folder under the fixture's import root, from the listing.
     fn token(&self, folder: &str) -> String {
-        let (status, r) = self.call(
-            "POST",
-            "/v1/host/folders/resolve",
-            json!({"rootId":"r1","relativePath":folder}),
-            &self.owner,
-        );
+        let path = if folder.is_empty() {
+            "/v1/host/folders?root=r1".to_owned()
+        } else {
+            format!("/v1/host/folders?root=r1&path={folder}")
+        };
+        let (status, r) = self.call("GET", &path, Value::Null, &self.owner);
         assert_eq!(status, 200, "{r}");
         r["folderToken"].as_str().unwrap().to_owned()
     }
-    /// Poll the job until `done` holds or the deadline passes.
+    /// Poll the import operation until `done` holds or the deadline passes.
     fn wait(&self, job: &str, timeout: Duration, done: impl Fn(&Value) -> bool) -> Value {
         let until = std::time::Instant::now() + timeout;
         loop {
             let (status, value) = self.call_until(
                 "GET",
-                &format!("/v1/host/imports/jobs/{job}"),
+                &format!("/v1/host/operations/{job}"),
                 Value::Null,
                 &self.owner,
                 until,
@@ -380,24 +387,42 @@ impl Host {
         }
     }
 
+    /// `POST /v1/servers` for an import, under a key of its own; the planned
+    /// operation, once it settles.
     fn plan(&self, folder: &str, extra: Value) -> Value {
-        let mut body = json!({"folderToken":self.token(folder),"name":"Survival","gamePort":free_port(),"memoryMiB":1024,"launchChoice":null,"minecraftVersion":null});
+        static PLANS: AtomicU64 = AtomicU64::new(0);
+        let mut body = json!({"source":"import","folderToken":self.token(folder),"name":"Survival","gamePort":free_port(),"memoryMiB":1024});
         for (k, v) in extra.as_object().unwrap() {
             body[k] = v.clone();
         }
-        let (status, accepted) = self.call("POST", "/v1/host/imports/plan", body, &self.owner);
+        let key = idem(&format!("import-{}", PLANS.fetch_add(1, Ordering::SeqCst)));
+        let (status, accepted) = self.call(
+            "POST",
+            "/v1/servers",
+            body,
+            &format!("{}\r\nIdempotency-Key: {key}", self.owner),
+        );
         assert_eq!(status, 202, "{accepted}");
         assert_eq!(accepted["state"], "planning");
-        let id = accepted["jobId"].as_str().unwrap().to_owned();
+        let id = accepted["operationId"].as_str().unwrap().to_owned();
         self.wait(&id, Duration::from_secs(60), |j| j["state"] != "planning")
     }
+    /// Apply the reviewed operation: the review's digest goes in `If-Match`.
     fn apply(&self, job: &Value, key: &str) -> (u16, Value) {
         let review = &job["review"];
         self.call(
             "POST",
-            "/v1/host/imports/apply",
-            json!({"planId":review["planId"],"confirmation":review["confirmation"],"acknowledgedWarnings":review["warnings"],"eulaAccepted":true,"sourceStoppedConfirmed":true}),
-            &format!("{}\r\nIdempotency-Key: {key}", self.owner),
+            &format!(
+                "/v1/host/operations/{}/apply",
+                job["operationId"].as_str().unwrap()
+            ),
+            json!({"acknowledgedWarnings":review["warnings"],"eulaAccepted":true,"sourceStoppedConfirmed":true}),
+            &format!(
+                "{}\r\nIdempotency-Key: {}\r\nIf-Match: \"{}\"",
+                self.owner,
+                idem(key),
+                review["digest"].as_str().unwrap_or("none")
+            ),
         )
     }
 }
@@ -476,17 +501,22 @@ fn owner_plans_applies_and_polls_import_jobs_through_the_router() {
     );
     // Non-owners cannot plan, read, apply, cancel or start.
     let token = host.token("vanilla");
-    let body = json!({"folderToken":token,"name":"x","gamePort":null,"memoryMiB":null,"launchChoice":null,"minecraftVersion":null});
+    let body = json!({"source":"import","folderToken":token,"name":"x"});
     assert_eq!(
-        host.call("POST", "/v1/host/imports/plan", body, &host.stranger)
-            .0,
+        host.call(
+            "POST",
+            "/v1/servers",
+            body,
+            &format!("{}\r\nIdempotency-Key: {}", host.stranger, idem("stranger"))
+        )
+        .0,
         403
     );
     let job = host.plan("vanilla", json!({}));
     assert_eq!(job["state"], "review", "{job}");
-    let id = job["jobId"].as_str().unwrap();
+    let id = job["operationId"].as_str().unwrap();
     let review = &job["review"];
-    assert!(review["confirmation"].is_string());
+    assert!(review["digest"].is_string());
     assert!(review["expiresAt"].as_str().unwrap().ends_with('Z'));
     assert_eq!(review["resources"]["memoryMiB"], 1024);
     assert_eq!(review["detected"]["minecraftVersion"], "1.21.1");
@@ -496,10 +526,10 @@ fn owner_plans_applies_and_polls_import_jobs_through_the_router() {
     );
     assert!(!job.to_string().contains("hunter2"));
     for (method, path) in [
-        ("GET", format!("/v1/host/imports/jobs/{id}")),
-        ("POST", format!("/v1/host/imports/jobs/{id}/cancel")),
-        ("POST", format!("/v1/host/imports/jobs/{id}/start")),
-        ("POST", "/v1/host/imports/apply".into()),
+        ("GET", format!("/v1/host/operations/{id}")),
+        ("POST", format!("/v1/host/operations/{id}/cancel")),
+        ("POST", format!("/v1/host/operations/{id}/start")),
+        ("POST", format!("/v1/host/operations/{id}/apply")),
     ] {
         let (status, _) = host.call(method, &path, Value::Null, &host.stranger);
         assert_eq!(status, 403, "{method} {path}");
@@ -507,7 +537,7 @@ fn owner_plans_applies_and_polls_import_jobs_through_the_router() {
     assert_eq!(
         host.call(
             "GET",
-            &format!("/v1/host/imports/jobs/{}", Uuid::new_v4()),
+            &format!("/v1/host/operations/import-{}", Uuid::new_v4()),
             Value::Null,
             &host.owner
         )
@@ -517,31 +547,41 @@ fn owner_plans_applies_and_polls_import_jobs_through_the_router() {
     // Apply needs an Idempotency-Key, explicit EULA and acknowledged warnings.
     let (status, error) = host.call(
         "POST",
-        "/v1/host/imports/apply",
-        json!({"planId":review["planId"],"confirmation":review["confirmation"],"acknowledgedWarnings":review["warnings"],"eulaAccepted":true,"sourceStoppedConfirmed":true}),
-        &host.owner,
+        &format!("/v1/host/operations/{id}/apply"),
+        json!({"acknowledgedWarnings":review["warnings"],"eulaAccepted":true,"sourceStoppedConfirmed":true}),
+        &format!(
+            "{}\r\nIf-Match: \"{}\"",
+            host.owner,
+            review["digest"].as_str().unwrap()
+        ),
     );
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("idempotency_key_required"))
     );
     let mut unacknowledged = job.clone();
     unacknowledged["review"]["warnings"] = json!([]);
     let (status, error) = host.apply(&unacknowledged, "apply-key-0");
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("warnings_unacknowledged"))
     );
     let (status, accepted) = host.apply(&job, "apply-key-1");
     assert_eq!(status, 202, "{accepted}");
-    assert_eq!(host.apply(&job, "apply-key-1").1, accepted);
+    assert_eq!(accepted["operationId"], id);
+    let (replayed, again) = host.apply(&job, "apply-key-1");
+    assert_eq!(
+        (replayed, &again["serverId"]),
+        (202, &accepted["serverId"]),
+        "{again}"
+    );
     let server = accepted["serverId"].as_str().unwrap().to_owned();
     let done = host.wait(id, Duration::from_secs(60), |j| j["state"] != "applying");
     assert_eq!(done["state"], "ready", "{done}");
     assert!(done["error"].is_null(), "{done}");
     assert_eq!(done["phase"], "register");
     assert_eq!(done["serverId"], server);
-    assert!(done["review"]["confirmation"].is_null());
+    assert!(done["review"]["digest"].is_null());
     let progress = &done["progress"];
     assert_eq!(progress["filesDone"], progress["filesTotal"]);
     assert_eq!(progress["bytesDone"], progress["bytesTotal"]);
@@ -550,37 +590,37 @@ fn owner_plans_applies_and_polls_import_jobs_through_the_router() {
     let properties = std::fs::read_to_string(game.join("server.properties")).unwrap();
     assert!(properties.contains("enable-rcon=false") && !properties.contains("enable-rcon=true"));
     // The registered server is listed for the owner and not for the stranger.
-    let (_, list) = host.call("GET", "/v1/host/servers", Value::Null, &host.owner);
-    assert_eq!(list["servers"][0]["serverId"], server);
-    assert_eq!(list["servers"][0]["state"], "registered");
+    let (_, list) = host.call("GET", "/v1/servers", Value::Null, &host.owner);
+    assert_eq!(list["items"][0]["serverId"], server);
+    assert_eq!(list["items"][0]["state"], "registered");
     // Imported Vanilla's own version is its Minecraft version.
     assert_eq!(
-        list["servers"][0]["software"],
+        list["items"][0]["software"],
         json!({"kind":"vanilla","version":"1.21.1"})
     );
-    assert_eq!(list["servers"][0]["minecraftVersion"], "1.21.1");
+    assert_eq!(list["items"][0]["minecraftVersion"], "1.21.1");
     assert_eq!(
-        host.call("GET", "/v1/host/servers", Value::Null, &host.stranger)
-            .1["servers"],
+        host.call("GET", "/v1/servers", Value::Null, &host.stranger)
+            .1["items"],
         json!([])
     );
-    // A finished job cannot be cancelled; the registry still holds one server.
+    // A finished operation cannot be cancelled; the registry still holds one server.
     let (status, error) = host.call(
         "POST",
-        &format!("/v1/host/imports/jobs/{id}/cancel"),
+        &format!("/v1/host/operations/{id}/cancel"),
         Value::Null,
         &host.owner,
     );
     assert_eq!(
-        (status, error["error"]["code"].clone()),
-        (409, json!("conflict"))
+        (status, error["code"].clone()),
+        (409, json!("operation_conflict"))
     );
-    // Resume is only for interrupted jobs.
+    // Resume is only for interrupted operations.
     assert_eq!(
         host.call(
             "POST",
-            &format!("/v1/host/imports/jobs/{id}/resume"),
-            Value::Null,
+            &format!("/v1/host/operations/{id}/resolve"),
+            json!({"choice":"resume"}),
             &host.owner
         )
         .0,
@@ -602,32 +642,38 @@ fn owner_cancels_a_review_and_a_running_copy() {
         host.put(&format!("vanilla/world/data/chunk-{i}.dat"), b"data");
     }
     let job = host.plan("vanilla", json!({}));
-    let id = job["jobId"].as_str().unwrap();
+    let id = job["operationId"].as_str().unwrap();
     let (status, cancelled) = host.call(
         "POST",
-        &format!("/v1/host/imports/jobs/{id}/cancel"),
+        &format!("/v1/host/operations/{id}/cancel"),
         Value::Null,
         &host.owner,
     );
-    assert_eq!((status, cancelled), (200, json!({"state":"cancelled"})));
-    // A cancelled plan's confirmation can no longer be applied.
+    assert_eq!(status, 200, "{cancelled}");
+    assert_eq!(cancelled["state"], "cancelled");
+    // A cancelled plan's digest can no longer be applied.
     assert_eq!(host.apply(&job, "cancelled-key").0, 409);
 
     env.delay_ms.store(150, Ordering::SeqCst);
     let job = host.plan("vanilla", json!({}));
-    let id = job["jobId"].as_str().unwrap();
+    let id = job["operationId"].as_str().unwrap();
     let (status, accepted) = host.apply(&job, "copy-key");
     assert_eq!(status, 202, "{accepted}");
     let server = accepted["serverId"].as_str().unwrap().to_owned();
     host.wait(id, Duration::from_secs(30), |j| j["phase"] == "copy");
     let (status, requested) = host.call(
         "POST",
-        &format!("/v1/host/imports/jobs/{id}/cancel"),
+        &format!("/v1/host/operations/{id}/cancel"),
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{requested}");
-    assert_eq!(requested["state"], "applying"); // safe boundary pending
+    // The copy stops at its next safe boundary; the reply is the operation as
+    // it stands, which may already be there.
+    assert!(
+        matches!(requested["state"].as_str(), Some("applying" | "cancelled")),
+        "{requested}"
+    );
     let done = host.wait(id, Duration::from_secs(30), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
             && (j["state"] != "ready" || !j["error"].is_null())
@@ -635,8 +681,7 @@ fn owner_cancels_a_review_and_a_running_copy() {
     assert_eq!(done["state"], "cancelled", "{done}");
     assert!(!host.temp.path().join("servers").join(&server).exists());
     assert_eq!(
-        host.call("GET", "/v1/host/servers", Value::Null, &host.owner)
-            .1["servers"],
+        host.call("GET", "/v1/servers", Value::Null, &host.owner).1["items"],
         json!([])
     );
 }
@@ -721,23 +766,11 @@ fn real_vanilla_import_reaches_online_and_is_managed_through_mapped_routes() {
     host.put("vanilla/eula.txt", b"eula=false\n");
 
     // Browse to the fixture, inspect, plan.
-    let (status, roots) = host.call("GET", "/v1/host/folders/roots", Value::Null, &host.owner);
+    let (status, roots) = host.call("GET", "/v1/host/folders", Value::Null, &host.owner);
     assert_eq!(status, 200, "{roots}");
-    let (status, root) = host.call(
-        "POST",
-        "/v1/host/folders/resolve",
-        json!({"rootId":"r1","relativePath":""}),
-        &host.owner,
-    );
-    assert_eq!(status, 200, "{root}");
-    let (status, listing) = host.call(
-        "POST",
-        "/v1/host/folders/list",
-        json!({"folderToken":root["folderToken"],"cursor":null}),
-        &host.owner,
-    );
+    let (status, listing) = host.call("GET", "/v1/host/folders?root=r1", Value::Null, &host.owner);
     assert_eq!(status, 200, "{listing}");
-    let entry = listing["entries"]
+    let entry = listing["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -745,9 +778,12 @@ fn real_vanilla_import_reaches_online_and_is_managed_through_mapped_routes() {
         .expect("fixture listed")
         .clone();
     let (status, inspected) = host.call(
-        "POST",
-        "/v1/host/imports/inspect",
-        json!({"folderToken":entry["folderToken"],"gamePort":port}),
+        "GET",
+        &format!(
+            "/v1/host/folders/inspection?folderToken={}&gamePort={port}",
+            entry["folderToken"].as_str().unwrap()
+        ),
+        Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{inspected}");
@@ -757,7 +793,7 @@ fn real_vanilla_import_reaches_online_and_is_managed_through_mapped_routes() {
         json!({"gamePort":port,"minecraftVersion":"1.21.1"}),
     );
     assert_eq!(job["state"], "review", "{job}");
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.apply(&job, "real-apply");
     assert_eq!(status, 202, "{accepted}");
     let server = accepted["serverId"].as_str().unwrap().to_owned();
@@ -768,7 +804,7 @@ fn real_vanilla_import_reaches_online_and_is_managed_through_mapped_routes() {
     // Start: the HTTP call returns at once; readiness is polled.
     let (status, started) = host.call(
         "POST",
-        &format!("/v1/host/imports/jobs/{id}/start"),
+        &format!("/v1/host/operations/{id}/start"),
         Value::Null,
         &host.owner,
     );
@@ -799,9 +835,9 @@ fn real_vanilla_import_reaches_online_and_is_managed_through_mapped_routes() {
         );
     }
     assert_eq!(online["state"], "online", "{online}");
-    let (_, list) = host.call("GET", "/v1/host/servers", Value::Null, &host.owner);
-    assert_eq!(list["servers"][0]["serverId"], server);
-    assert_eq!(list["servers"][0]["state"], "online", "{list}");
+    let (_, list) = host.call("GET", "/v1/servers", Value::Null, &host.owner);
+    assert_eq!(list["items"][0]["serverId"], server);
+    assert_eq!(list["items"][0]["state"], "online", "{list}");
 
     // Mapped management routes work for the imported server without restart.
     let status_path = format!("/v1/servers/{server}/manage/server/status");
@@ -839,8 +875,8 @@ fn real_vanilla_import_reaches_online_and_is_managed_through_mapped_routes() {
     assert!((200..300).contains(&status), "{status} {stopped}");
     let until = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        let (_, list) = host.call("GET", "/v1/host/servers", Value::Null, &host.owner);
-        if list["servers"][0]["state"] == "stopped" {
+        let (_, list) = host.call("GET", "/v1/servers", Value::Null, &host.owner);
+        if list["items"][0]["state"] == "stopped" {
             break;
         }
         assert!(std::time::Instant::now() < until, "not stopped: {list}");
@@ -858,30 +894,25 @@ fn real_vanilla_import_reaches_online_and_is_managed_through_mapped_routes() {
 fn create_catalogue_and_defaults_are_machine_level_and_owner_only() {
     let host = Host::new(Arc::new(FakeEnv::default()));
     for path in [
-        "/v1/host/catalogue/minecraft",
-        "/v1/host/catalogue/software?minecraftVersion=26.1",
-        "/v1/host/creates/defaults",
+        "/v1/catalogue/minecraft",
+        "/v1/catalogue/software?minecraftVersion=26.1",
+        "/v1/catalogue/defaults",
     ] {
         let (status, value) = host.call("GET", path, Value::Null, &host.stranger);
         assert_eq!(status, 403, "{value}");
     }
-    let (status, value) = host.call(
-        "GET",
-        "/v1/host/catalogue/minecraft",
-        Value::Null,
-        &host.owner,
-    );
+    let (status, value) = host.call("GET", "/v1/catalogue/minecraft", Value::Null, &host.owner);
     assert_eq!(status, 200, "{value}");
     assert_eq!(value["latestStable"], "26.1");
-    assert_eq!(value["versions"][0]["experimental"], true);
+    assert_eq!(value["items"][0]["experimental"], true);
     let (status, value) = host.call(
         "GET",
-        "/v1/host/catalogue/software?minecraftVersion=26.1",
+        "/v1/catalogue/software?minecraftVersion=26.1",
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{value}");
-    let kinds = value["kinds"].as_array().unwrap();
+    let kinds = value["items"].as_array().unwrap();
     assert_eq!(kinds.len(), 10);
     assert_eq!(kinds[0]["kind"], "vanilla");
     assert_eq!(kinds[0]["available"], true);
@@ -892,7 +923,7 @@ fn create_catalogue_and_defaults_are_machine_level_and_owner_only() {
     assert_eq!(kinds[8]["unavailableReason"], "unsupported_version");
     assert!(kinds[0]["unavailableReason"].is_null());
     assert_eq!(kinds[2]["builds"][0]["recommended"], false);
-    let (status, value) = host.call("GET", "/v1/host/creates/defaults", Value::Null, &host.owner);
+    let (status, value) = host.call("GET", "/v1/catalogue/defaults", Value::Null, &host.owner);
     assert_eq!(status, 200, "{value}");
     assert_eq!(value["name"], "Minecraft Server");
     assert_eq!(value["minecraftVersion"], "26.1");
@@ -919,7 +950,7 @@ fn create_catalogue_validates_query_and_does_not_recommend_experimental() {
     ] {
         let (status, value) = host.call(
             "GET",
-            &format!("/v1/host/catalogue/software?{query}"),
+            &format!("/v1/catalogue/software?{query}"),
             Value::Null,
             &host.owner,
         );
@@ -927,12 +958,12 @@ fn create_catalogue_validates_query_and_does_not_recommend_experimental() {
     }
     let (status, value) = host.call(
         "GET",
-        "/v1/host/catalogue/software?minecraftVersion=26.2-snapshot-1",
+        "/v1/catalogue/software?minecraftVersion=26.2-snapshot-1",
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{value}");
-    for kind in value["kinds"].as_array().unwrap() {
+    for kind in value["items"].as_array().unwrap() {
         assert_eq!(kind["recommended"], false);
         for build in kind["builds"].as_array().unwrap() {
             assert_eq!(build["recommended"], false);

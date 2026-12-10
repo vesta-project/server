@@ -31,7 +31,8 @@ its generation and maintenance work have cleared. Start opens a supervisor
 from the active Agent release. Linux Host service units use `KillMode=process`
 and `SendSIGKILL=no` so systemd signals the Agent during a service restart.
 
-Standalone `vesta-agent serve` still selects separate supervision per server in `host.toml`:
+`vesta-agent host` always uses separate supervision. Standalone per-server
+`vesta-agent serve` is retired; historical per-server configs may still say:
 
 ```toml
 [process]
@@ -39,13 +40,13 @@ supervision = "separate"   # default: "in-process"
 ```
 
 Only the exact strings `in-process` and `separate` are accepted. With `separate`,
-`vesta-agent serve` finds the running supervisor for that state directory, or
+the Host finds the running supervisor for that state directory, or
 starts `vesta-supervisor` (next to the agent binary) detached from the agent's
 console and process group, breaking away from any enclosing Windows job. If the
 agent runs inside a job that forbids breakaway and would kill its processes on close,
-`serve` refuses (`supervisor_job_lifetime_unproven`) rather than start a supervisor
+it refuses (`supervisor_job_lifetime_unproven`) rather than start a supervisor
 that could die with the terminal. In that case, start `vesta-supervisor --host <host.toml>
---base <dir>` yourself from a separate terminal or service, then run `serve`. The agent
+--base <dir>` yourself from a separate terminal or service, then run `vesta-agent host`. The agent
 then binds to the supervisor by launch identity and opens the host. `Host::open` refuses `separate` without an attached supervisor
 (`host_supervisor_required`) and refuses a supervisor in `in-process` mode
 (`host_supervisor_not_configured`). The attached supervisor must serve this

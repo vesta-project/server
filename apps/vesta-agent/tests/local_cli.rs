@@ -73,6 +73,9 @@ fn strict_flags_and_confirmation_do_not_echo_rejected_secrets() {
     for args in [
         vec!["create", "owned", "--accept-eula"],
         vec!["delete", "owned"],
+        vec!["delete", "owned", "--confirm", "owned"],
+        vec!["pair", "owned"],
+        vec!["agent", "pair", "owned"],
         vec!["start", "owned", "--remote", "fixture-secret"],
         vec!["update", "--force"],
         vec!["config", "owned", "--shell", "fixture-secret"],

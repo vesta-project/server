@@ -82,7 +82,7 @@ pub(crate) fn file_error(value: FileError) -> Reply {
         _ => error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
 }
-fn hash(value: &str) -> bool {
+pub(super) fn hash(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -134,7 +134,7 @@ fn unescape(value: &str) -> Option<String> {
     }
     String::from_utf8(bytes).ok()
 }
-fn query(value: Option<&str>, allowed: &[&str]) -> Option<BTreeMap<String, String>> {
+pub(super) fn query(value: Option<&str>, allowed: &[&str]) -> Option<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     if let Some(value) = value {
         if value.is_empty() || value.len() > 8192 {
@@ -150,7 +150,7 @@ fn query(value: Option<&str>, allowed: &[&str]) -> Option<BTreeMap<String, Strin
     }
     Some(result)
 }
-fn decimal(value: &str) -> Option<u64> {
+pub(super) fn decimal(value: &str) -> Option<u64> {
     if value.is_empty()
         || value.len() > 20
         || !value.bytes().all(|b| b.is_ascii_digit())
@@ -160,7 +160,7 @@ fn decimal(value: &str) -> Option<u64> {
     }
     value.parse().ok()
 }
-fn relative(value: &str) -> Option<RelativePath> {
+pub(super) fn relative(value: &str) -> Option<RelativePath> {
     let path = RelativePath::parse(value).ok()?;
     Some(path)
 }
@@ -779,7 +779,7 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
     }
     Some((start, end))
 }
-fn ranged(
+pub(super) fn ranged(
     host: &NetworkHost,
     subject: &vesta_control::identity::Subject,
     path: &RelativePath,
@@ -885,13 +885,33 @@ fn download(
     let Some(decompressed) = decompress_flag(&query) else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    if request.if_range.is_some() && request.range.is_none() {
+    stream_file(
+        host,
+        subject,
+        &path,
+        decompressed,
+        request.range,
+        request.if_range,
+        request.authorization.expect("authenticated download"),
+    )
+}
+/// The streamed whole-file read behind `files/download` and v1 `files/content`.
+pub(super) fn stream_file(
+    host: &NetworkHost,
+    subject: &vesta_control::identity::Subject,
+    path: &RelativePath,
+    decompressed: bool,
+    range: Option<&str>,
+    if_range: Option<&str>,
+    token: &str,
+) -> Reply {
+    if if_range.is_some() && range.is_none() {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let opened = if decompressed {
-        host.files().open_decompressed(subject, &path)
+        host.files().open_decompressed(subject, path)
     } else {
-        host.files().open_stream(subject, &path)
+        host.files().open_stream(subject, path)
     };
     let file = match opened {
         Ok(file) => file,
@@ -900,9 +920,7 @@ fn download(
     let size = file.size();
     let etag = file.etag().to_owned();
     // A resume only applies to the same file; otherwise the whole file is sent again.
-    let resume = request
-        .range
-        .filter(|_| request.if_range.is_none_or(|value| value == etag));
+    let resume = range.filter(|_| if_range.is_none_or(|value| value == etag));
     let start = match resume {
         None => 0,
         Some(range) => match resume_offset(range, size) {
@@ -925,11 +943,7 @@ fn download(
         Ok(None) => return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
         Err(e) => return file_error(e),
     };
-    body.authorize(
-        host.management().clone(),
-        host.files().clone(),
-        request.authorization.expect("authenticated download"),
-    );
+    body.authorize(host.management().clone(), host.files().clone(), token);
     let mut builder = http::Response::builder()
         .status(if resume.is_some() {
             StatusCode::PARTIAL_CONTENT
@@ -1079,7 +1093,7 @@ pub(crate) fn text_page_reply(
 }
 
 /// `decompress=1` selects the decompressed view of a gzip log; any other value refuses.
-fn decompress_flag(query: &BTreeMap<String, String>) -> Option<bool> {
+pub(super) fn decompress_flag(query: &BTreeMap<String, String>) -> Option<bool> {
     match query.get("decompress").map(String::as_str) {
         None => Some(false),
         Some("1") => Some(true),

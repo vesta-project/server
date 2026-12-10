@@ -1,5 +1,5 @@
 //! Listener-free adapter for existing per-server management handlers.
-use http::{Method, Response};
+use http::{Method, Response, StatusCode};
 use vesta_control::worker::{ServerSubject, ServerWorker};
 
 /// Only server-relative management suffixes and allowlisted metadata cross this
@@ -39,7 +39,6 @@ fn dispatch_authorized(
     host: &vesta_control::host::NetworkHost,
     request: WorkerRequest<'_>,
 ) -> crate::Reply {
-    use http::StatusCode;
     let suffix = request.path.trim_start_matches('/');
     if suffix.is_empty()
         || suffix.contains('?')
@@ -101,155 +100,6 @@ fn dispatch_authorized(
         if_range: request.if_range,
     };
     crate::manage::dispatch(host, request)
-}
-
-/// Host-only projection; the registry/session checks precede this call.
-pub(crate) fn dispatch_host(
-    worker: &dyn ServerWorker,
-    subject: ServerSubject,
-    mut request: WorkerRequest<'_>,
-    tls: std::sync::Arc<crate::tls::Material>,
-    peer: std::net::IpAddr,
-    downloads: std::sync::Arc<crate::Downloads<vesta_control::pack_access::RealtimeSession>>,
-) -> crate::Reply {
-    let server = subject.server_id;
-    let host = match worker.authorize(subject) {
-        Ok(h) => h,
-        Err(e) => return crate::manage::management_error(e),
-    };
-    // Imported/created workers have no per-server HTTPS listener to bind this
-    // handle. Async management (software plans, Java and hosting) runs on the
-    // owning host transport runtime for the lifetime of the host listener.
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        host.sftp().set_owner_runtime(runtime);
-    }
-    let path = request.path;
-    let reply = if let Some(suffix) = path.strip_prefix("manage/") {
-        if matches!(suffix, "pack/sync" | "pack/artifact") {
-            crate::pack_sync::dispatch(
-                &host,
-                request.method,
-                &format!("/api/v3/manage/{suffix}"),
-                request.query,
-                Some("trusted-worker"),
-                crate::routes::Requester {
-                    downloads: downloads.clone(),
-                    peer,
-                },
-                &tls,
-            )
-        } else {
-            request.path = suffix;
-            dispatch_authorized(&host, request)
-        }
-    } else if matches!(path, "pack/status" | "pack/artifact" | "status")
-        && *request.method == Method::GET
-    {
-        // Only the read routes. Tickets are issued by the host router, and the
-        // legacy per-server identity and ticket routes stay unreachable here.
-        let mapped = if path == "status" {
-            "/api/v3/status".to_owned()
-        } else {
-            format!("/api/v2/{path}")
-        };
-        crate::routes::dispatch(
-            &host,
-            &mapped,
-            request.query,
-            Some("trusted-worker"),
-            request.body,
-            crate::routes::Requester {
-                downloads: downloads.clone(),
-                peer,
-            },
-            tls.clone(),
-        )
-    } else if path == "discovery" && *request.method == Method::POST {
-        match vesta_protocol::discovery::decode_request(request.body)
-            .and_then(|r| host.discover(&r))
-            .and_then(|m| vesta_protocol::discovery::encode_manifest(&m))
-        {
-            Ok(bytes) => crate::response(http::StatusCode::OK, bytes, "application/json"),
-            Err(_) => crate::manage::error(http::StatusCode::BAD_REQUEST, "invalid_request"),
-        }
-    } else {
-        crate::manage::error(http::StatusCode::NOT_FOUND, "not_found")
-    };
-    translate_reply(path, reply, server)
-}
-
-/// Puts a worker's JSON reply in host terms: `server_id` fields carry the host's
-/// server id, and URL fields that still point at a per-server listener path point
-/// at this server's `/v1` path. Other text (console lines, MOTDs, file names,
-/// player input) is never touched. Artifact and file bodies are left alone.
-fn translate_reply(path: &str, mut reply: crate::Reply, server: uuid::Uuid) -> crate::Reply {
-    use serde_json::Value;
-    fn url_field(key: &str) -> bool {
-        key == "url" || key.ends_with("_url") || key.ends_with("Url")
-    }
-    /// Only the path of a relative or absolute URL is considered.
-    fn translate_url(url: &mut String, server: uuid::Uuid) {
-        if url.contains("/v1/servers/") {
-            return;
-        }
-        let start = if url.starts_with('/') {
-            0
-        } else if let Some(scheme) = url.find("://") {
-            match url[scheme + 3..].find('/') {
-                Some(at) => scheme + 3 + at,
-                None => return,
-            }
-        } else {
-            return;
-        };
-        for (old, new) in [
-            ("/api/v3/manage/", "manage/"),
-            ("/api/v2/pack/", "pack/"),
-            ("/resource-packs/", "resource-packs/"),
-        ] {
-            if url[start..].starts_with(old) {
-                url.replace_range(
-                    start..start + old.len(),
-                    &format!("/v1/servers/{server}/{new}"),
-                );
-                return;
-            }
-        }
-    }
-    fn rewrite(v: &mut Value, server: uuid::Uuid) {
-        match v {
-            Value::Object(map) => {
-                for (key, value) in map {
-                    match value {
-                        _ if key == "server_id" => *value = serde_json::json!(server),
-                        Value::String(url) if url_field(key) => translate_url(url, server),
-                        _ => rewrite(value, server),
-                    }
-                }
-            }
-            Value::Array(a) => {
-                for v in a {
-                    rewrite(v, server)
-                }
-            }
-            _ => {}
-        }
-    }
-    // Preserve validators.
-    if path != "manage/files/content"
-        && reply
-            .headers()
-            .get("content-type")
-            .is_some_and(|v| v == "application/json")
-        && let crate::ReplyBody::Bytes(bytes) = reply.body_mut()
-        && let Ok(mut value) = serde_json::from_slice::<Value>(bytes)
-    {
-        rewrite(&mut value, server);
-        *bytes = serde_json::to_vec(&value).unwrap().into();
-        let len = bytes.len();
-        reply.headers_mut().insert("content-length", len.into());
-    }
-    reply
 }
 
 #[cfg(test)]

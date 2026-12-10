@@ -1800,8 +1800,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -1820,8 +1819,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -1840,8 +1838,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -1860,8 +1857,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -1880,8 +1876,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -1900,8 +1895,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -1920,8 +1914,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -1940,8 +1933,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -1960,8 +1952,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -1980,8 +1971,7 @@
       "tests": [
         "crates/vesta-control/src/operations/sleep_tests.rs",
         "crates/vesta-game-runtime/tests/offline.rs",
-        "crates/vesta-supervisor/src/server.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-supervisor/src/server.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -2000,8 +1990,7 @@
       "tests": [
         "crates/vesta-control/src/motd/tests.rs",
         "crates/vesta-control/src/operations/motd_tests.rs",
-        "crates/vesta-control/src/config/properties.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-control/src/config/properties.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -2020,8 +2009,7 @@
       "tests": [
         "crates/vesta-control/src/motd/tests.rs",
         "crates/vesta-control/src/operations/motd_tests.rs",
-        "crates/vesta-control/src/config/properties.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-control/src/config/properties.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -2040,8 +2028,7 @@
       "tests": [
         "crates/vesta-control/src/motd/tests.rs",
         "crates/vesta-control/src/operations/motd_tests.rs",
-        "crates/vesta-control/src/config/properties.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-control/src/config/properties.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -2060,8 +2047,7 @@
       "tests": [
         "crates/vesta-control/src/motd/tests.rs",
         "crates/vesta-control/src/operations/motd_tests.rs",
-        "crates/vesta-control/src/config/properties.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-control/src/config/properties.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -2080,8 +2066,7 @@
       "tests": [
         "crates/vesta-control/src/motd/tests.rs",
         "crates/vesta-control/src/operations/motd_tests.rs",
-        "crates/vesta-control/src/config/properties.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-control/src/config/properties.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -2100,8 +2085,7 @@
       "tests": [
         "crates/vesta-control/src/motd/tests.rs",
         "crates/vesta-control/src/operations/motd_tests.rs",
-        "crates/vesta-control/src/config/properties.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-control/src/config/properties.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -2120,8 +2104,7 @@
       "tests": [
         "crates/vesta-control/src/motd/tests.rs",
         "crates/vesta-control/src/operations/motd_tests.rs",
-        "crates/vesta-control/src/config/properties.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-control/src/config/properties.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -2140,8 +2123,7 @@
       "tests": [
         "crates/vesta-control/src/motd/tests.rs",
         "crates/vesta-control/src/operations/motd_tests.rs",
-        "crates/vesta-control/src/config/properties.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-control/src/config/properties.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -2160,8 +2142,7 @@
       "tests": [
         "crates/vesta-control/src/motd/tests.rs",
         "crates/vesta-control/src/operations/motd_tests.rs",
-        "crates/vesta-control/src/config/properties.rs",
-        "crates/vesta-transport/tests/https/presentation.rs"
+        "crates/vesta-control/src/config/properties.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -3264,8 +3245,7 @@
       "status": "partially_verified",
       "tests": [
         "crates/vesta-control/src/metrics/tests.rs",
-        "crates/vesta-control/src/operations/metrics_tests.rs",
-        "crates/vesta-transport/tests/https/metrics.rs"
+        "crates/vesta-control/src/operations/metrics_tests.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -3282,8 +3262,7 @@
       "status": "partially_verified",
       "tests": [
         "crates/vesta-control/src/metrics/tests.rs",
-        "crates/vesta-control/src/operations/metrics_tests.rs",
-        "crates/vesta-transport/tests/https/metrics.rs"
+        "crates/vesta-control/src/operations/metrics_tests.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -3300,8 +3279,7 @@
       "status": "partially_verified",
       "tests": [
         "crates/vesta-control/src/metrics/tests.rs",
-        "crates/vesta-control/src/operations/metrics_tests.rs",
-        "crates/vesta-transport/tests/https/metrics.rs"
+        "crates/vesta-control/src/operations/metrics_tests.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",
@@ -3318,8 +3296,7 @@
       "status": "partially_verified",
       "tests": [
         "crates/vesta-control/src/metrics/tests.rs",
-        "crates/vesta-control/src/operations/metrics_tests.rs",
-        "crates/vesta-transport/tests/https/metrics.rs"
+        "crates/vesta-control/src/operations/metrics_tests.rs"
       ],
       "evidence": [
         "docs/archive/IMPLEMENTATION_PROGRESS.md",

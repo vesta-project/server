@@ -7,7 +7,7 @@ pub(super) struct PendingCustom {
     token_hash: String,
     expires: i64,
     revision: u64,
-    candidate: StoredLaunch,
+    pub(super) candidate: StoredLaunch,
     restore: bool,
 }
 #[derive(Serialize)]

@@ -140,6 +140,9 @@ pub struct Job {
     pub updated_at_ms: i64,
     pub error: Option<String>,
     pub release: Option<Release>,
+    /// Who started the build. Absent on builds recorded before v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {

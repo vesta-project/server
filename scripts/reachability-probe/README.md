@@ -8,6 +8,6 @@ Configure `TLS_CERT_FILE` and `TLS_KEY_FILE` with the probe endpoint's HTTPS cer
 TLS_CERT_FILE=/etc/vesta-probe/tls.crt TLS_KEY_FILE=/etc/vesta-probe/tls.key node scripts/reachability-probe/server.mjs
 ```
 
-The service caps request bodies at 2 KiB, runs at most four probes at once, and applies a 30-second per-peer cooldown with a bounded cache. Each outbound check connects directly to the peer IP and supplied port, verifies the leaf certificate SHA-256 pin, then requests `/api/v3/setup`. It reports reachable only for HTTP 200 with the matching `installation_id` and `status: "awaiting_app_onboarding"`; the check has a four-second deadline. It issues no credentials and stores no installation data between requests.
+The service caps request bodies at 2 KiB, runs at most four probes at once, and applies a 30-second per-peer cooldown with a bounded cache. Each outbound check connects directly to the peer IP and supplied port, verifies the leaf certificate SHA-256 pin, then requests `GET /v1/host/discovery`. It reports reachable only for HTTP 200 with `protocol: "host-v1"` and a `fingerprint` matching the supplied TLS pin; the check has a four-second deadline. It issues no credentials and stores no installation data between requests.
 
 The exported `createProbeServer({ key, cert, check })` creates an HTTPS server without listening. `productionCheck` is exported for focused tests. Importing the module has no network or filesystem side effects; only direct execution reads the TLS files and listens.

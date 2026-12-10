@@ -1,6 +1,7 @@
-//! Per-server process supervisor entrypoint. Started detached by `vesta-agent serve`
-//! when `[process] supervision = "separate"`; it has no network listener and launches
-//! only the launch definition named by the validated host configuration.
+//! Per-server process supervisor entrypoint. Started detached by `vesta-agent host`
+//! (and formerly by retired `vesta-agent serve`) when `[process] supervision = "separate"`;
+//! it has no network listener and launches only the launch definition named by the
+//! validated host configuration.
 mod shutdown;
 mod shutdown_signal;
 use std::{path::PathBuf, process::ExitCode};

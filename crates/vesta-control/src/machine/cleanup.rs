@@ -2,7 +2,7 @@ use super::{
     HostState,
     imports::jobs::{JobError, JobResult},
     owners::{Actor, require_owner},
-    removed::{self, lifecycle},
+    removed::{self, Removed, lifecycle},
     state::changed,
 };
 use crate::{config::BackupRepository, files::CleanupFiles, host::NetworkHost};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -58,17 +58,151 @@ pub enum Cache {
     Temp,
 }
 
+/// `POST /v1/host/storage/plans`: what to clean, in v1 spelling. There is no
+/// typed name: the review of the plan is the confirmation.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlanRequest {
+    targets: Vec<PlanTarget>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum PlanTarget {
+    Cache {
+        cache: PlanCache,
+    },
+    Logs {
+        server_id: String,
+        older_than_days: u32,
+    },
+    Trash {
+        server_id: String,
+    },
+    Removed {
+        server_id: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanCache {
+    Java,
+    SoftwareDownloads,
+    Catalogue,
+    PackStaging,
+    Temp,
+}
+
+impl From<&PlanTarget> for Target {
+    fn from(target: &PlanTarget) -> Self {
+        match target.clone() {
+            PlanTarget::Cache { cache } => Target::Cache {
+                cache: match cache {
+                    PlanCache::Java => Cache::Java,
+                    PlanCache::SoftwareDownloads => Cache::SoftwareDownloads,
+                    PlanCache::Catalogue => Cache::Catalogue,
+                    PlanCache::PackStaging => Cache::PackStaging,
+                    PlanCache::Temp => Cache::Temp,
+                },
+            },
+            PlanTarget::Logs {
+                server_id,
+                older_than_days,
+            } => Target::Logs {
+                server_id,
+                older_than_days,
+            },
+            PlanTarget::Trash { server_id } => Target::Trash { server_id },
+            PlanTarget::Removed { server_id } => Target::Removed {
+                server_id,
+                confirm_name: None,
+            },
+        }
+    }
+}
+
+impl From<&Target> for PlanTarget {
+    fn from(target: &Target) -> Self {
+        match target.clone() {
+            Target::Cache { cache } => PlanTarget::Cache {
+                cache: match cache {
+                    Cache::Java => PlanCache::Java,
+                    Cache::SoftwareDownloads => PlanCache::SoftwareDownloads,
+                    Cache::Catalogue => PlanCache::Catalogue,
+                    Cache::PackStaging => PlanCache::PackStaging,
+                    Cache::Temp => PlanCache::Temp,
+                },
+            },
+            Target::Logs {
+                server_id,
+                older_than_days,
+            } => PlanTarget::Logs {
+                server_id,
+                older_than_days,
+            },
+            Target::Trash { server_id } => PlanTarget::Trash { server_id },
+            Target::Removed { server_id, .. } => PlanTarget::Removed { server_id },
+        }
+    }
+}
+
+/// A reviewed cleanup. It holds the expanded targets (an `all` selector is
+/// resolved once, at planning), the moment log ages count from, and what the
+/// review showed. Applying it runs exactly these targets, and only while a
+/// fresh measurement still shows the same changes.
+#[derive(Clone)]
+pub struct Plan {
+    targets: Vec<Target>,
+    cutoff_ms: i64,
+    /// `{target, bytes, skipped?}` per target, in v1 spelling.
+    pub changes: Vec<Value>,
+    pub bytes: u64,
+}
+
+impl Plan {
+    /// The plan's validator: a SHA-256 over its targets, cutoff and changes.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let targets: Vec<PlanTarget> = self.targets.iter().map(PlanTarget::from).collect();
+        let body = json!({"targets":targets,"cutoffMs":self.cutoff_ms,"changes":self.changes});
+        hex::encode(Sha256::digest(body.to_string().as_bytes()))
+    }
+}
+
 struct Item {
     target: Target,
     id: Option<Uuid>,
 }
 
-fn validate(request: &Request) -> JobResult<()> {
-    if request.targets.is_empty() || request.targets.len() > 100 {
+impl Item {
+    fn explicit(target: &Target) -> Self {
+        let id = match target {
+            Target::Cache { .. } => None,
+            Target::Logs { server_id, .. }
+            | Target::Trash { server_id }
+            | Target::Removed { server_id, .. } => server_id.parse().ok(),
+        };
+        Self {
+            target: target.clone(),
+            id,
+        }
+    }
+}
+
+/// `confirmed`: the old route, where a named removed server needs its typed
+/// name and `all` must not carry one. v1 plans carry no names.
+fn validate(targets: &[Target], confirmed: bool) -> JobResult<()> {
+    if targets.is_empty() || targets.len() > 100 {
         return Err(JobError::INVALID);
     }
     let mut seen = HashMap::<_, Vec<&str>>::new();
-    for target in &request.targets {
+    for target in targets {
         let (kind, selector) = match target {
             Target::Cache { cache } => (
                 "cache",
@@ -85,7 +219,14 @@ fn validate(request: &Request) -> JobResult<()> {
             Target::Removed {
                 server_id,
                 confirm_name,
-            } if (server_id == "all") == confirm_name.is_none() => ("removed", server_id.as_str()),
+            } if if confirmed {
+                (server_id == "all") == confirm_name.is_none()
+            } else {
+                confirm_name.is_none()
+            } =>
+            {
+                ("removed", server_id.as_str())
+            }
             _ => return Err(JobError::INVALID),
         };
         if kind != "cache"
@@ -106,9 +247,9 @@ fn validate(request: &Request) -> JobResult<()> {
     Ok(())
 }
 
-fn expand(request: &Request, active: &[Uuid], removed: &[Uuid]) -> Vec<Item> {
+fn expand(targets: &[Target], active: &[Uuid], removed: &[Uuid]) -> Vec<Item> {
     let mut items = Vec::new();
-    for target in &request.targets {
+    for target in targets {
         let (selector, candidates) = match target {
             Target::Cache { .. } => {
                 items.push(Item {
@@ -152,6 +293,215 @@ fn expand(request: &Request, active: &[Uuid], removed: &[Uuid]) -> Vec<Item> {
     items
 }
 
+/// What one cleanup pass reads in the Host write before it looks at targets.
+struct Facts {
+    active: Vec<Uuid>,
+    removed: HashMap<Uuid, Removed>,
+    backup_roots: JobResult<Vec<PathBuf>>,
+}
+
+impl Facts {
+    fn read(
+        c: &Connection,
+        servers: &Path,
+        root: &Path,
+        workers: &HashMap<Uuid, NetworkHost>,
+    ) -> crate::Result<JobResult<Self>> {
+        let mut stmt =
+            c.prepare("SELECT server_id,state FROM machine_servers ORDER BY server_id")?;
+        let registry = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let active: Vec<_> = registry
+            .iter()
+            .filter(|(_, state)| state != "deleted")
+            .filter_map(|(id, _)| id.parse().ok())
+            .collect();
+        let backup_roots = active_backups(servers, &active, workers);
+        let records = match removed::list(root) {
+            Ok(records) => records,
+            Err(error) => return Ok(Err(error)),
+        };
+        let mut removed = HashMap::new();
+        for record in records {
+            if !record.permanently
+                && registry
+                    .iter()
+                    .any(|(id, state)| *id == record.server_id.to_string() && state == "deleted")
+            {
+                removed.insert(record.server_id, record);
+            }
+        }
+        Ok(Ok(Self {
+            active,
+            removed,
+            backup_roots,
+        }))
+    }
+
+    fn removed_ids(&self) -> Vec<Uuid> {
+        let mut ids: Vec<_> = self.removed.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+}
+
+/// Where a pass runs and for whom.
+struct Pass<'a> {
+    host: &'a HostState,
+    servers: &'a Path,
+    java: Option<&'a Path>,
+    root: &'a Path,
+    account: Uuid,
+    workers: &'a HashMap<Uuid, NetworkHost>,
+}
+
+type Outcome = (Target, Result<u64, &'static str>);
+
+impl Pass<'_> {
+    /// Measure (`dry_run`) or clean each item. Logs count as old from
+    /// `cutoff_ms`; queuing a removed server's purge uses the current time.
+    fn clean(
+        &self,
+        c: &Connection,
+        facts: &Facts,
+        items: Vec<Item>,
+        cutoff_ms: i64,
+        dry_run: bool,
+    ) -> crate::Result<Vec<Outcome>> {
+        let (servers, root) = (self.servers, self.root);
+        let now = self.host.now_ms();
+        let mut outcomes = Vec::new();
+        for item in items {
+            let outcome = match (&item.target, item.id) {
+                (Target::Cache { cache }, _) => {
+                    let path = match cache {
+                        Cache::Java => self.java.map(Path::to_path_buf),
+                        Cache::PackStaging => Some(servers.join(".create-uploads")),
+                        Cache::Temp => Some(servers.join(".staging")),
+                        Cache::Catalogue | Cache::SoftwareDownloads => None,
+                    };
+                    Err(
+                        if path.is_some_and(|p| std::fs::symlink_metadata(p).is_ok()) {
+                            "in_use"
+                        } else {
+                            "not_found"
+                        },
+                    )
+                }
+                (Target::Removed { .. }, Some(id)) if facts.removed.contains_key(&id) => {
+                    let record = &facts.removed[&id];
+                    if lifecycle::purge_state(c, id)?.is_some() || host_job_busy(c, id)? {
+                        Err("busy")
+                    } else {
+                        let path = record.path(root);
+                        let repository = if facts
+                            .backup_roots
+                            .as_ref()
+                            .is_ok_and(|paths| !overlaps_any(&path, paths))
+                        {
+                            lifecycle::local_repository(&path, &servers.join(id.to_string()))
+                        } else {
+                            Err(JobError::UNAVAILABLE)
+                        };
+                        let bytes = repository.and_then(|repo| {
+                            #[cfg(target_os = "linux")]
+                            lifecycle::refuse_nested_mounts(&path)?;
+                            let exclude: Vec<_> = repo.as_deref().into_iter().collect();
+                            super::storage::tree_bytes(&path, &exclude)
+                        });
+                        match bytes {
+                            Ok(bytes) => {
+                                if !dry_run {
+                                    let timestamp = super::sessions::timestamp(now);
+                                    lifecycle::insert_purge(c, record, &timestamp, true)?;
+                                    changed(
+                                        c,
+                                        false,
+                                        "server_purging",
+                                        &self.account.to_string(),
+                                        &id.to_string(),
+                                        now,
+                                    )?;
+                                }
+                                Ok(bytes)
+                            }
+                            Err(_) => Err("in_use"),
+                        }
+                    }
+                }
+                (Target::Logs { .. } | Target::Trash { .. }, Some(id))
+                    if facts.active.contains(&id) =>
+                {
+                    if host_job_busy(c, id)? {
+                        Err("busy")
+                    } else {
+                        let selection = match item.target {
+                            Target::Logs {
+                                older_than_days, ..
+                            } => {
+                                let ms = cutoff_ms
+                                    .saturating_sub(i64::from(older_than_days) * 86_400_000)
+                                    .max(0);
+                                CleanupFiles::Logs {
+                                    cutoff: UNIX_EPOCH + Duration::from_millis(ms as u64),
+                                }
+                            }
+                            _ => CleanupFiles::Trash,
+                        };
+                        self.workers
+                            .get(&id)
+                            .and_then(|worker| {
+                                clean_worker(
+                                    worker,
+                                    selection,
+                                    dry_run,
+                                    facts.backup_roots.as_deref().ok(),
+                                )
+                            })
+                            .ok_or("busy")
+                    }
+                }
+                _ => Err("not_found"),
+            };
+            outcomes.push((item.target, outcome));
+        }
+        Ok(outcomes)
+    }
+}
+
+/// v1 rows: `{target, bytes, skipped?}` with camelCase reasons, and the total.
+fn v1_rows(outcomes: Vec<Outcome>) -> (Vec<Value>, u64) {
+    let mut total = 0_u64;
+    let rows = outcomes
+        .into_iter()
+        .map(|(target, outcome)| {
+            let mut row = json!({"target":PlanTarget::from(&target),"bytes":outcome.unwrap_or(0)});
+            match outcome {
+                Ok(bytes) => total = total.saturating_add(bytes),
+                Err(reason) => {
+                    row["skipped"] = json!(match reason {
+                        "in_use" => "inUse",
+                        "not_found" => "notFound",
+                        other => other,
+                    })
+                }
+            }
+            row
+        })
+        .collect();
+    (rows, total)
+}
+
+fn removed_root(servers: &Path) -> JobResult<PathBuf> {
+    Ok(servers
+        .parent()
+        .ok_or(JobError::UNAVAILABLE)?
+        .join("removed"))
+}
+
 /// The host writer serializes removed-server lifecycle transitions and import
 /// admission. The worker callback must only touch the separate server database.
 #[allow(clippy::too_many_arguments)]
@@ -165,12 +515,17 @@ pub fn run(
     auth_generation: u64,
     workers: &HashMap<Uuid, NetworkHost>,
 ) -> JobResult<Value> {
-    validate(request)?;
+    validate(&request.targets, true)?;
     let input = serde_json::to_string(request).map_err(|_| JobError::INVALID)?;
-    let root = servers
-        .parent()
-        .ok_or(JobError::UNAVAILABLE)?
-        .join("removed");
+    let root = removed_root(servers)?;
+    let pass = Pass {
+        host,
+        servers,
+        java,
+        root: &root,
+        account,
+        workers,
+    };
     host.write(|c| {
         require_owner(c, Actor::Account(account))?;
         if super::state::snapshot_in(c)?.auth_generation != auth_generation {
@@ -199,36 +554,11 @@ pub fn run(
                 });
             }
         }
-        let mut stmt =
-            c.prepare("SELECT server_id,state FROM machine_servers ORDER BY server_id")?;
-        let registry = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let active: Vec<_> = registry
-            .iter()
-            .filter(|(_, state)| state != "deleted")
-            .filter_map(|(id, _)| id.parse().ok())
-            .collect();
-        let backup_roots = active_backups(servers, &active, workers);
-        let records = match removed::list(&root) {
-            Ok(records) => records,
+        let facts = match Facts::read(c, servers, &root, workers)? {
+            Ok(facts) => facts,
             Err(error) => return Ok(Err(error)),
         };
-        let mut removed = HashMap::new();
-        for record in records {
-            if !record.permanently
-                && registry
-                    .iter()
-                    .any(|(id, state)| *id == record.server_id.to_string() && state == "deleted")
-            {
-                removed.insert(record.server_id, record);
-            }
-        }
-        let mut removed_ids: Vec<_> = removed.keys().copied().collect();
-        removed_ids.sort_unstable();
-        let items = expand(request, &active, &removed_ids);
+        let items = expand(&request.targets, &facts.active, &facts.removed_ids());
         // Validate typed names before any cleanup effects.
         for item in &items {
             if let Target::Removed {
@@ -237,7 +567,7 @@ pub fn run(
             } = &item.target
                 && item
                     .id
-                    .and_then(|id| removed.get(&id))
+                    .and_then(|id| facts.removed.get(&id))
                     .is_some_and(|record| record.display_name(&root) != *name)
             {
                 return Ok(Err(JobError("confirm_name_mismatch")));
@@ -246,96 +576,8 @@ pub fn run(
         let now = host.now_ms();
         let mut results = Vec::new();
         let mut total = 0_u64;
-        for item in items {
-            let outcome = match (&item.target, item.id) {
-                (Target::Cache { cache }, _) => {
-                    let path = match cache {
-                        Cache::Java => java.map(Path::to_path_buf),
-                        Cache::PackStaging => Some(servers.join(".create-uploads")),
-                        Cache::Temp => Some(servers.join(".staging")),
-                        Cache::Catalogue | Cache::SoftwareDownloads => None,
-                    };
-                    Err(
-                        if path.is_some_and(|p| std::fs::symlink_metadata(p).is_ok()) {
-                            "in_use"
-                        } else {
-                            "not_found"
-                        },
-                    )
-                }
-                (Target::Removed { .. }, Some(id)) if removed.contains_key(&id) => {
-                    let record = &removed[&id];
-                    if lifecycle::purge_state(c, id)?.is_some() || host_job_busy(c, id)? {
-                        Err("busy")
-                    } else {
-                        let path = record.path(&root);
-                        let repository = if backup_roots
-                            .as_ref()
-                            .is_ok_and(|paths| !overlaps_any(&path, paths))
-                        {
-                            lifecycle::local_repository(&path, &servers.join(id.to_string()))
-                        } else {
-                            Err(JobError::UNAVAILABLE)
-                        };
-                        let bytes = repository.and_then(|repo| {
-                            #[cfg(target_os = "linux")]
-                            lifecycle::refuse_nested_mounts(&path)?;
-                            let exclude: Vec<_> = repo.as_deref().into_iter().collect();
-                            super::storage::tree_bytes(&path, &exclude)
-                        });
-                        match bytes {
-                            Ok(bytes) => {
-                                if !request.dry_run {
-                                    let timestamp = super::sessions::timestamp(now);
-                                    lifecycle::insert_purge(c, record, &timestamp, true)?;
-                                    changed(
-                                        c,
-                                        false,
-                                        "server_purging",
-                                        &account.to_string(),
-                                        &id.to_string(),
-                                        now,
-                                    )?;
-                                }
-                                Ok(bytes)
-                            }
-                            Err(_) => Err("in_use"),
-                        }
-                    }
-                }
-                (Target::Logs { .. } | Target::Trash { .. }, Some(id)) if active.contains(&id) => {
-                    if host_job_busy(c, id)? {
-                        Err("busy")
-                    } else {
-                        let selection = match item.target {
-                            Target::Logs {
-                                older_than_days, ..
-                            } => {
-                                let ms = now
-                                    .saturating_sub(i64::from(older_than_days) * 86_400_000)
-                                    .max(0);
-                                CleanupFiles::Logs {
-                                    cutoff: UNIX_EPOCH + Duration::from_millis(ms as u64),
-                                }
-                            }
-                            _ => CleanupFiles::Trash,
-                        };
-                        workers
-                            .get(&id)
-                            .and_then(|worker| {
-                                clean_worker(
-                                    worker,
-                                    selection,
-                                    request.dry_run,
-                                    backup_roots.as_deref().ok(),
-                                )
-                            })
-                            .ok_or("busy")
-                    }
-                }
-                _ => Err("not_found"),
-            };
-            let mut row = json!({"target":item.target,"bytes":outcome.unwrap_or(0)});
+        for (target, outcome) in pass.clean(c, &facts, items, now, request.dry_run)? {
+            let mut row = json!({"target":target,"bytes":outcome.unwrap_or(0)});
             match outcome {
                 Ok(bytes) => total = total.saturating_add(bytes),
                 Err(reason) => row["skipped"] = json!(reason),
@@ -355,6 +597,88 @@ pub fn run(
             )?;
         }
         Ok(Ok(reply))
+    })?
+}
+
+/// Measure what a cleanup would free, without changing anything. `all`
+/// selectors are resolved now, so the plan names each server it touches.
+pub fn plan(
+    host: &HostState,
+    servers: &Path,
+    java: Option<&Path>,
+    account: Uuid,
+    request: &PlanRequest,
+    workers: &HashMap<Uuid, NetworkHost>,
+) -> JobResult<Plan> {
+    let targets: Vec<Target> = request.targets.iter().map(Target::from).collect();
+    validate(&targets, false)?;
+    let root = removed_root(servers)?;
+    let pass = Pass {
+        host,
+        servers,
+        java,
+        root: &root,
+        account,
+        workers,
+    };
+    host.write(|c| {
+        require_owner(c, Actor::Account(account))?;
+        lifecycle::schema(c)?;
+        let facts = match Facts::read(c, servers, &root, workers)? {
+            Ok(facts) => facts,
+            Err(error) => return Ok(Err(error)),
+        };
+        let items = expand(&targets, &facts.active, &facts.removed_ids());
+        let targets: Vec<Target> = items.iter().map(|item| item.target.clone()).collect();
+        let cutoff_ms = host.now_ms();
+        let (changes, bytes) = v1_rows(pass.clean(c, &facts, items, cutoff_ms, true)?);
+        Ok(Ok(Plan {
+            targets,
+            cutoff_ms,
+            changes,
+            bytes,
+        }))
+    })?
+}
+
+/// Run a reviewed plan. In one Host write it measures the plan's targets
+/// again and refuses with `plan_stale` unless the changes are the reviewed
+/// ones; then it cleans exactly those targets.
+pub fn apply(
+    host: &HostState,
+    servers: &Path,
+    java: Option<&Path>,
+    account: Uuid,
+    plan: &Plan,
+    auth_generation: u64,
+    workers: &HashMap<Uuid, NetworkHost>,
+) -> JobResult<Value> {
+    let root = removed_root(servers)?;
+    let pass = Pass {
+        host,
+        servers,
+        java,
+        root: &root,
+        account,
+        workers,
+    };
+    host.write(|c| {
+        require_owner(c, Actor::Account(account))?;
+        if super::state::snapshot_in(c)?.auth_generation != auth_generation {
+            return Ok(Err(JobError::FORBIDDEN));
+        }
+        lifecycle::schema(c)?;
+        let facts = match Facts::read(c, servers, &root, workers)? {
+            Ok(facts) => facts,
+            Err(error) => return Ok(Err(error)),
+        };
+        let items = || plan.targets.iter().map(Item::explicit).collect::<Vec<_>>();
+        let (now, _) = v1_rows(pass.clean(c, &facts, items(), plan.cutoff_ms, true)?);
+        if now != plan.changes {
+            return Ok(Err(JobError("plan_stale")));
+        }
+        let (changes, bytes) = v1_rows(pass.clean(c, &facts, items(), plan.cutoff_ms, false)?);
+        Ok(Ok(json!({"changes":changes,"bytes":bytes})))
     })?
 }
 

@@ -176,7 +176,7 @@ fn mutation_failure(value: MutationError, precondition: bool) -> Reply {
         _ => error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
 }
-fn backup_failure(value: BackupError) -> Reply {
+pub(super) fn backup_failure(value: BackupError) -> Reply {
     let status = match value {
         BackupError::Disabled
         | BackupError::UnknownProfile
@@ -184,10 +184,14 @@ fn backup_failure(value: BackupError) -> Reply {
         | BackupError::UnknownSnapshot => StatusCode::NOT_FOUND,
         BackupError::Forbidden => StatusCode::FORBIDDEN,
         BackupError::Invalid => StatusCode::BAD_REQUEST,
+        BackupError::PointConflict => StatusCode::PRECONDITION_FAILED,
         BackupError::Busy
         | BackupError::IdempotencyConflict
         | BackupError::ConfirmationInvalid
-        | BackupError::PolicyConflict => StatusCode::CONFLICT,
+        | BackupError::PolicyConflict
+        | BackupError::GameRunning
+        | BackupError::Kept
+        | BackupError::RecoveryPinned => StatusCode::CONFLICT,
         BackupError::Unavailable | BackupError::State => StatusCode::SERVICE_UNAVAILABLE,
     };
     error(status, value.code())
@@ -411,10 +415,10 @@ fn backup_page(query: Option<&str>) -> Option<(Option<(i64, String)>, usize)> {
     }
     (1..=200).contains(&limit).then_some((before, limit))
 }
-fn restore_path(value: &str) -> bool {
+pub(super) fn restore_path(value: &str) -> bool {
     engine::literal_path(value) && vesta_control::files::RelativePath::parse(value).is_ok()
 }
-fn profile(value: &str) -> bool {
+pub(super) fn profile(value: &str) -> bool {
     (1..=32).contains(&value.len())
         && !value.starts_with('-')
         && value
@@ -442,7 +446,7 @@ fn step(value: &RunStep) -> Value {
 fn notification(value: &Notification) -> Value {
     json!({"id":value.id,"cursor":value.cursor,"created_at_ms":value.created_at,"severity":value.severity,"title":value.title,"body":value.body,"source":value.source,"read":value.read,"acknowledged":value.acknowledged})
 }
-fn safe_backup_code(value: &str) -> &'static str {
+pub(super) fn safe_backup_code(value: &str) -> &'static str {
     match value {
         "backup_engine_unavailable" => "backup_engine_unavailable",
         "backup_engine_failed" => "backup_engine_failed",
@@ -537,7 +541,7 @@ fn in_place_facts(raw: &serde_json::Map<String, Value>) -> serde_json::Map<Strin
     }
     facts
 }
-fn backup_job(host: &NetworkHost, token: &str, value: &Job) -> Value {
+pub(super) fn backup_job(host: &NetworkHost, token: &str, value: &Job) -> Value {
     let mut result = backup_job_metadata(value);
     let Some(raw) = value.result.as_ref().and_then(Value::as_object) else {
         result["result"] = Value::Null;
@@ -1158,7 +1162,7 @@ fn get_backups(host: &NetworkHost, token: &str, route: Route<'_>, query: Option<
     }
 }
 /// Usage against budgets. `backups_stopped` carries only fixed limit codes.
-fn storage_json(status: &vesta_control::backups::StorageStatus) -> serde_json::Value {
+pub(super) fn storage_json(status: &vesta_control::backups::StorageStatus) -> serde_json::Value {
     use vesta_control::backups::{
         COLLECTION_SIZE_LIMIT, DISK_SPACE_LOW, SNAPSHOT_LIMIT, SNAPSHOT_SIZE_LIMIT, STORAGE_LIMIT,
     };
@@ -1235,8 +1239,9 @@ fn submit_backup(
     }
     let kind_name = match &kind {
         JobKind::Backup => "backup",
-        JobKind::Verify => "verify",
+        JobKind::Verify | JobKind::VerifySnapshot { .. } => "verify",
         JobKind::Restore { .. } => "restore",
+        JobKind::RestoreInPlace { .. } => "restore_in_place",
     };
     match backups.submit(subject, &profile_name, kind, Some(&key)) {
         Ok(id) => envelope(
@@ -1257,7 +1262,7 @@ struct ExportRequest {
 
 /// Owner-only download of the credential-free control data: plain JSON, or the
 /// encrypted format when a passphrase is given.
-fn recovery_export(host: &NetworkHost, subject: &Subject, bytes: &[u8]) -> Reply {
+pub(super) fn recovery_export(host: &NetworkHost, subject: &Subject, bytes: &[u8]) -> Reply {
     use vesta_control::recovery_export::{RecoveryExportError, export_for};
     let Some(request) = decode::<ExportRequest>(bytes) else {
         return invalid();
@@ -1619,6 +1624,7 @@ mod tests {
             created_at: 1,
             started_at: None,
             finished_at: None,
+            target_snapshot: None,
         };
         assert_eq!(backup_job_metadata(&job)["state"], "awaiting_confirmation");
         assert_eq!(backup_job_metadata(&job)["kind"], "restore_in_place");

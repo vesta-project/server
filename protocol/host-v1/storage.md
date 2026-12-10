@@ -46,7 +46,8 @@ local backup repository, and private trash.
 ## Cleanup
 
 The `storage-cleanup` capability enables owner-only POST
-`/v1/host/storage/cleanup`. Send `{targets,dryRun}` with 1 to 100 targets:
+`/v1/host/storage/cleanup` (retired: it now answers `410 legacy_endpoint_removed`; use the
+storage plans in `protocol/api/README.md`). Send `{targets,dryRun}` with 1 to 100 targets:
 
 - `{kind:"cache",cache:"java"|"software_downloads"|"catalogue"|"pack_staging"|"temp"}`
 - `{kind:"logs",serverId,olderThanDays}` with an integer age in days, starting at zero

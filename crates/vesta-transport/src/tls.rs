@@ -1,6 +1,7 @@
 //! Bounded, explicit TLS reloads. A single snapshot owns config and discovery identity.
 //!
-//! `vesta-agent serve` calls `Transport::reload_tls` every five seconds, serially.
+//! `vesta-agent host` calls `Transport::reload_tls` every five seconds, serially.
+//! (`vesta-agent serve` is retired; use the Host.)
 //! Each poll reads both configured PEM paths with the existing protected reader
 //! (256 KiB per file, rejecting symlinks/reparse points), then observes mtime,
 //! size and SHA-256. Content is hashed even when metadata is unchanged. Invalid

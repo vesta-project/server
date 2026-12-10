@@ -1,10 +1,10 @@
 # Vesta host setup
 
-`vesta-setup` installs the signed Vesta host bundle and starts a loopback TLS pending host. Backend onboarding authenticates the current Minecraft account, claims only this installation?s first server, and prepares either a new server installation or a copy of an OS-selected exported server. Launcher onboarding UI remains future work. Java/source/entrypoint selection and installation updates stay OS-local; first-server Owner access does not grant machine administration. No onboarding action starts Minecraft or accepts its EULA.
+`vesta-setup` installs the signed Vesta host bundle and starts the machine Host (`vesta-agent host`) on a loopback TLS endpoint. First-run is Host claim, then Host create: the launcher claims the Host with a short-lived setup code and a verified Minecraft account (`/v1/host/discovery`, `/v1/host/claim`), and the owner then creates or imports servers with `POST /v1/servers`. Launcher onboarding UI remains future work. Installation updates stay OS-local; the claimed owner is the Host owner. No setup or onboarding action starts Minecraft or accepts its EULA.
 
 The setup CLI targets Windows x86-64, Linux x86-64, and Linux ARM64. Automatic setup-host startup is available on Windows when PowerShell and Task Scheduler are available, and on Linux when the current user's systemd session is available. This setup-host option is distinct from each managed server agent's boot policy. macOS and other targets are unsupported. Windows and isolated Ubuntu 24.04 installation tests are recorded; Linux ARM64 remains untested. There is no live Minecraft launch in this setup path.
 
-Focused verification covers a real pending TLS host, resume/recovery, manual stop/restart, signature and artifact rejection, strict headless input, Windows junction rejection, port rechecks, platform path handling, external-result validation, terminal frame bounds, and 40 captured production-renderer states. Windows interactive uninstall paths have also been exercised through a PTY. Clean Ubuntu terminal testing found an invalid quoted systemd WorkingDirectory, now covered by an explicit systemd parser regression test. Automatic registrations are tested only in the disposable Ubuntu environment, not on the development host. See the dated clean-install reports for actual outcomes and remaining coverage.
+Focused verification covers a real Host on a pinned TLS identity, resume/recovery, manual stop/restart, signature and artifact rejection, strict headless input, Windows junction rejection, port rechecks, platform path handling, external-result validation, terminal frame bounds, and 40 captured production-renderer states. Windows interactive uninstall paths have also been exercised through a PTY. Clean Ubuntu terminal testing found an invalid quoted systemd WorkingDirectory, now covered by an explicit systemd parser regression test. Automatic registrations are tested only in the disposable Ubuntu environment, not on the development host. See the dated clean-install reports for actual outcomes and remaining coverage.
 
 ## Install interactively
 
@@ -57,9 +57,9 @@ An external check is separate from the required local TLS readiness check. Confi
 
 Headless answers can include `"external_probe": {"url": "https://probe.example.org/v1/check", "consent": true}`. The URL must be clean HTTPS without credentials, query parameters, or fragments. Explicit consent is required. Probe checks are bounded to eight seconds and reject redirects, oversized or malformed replies, and mismatched request nonces, installation IDs, ports, or TLS fingerprints.
 
-External results are `reachable`, `unreachable`, `unavailable`, or `not_checked`; none prevents a locally ready installation from completing. Local readiness proves that the TLS listener is running on this computer, not that a firewall or router permits internet access. The pending host remains loopback-only, so direct public access is expected to be unreachable unless an explicitly configured forwarding path reaches it. Setup does not silently change firewall rules, NAT mappings, or listener exposure.
+External results are `reachable`, `unreachable`, `unavailable`, or `not_checked`; none prevents a locally ready installation from completing. Local readiness proves that the TLS listener is running on this computer, not that a firewall or router permits internet access. The first-run Host is configured loopback-only (`local-only = true`), so direct public access is expected to be unreachable unless an explicitly configured forwarding path reaches it. Setup does not silently change firewall rules, NAT mappings, or listener exposure.
 
-The stateless service and its deployment contract are documented in [scripts/reachability-probe](../../scripts/reachability-probe/README.md). Deploy it on a separate public network; there is no published Vesta probe URL in this repository. It probes only its request's TCP source address, verifies the pinned pending-host identity, and accepts no arbitrary target address. A reverse proxy that replaces the source with a private address is unsupported.
+The stateless service and its deployment contract are documented in [scripts/reachability-probe](../../scripts/reachability-probe/README.md). Deploy it on a separate public network; there is no published Vesta probe URL in this repository. It probes only its request's TCP source address, verifies the pinned Host identity, and accepts no arbitrary target address. A reverse proxy that replaces the source with a private address is unsupported.
 
 ## Host lifecycle commands
 
@@ -69,66 +69,40 @@ All lifecycle commands take the installed host root. Quote paths that contain sp
 vesta-setup status --root <host-root>
 vesta-setup host --root <host-root>
 vesta-setup stop --root <host-root>
-vesta-setup activate --root <host-root>
+vesta-setup activate --root <host-root>      # retired; always refuses
 ```
 
-`status` prints JSON with `phase`, `installation_id`, `pending_host_ready`, and the last `external_access` result. The readiness value checks the pending local setup endpoint; it is not a Minecraft or management readiness signal. The external result is a setup-time snapshot, not continuous monitoring.
+`status` prints JSON with `phase`, `installation_id`, `host_ready` (and `pending_host_ready`, kept as an alias for existing consumers), and the last `external_access` result. Readiness is a pinned-TLS `GET /v1/host/discovery` that must report this installation's certificate fingerprint, `protocol` `host-v1` and a `hostId`; it is not a Minecraft or per-server readiness signal. The external result is a setup-time snapshot, not continuous monitoring.
 
-`host` runs the host process in the foreground. Before activation it serves the pending account authentication and first-server endpoints below. After activation it starts the installed `vesta-agent` with the host configuration. The normal installer launches this process in the background so setup can verify the endpoint before it exits.
+`host` runs the machine Host in the foreground: it holds the host lock, publishes `<host-root>/host.toml` if absent (never overwriting an existing or operator-edited file) and runs `vesta-agent host <host-root>/host.toml` as its single supervised child. It never starts a per-server `serve` listener or pending setup transport, whatever the receipt phase. The normal installer launches this process in the background so setup can verify the endpoint before it exits.
 
-`stop` writes a local stop request. A running pending host notices it shortly and exits cleanly. This does not uninstall Vesta or remove the automatic startup registration. `stop` is not the stop command for an activated agent; use the agent's lifecycle controls once onboarding has activated it. To run the pending host again, launch `vesta-setup host --root <host-root>` or rerun setup with its original options.
+`stop` writes a local stop request. The running host process notices it shortly, interrupts the Host child and exits cleanly. This does not uninstall Vesta or remove the automatic startup registration. To run the Host again, launch `vesta-setup host --root <host-root>` or rerun setup with its original options.
 
-The normal first-server backend flow publishes protected launch/configuration/consumer documents and the completed job before changing the receipt to activated. The pending host drains, closes its state and hands off to the actual managed agent. The older OS-local `activate` command validates an already-provided configuration; it does not replace this account-bound provisioning flow.
+The generated `host.toml` uses the installation's existing `private/certificate.pem` and `private/key.pem`, state under `private/host-state`, `servers = 'servers'`, `java-cache = 'java'`, the installed port, `bind = '127.0.0.1'` and `local-only = true`. A copied export chosen in the wizard is added as `import-roots`. To expose the Host on the LAN, edit `bind`/`local-only` and add `discovery-interfaces` (see `protocol/host-v1/LAUNCHER_GUIDE.md`), then restart. Setup never regenerates the file.
 
-## Pending account and first-server flow
+## Host claim and server create
 
-The TLS leaf fingerprint and installation ID in `private/handoff.json` must match the actual endpoint before authentication. The descriptor is public identity, never an invitation or session credential. Pending listeners remain IPv4 loopback-only; no firewall/NAT change or public listener is implied.
-
-The local administrator explicitly selects Java (and, for adoption, one entrypoint):
-
-```text
-vesta-setup configure-server --root <host-root> --java <absolute-java>
-vesta-setup configure-server --root <host-root> --java <absolute-java> --adoption-jar server.jar --copied-export
-vesta-setup configure-server --root <host-root> --java <absolute-java> --adoption-argfile libraries/forge/args.txt --copied-export
-vesta-setup setup-code --root <host-root>
-```
-
-For adoption, `existing_server` must point to a separately created export COPY, and `--copied-export` attests that provenance. Exactly one relative JAR or Java argfile may be selected locally; arbitrary scripts and remote executable/path selection are unsupported. The selected source is opened read-only, snapshotted and hashed, rechecked at copy/publication, and never moved, modified or deleted. The target is the stable `servers/first/game` root; interrupted identical effects may be reconciled, foreign effects refuse. Source version/entrypoint choices are operator responsibility.
-
-Restart the pending host after local configuration. `setup-code` explicitly outputs a short-lived invitation only to the invoking local terminal. Do not include it in logs/reports. It can authorize only the first-server claim by a verified account, not a machine-wide anonymous Owner. Normal account verification and signed device challenge/session contracts are shared with the managed service.
+The TLS leaf fingerprint and installation ID in `private/handoff.json` (`status` `awaiting_host_claim`, `app_uri` `vesta://host?...`) must match the actual endpoint before the launcher sends any account step. The descriptor is public identity, never a setup code or session credential. The endpoint is the Host's: it speaks the Host protocol in `protocol/host-v1/LAUNCHER_GUIDE.md`, and the earlier per-server pending routes (`/api/v3/setup*`, `/api/v3/status`, `/api/v3/manage/*`) no longer exist on it. Their replacements:
 
 | Method/route | Contract |
 | --- | --- |
-| GET /api/v3/setup | Public readiness: API/installation/server IDs, awaiting onboarding, management unavailable, whether provisioning is configured. No credential. |
-| POST /api/v3/manage/minecraft/challenge and /complete | Existing Minecraft account verification/enrollment, with invitation where required. The corresponding /api/v3/auth aliases share the handler. |
-| POST /api/v3/manage/session/challenge and /session | Existing signed device session; a session must remain linked to the current account. |
-| POST /api/v3/setup/claim | Current account-bound Owner; EMPTY body. Idempotent same first owner, rejects other accounts and lesser roles. |
-| GET /api/v3/setup/status | Authenticated first-server claim status. |
-| POST /api/v3/setup/plan | Authenticated claimed Owner; accepts software/version selection or adopt_copy, never host paths. Returns202 job. |
-| POST /api/v3/setup/apply | Reviewed job/confirmation, idempotency_key, explicit warning/legacy-checksum acknowledgements. Returns202 same job for identical retry. |
-| GET /api/v3/setup/jobs/<uuid> | Current claimed Owner; bounded persisted job state, phase, safe error and review. |
+| GET /v1/host/discovery | Public: `hostId`, `protocol`, TLS `fingerprint` and `claimState` (`unclaimed`/`claimed`). A hint; the pinned TLS identity is the authority. No credential. |
+| POST /v1/host/pake/start and /pake/finish | Setup-code PAKE bound to this TLS connection and the pinned fingerprint. Replaces the pending invitation. |
+| POST /v1/host/accounts/challenge and /accounts/complete | Minecraft account proof under the PAKE token (replaces `/api/v3/manage/minecraft/*`). |
+| POST /v1/host/claim | Claims the Host once: the first verified account becomes primary owner and enrolls the device key. Lost-reply retries are idempotent; a second claim is refused. Replaces `POST /api/v3/setup/claim`. |
+| POST /v1/host/sessions/challenge and /sessions | Signed device session on later launches (replaces `/api/v3/manage/session*`). |
+| POST /v1/servers | Authenticated owner plans a server (`new`, `modpack`, `upload`, `restore` or `import` of a folder under an import root) and receives a `planning` operation (202); never host paths other than an import-root folder. Replaces `POST /api/v3/setup/plan`. |
+| GET /v1/host/operations/<id> | Bounded persisted job state, phase, safe error and `review`. Replaces `GET /api/v3/setup/jobs/<uuid>`. |
+| POST /v1/host/operations/<id>/apply | `Idempotency-Key`, `If-Match` review digest, warning acknowledgements and the owner's own `eulaAccepted`. Replaces `POST /api/v3/setup/apply`. |
 
-Install selection example:
+Jobs progress through planning -> review -> applying -> ready/online, or failed/blocked/interrupted. Apply refuses without `eulaAccepted: true` from the owner; setup and the installer never send it, and new servers keep `eula=false` until the owner accepts. Copied EULA/config/world/disabled files keep their exact bytes. Revocation refuses subsequent effects, and sessions do not survive a Host restart.
 
-```json
-{"kind":"install","name":"First server","software":"vanilla","version":"1.21.1","build":null,"loader_version":null,"experimental":false}
-```
+The Host chooses and downloads its own Java (`java-cache`), so there is no OS-local Java selection. `vesta-setup configure-server` is retired; create and import go through the Host. `vesta-setup setup-code --root <host-root>` asks the running Host, over its protected local channel, for a fresh claim code and prints it only to the invoking terminal (`vesta-agent setup-code`). Do not include it in logs/reports. It authorizes only the Host claim by a verified account, not an anonymous owner.
 
-Copy selection example:
-
-```json
-{"kind":"adopt_copy","name":"Copied server","minecraft_version":"1.21.1"}
-```
-
-Jobs progress through planning -> review -> applying -> ready -> complete, or failed/interrupted. Prepare after a service restart requires a new review; no serialized installer plan is accepted as execution authority. Current account/rank/device/claim binding is rechecked at execution boundaries. Revocation refuses subsequent effects. Unknown routes, bodies on GET/claim and unknown request fields refuse. There are no pending game, update or isolation management routes.
-
-At the managed-agent handoff the pending routes retire, connections can close and in-memory sessions require a fresh signed challenge/session. Clients must verify the normal GET /api/v3/status on the SAME pinned TLS/server identity and reauthenticate; a 404 or disconnect alone never proves completion. The protected completed provisioning record remains in the canonical state database. Launcher UI/adapters must implement this handoff explicitly.
-
-The installer?s real download/verification/runtime selection and managed launch implementation is reused. Initial new servers get `eula=false`; copied EULA/config/world/disabled files keep their exact bytes. Activation here starts Vesta?s agent only, not Minecraft. Publication is absent-only or identical so a foreign host configuration is never overwritten.
-
+The Host is a machine-level service, not a per-server agent, so there is no first-server handoff and no `activated` receipt phase for new installations: the launcher stays on the same pinned TLS identity and `hostId` across restarts, signing in again after each restart. Signed-update activation for Host installations is the Host trial path (`vesta-agent host` under the update trial environment), not the first-server consumer that older installations registered; setup's own `run_registered` no longer starts a first-server agent.
 ## Startup behavior
 
-Both startup choices start the pending host once as setup finishes so the installer can verify it. `manual` means setup does not register automatic startup; it does not mean the host remains stopped after installation. The manually started host lasts for its current process/session and can be stopped with the command above.
+Both startup choices start the Host once as setup finishes so the installer can verify it. `manual` means setup does not register automatic startup; it does not mean the host remains stopped after installation. The manually started host lasts for its current process/session and can be stopped with the command above.
 
 `automatic` registers a current-user logon start: a limited, interactive Windows Scheduled Task or a current-user systemd service. It starts at user sign-in/session startup, not at machine boot, and does not create a privileged machine service. This behavior depends on the user's platform session facilities being available.
 

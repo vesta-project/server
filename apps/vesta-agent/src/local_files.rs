@@ -86,6 +86,13 @@ pub(crate) fn lock_for_uninstall(path: &Path) -> Result<File> {
         .map_err(|_| "local_server_busy_or_running")?;
     Ok(file)
 }
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "used by per-server local control IPC retained for manage clients"
+    )
+)]
 pub fn eula_accepted(game: &Path) -> bool {
     let Ok(bytes) = read(&game.join("eula.txt"), 8192) else {
         return false;

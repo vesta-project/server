@@ -3679,6 +3679,7 @@ dependencies = [
  "url",
  "uuid",
  "vesta-control",
+ "vesta-host-client",
  "vesta-state",
  "vesta-transport",
  "vesta-update",

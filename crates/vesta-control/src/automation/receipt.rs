@@ -41,6 +41,16 @@ pub enum Mutation {
         expected_revision: i64,
         enabled: bool,
     },
+    /// API v1's `PATCH automations/{id}`: the named members change in one
+    /// transaction, against one revision.
+    Patch {
+        id: String,
+        expected_revision: i64,
+        name: Option<String>,
+        execution_principal: Option<String>,
+        definition: Option<WorkflowDefinition>,
+        enabled: Option<bool>,
+    },
     Delete {
         id: String,
         expected_revision: i64,
@@ -195,10 +205,42 @@ impl Mutation {
             {
                 return Err(invalid());
             }
+            Self::Patch {
+                name,
+                execution_principal,
+                definition,
+                enabled,
+                ..
+            } => {
+                if name.is_none()
+                    && execution_principal.is_none()
+                    && definition.is_none()
+                    && enabled.is_none()
+                {
+                    return Err(invalid());
+                }
+                if name
+                    .as_deref()
+                    .is_some_and(|n| !bounded_text(n, 128, false))
+                {
+                    return Err(invalid());
+                }
+                if let Some(principal) = execution_principal {
+                    PrincipalId::parse(principal)?;
+                }
+                if let Some(definition) = definition {
+                    definition.validate()?;
+                }
+            }
             _ => {}
         }
         match self {
             Self::Update {
+                id,
+                expected_revision,
+                ..
+            }
+            | Self::Patch {
                 id,
                 expected_revision,
                 ..
@@ -345,6 +387,18 @@ impl Automation {
                 }
                 targets.push(PrincipalId::parse(execution_principal)?);
             }
+            Mutation::Patch {
+                id,
+                execution_principal,
+                ..
+            } => {
+                if let Some(w) = replay_missing(self.load_workflow(c, id), replay)? {
+                    targets.push(w.execution_principal);
+                }
+                if let Some(principal) = execution_principal {
+                    targets.push(PrincipalId::parse(principal)?);
+                }
+            }
             Mutation::SetEnabled { id, .. }
             | Mutation::Delete { id, .. }
             | Mutation::RunManual { id } => {
@@ -416,6 +470,45 @@ impl Automation {
                 enabled,
             } => {
                 let w = self.set_enabled_in(c, subject, id, *expected_revision, *enabled)?;
+                MutationOutcome::Workflow {
+                    workflow_id: w.id,
+                    revision: w.revision,
+                }
+            }
+            Mutation::Patch {
+                id,
+                expected_revision,
+                name,
+                execution_principal,
+                definition,
+                enabled,
+            } => {
+                let mut revision = *expected_revision;
+                let mut workflow = None;
+                if name.is_some() || execution_principal.is_some() || definition.is_some() {
+                    // Unnamed members keep their values; the revision check
+                    // in `update_in` refuses an edit made since this read.
+                    let old = self.load_workflow(c, id)?;
+                    let principal = match execution_principal {
+                        Some(principal) => PrincipalId::parse(principal)?,
+                        None => old.execution_principal.clone(),
+                    };
+                    let w = self.update_in(
+                        c,
+                        subject,
+                        id,
+                        revision,
+                        name.as_deref().unwrap_or(&old.name),
+                        &principal,
+                        definition.as_ref().unwrap_or(&old.definition),
+                    )?;
+                    revision = w.revision;
+                    workflow = Some(w);
+                }
+                if let Some(enabled) = enabled {
+                    workflow = Some(self.set_enabled_in(c, subject, id, revision, *enabled)?);
+                }
+                let w = workflow.ok_or_else(invalid)?;
                 MutationOutcome::Workflow {
                     workflow_id: w.id,
                     revision: w.revision,

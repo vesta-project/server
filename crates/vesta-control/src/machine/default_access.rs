@@ -130,47 +130,91 @@ impl HostState {
         visibility: Visibility,
     ) -> Result<Value> {
         self.write(|c| {
-            let owner = authorize(c, actor, server)?;
-            expect_revision(c, revision)?;
-            let entry = server_in(c, server)?.ok_or_else(|| reject(Code::NotFound))?;
-            if entry.visibility != visibility && !owner {
-                return Err(reject(Code::Forbidden));
-            }
-            if visibility == Visibility::Public && default_role_id.is_none() {
-                return Err(reject(Code::InvalidRequest));
-            }
-            let role = if let Some(id) = default_role_id {
-                let id = ServerRole::parse(id)
-                    .map(|role| role.id().to_owned())
-                    .unwrap_or_else(|_| {
-                        Uuid::parse_str(id).map_or_else(|_| id.to_owned(), |uuid| uuid.to_string())
-                    });
-                if !eligible(&id, &role_definition(c, server, &id)?) {
-                    return Err(reject(Code::Forbidden));
-                }
-                Some(id)
-            } else {
-                None
-            };
-            let role_changed = configured_role(c, server)? != role;
-            let revision = if role_changed || entry.visibility != visibility {
-                c.execute(
-                    "UPDATE machine_servers SET default_role_id=?,visibility=? WHERE server_id=?",
-                    params![role, visibility.as_str(), server.to_string()],
-                )?;
-                changed(
-                    c,
-                    role_changed,
-                    "server_default_access",
-                    &actor.audit(),
-                    &server.to_string(),
-                    self.now_ms(),
-                )?
-                .revision
-            } else {
-                revision
-            };
+            let (owner, role, revision) = set_in(
+                c,
+                self.now_ms(),
+                actor,
+                server,
+                Some(revision),
+                default_role_id,
+                visibility,
+            )?;
             projection(c, server, role, visibility, owner, revision)
         })
     }
+}
+
+/// Whether this actor may read and edit default access, and as an owner.
+pub(super) fn access_in(c: &Connection, actor: Actor, server: Uuid) -> Result<Option<bool>> {
+    match authorize(c, actor, server) {
+        Ok(owner) => Ok(Some(owner)),
+        Err(crate::ControlError::Rejected {
+            code: Code::Forbidden,
+            ..
+        }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The configured default role and visibility.
+pub(super) fn current_in(c: &Connection, server: Uuid) -> Result<(Option<String>, Visibility)> {
+    let entry = server_in(c, server)?.ok_or_else(|| reject(Code::NotFound))?;
+    Ok((configured_role(c, server)?, entry.visibility))
+}
+
+/// One default access edit inside the caller's transaction. Checks the caller,
+/// then `revision` when given. Returns whether the caller is an owner, the
+/// stored role and the Host revision after the edit.
+pub(super) fn set_in(
+    c: &Connection,
+    now: i64,
+    actor: Actor,
+    server: Uuid,
+    revision: Option<u64>,
+    default_role_id: Option<&str>,
+    visibility: Visibility,
+) -> Result<(bool, Option<String>, u64)> {
+    let owner = authorize(c, actor, server)?;
+    if let Some(revision) = revision {
+        expect_revision(c, revision)?;
+    }
+    let entry = server_in(c, server)?.ok_or_else(|| reject(Code::NotFound))?;
+    if entry.visibility != visibility && !owner {
+        return Err(reject(Code::Forbidden));
+    }
+    if visibility == Visibility::Public && default_role_id.is_none() {
+        return Err(reject(Code::InvalidRequest));
+    }
+    let role = if let Some(id) = default_role_id {
+        let id = ServerRole::parse(id)
+            .map(|role| role.id().to_owned())
+            .unwrap_or_else(|_| {
+                Uuid::parse_str(id).map_or_else(|_| id.to_owned(), |uuid| uuid.to_string())
+            });
+        if !eligible(&id, &role_definition(c, server, &id)?) {
+            return Err(reject(Code::Forbidden));
+        }
+        Some(id)
+    } else {
+        None
+    };
+    let role_changed = configured_role(c, server)? != role;
+    let revision = if role_changed || entry.visibility != visibility {
+        c.execute(
+            "UPDATE machine_servers SET default_role_id=?,visibility=? WHERE server_id=?",
+            params![role, visibility.as_str(), server.to_string()],
+        )?;
+        changed(
+            c,
+            role_changed,
+            "server_default_access",
+            &actor.audit(),
+            &server.to_string(),
+            now,
+        )?
+        .revision
+    } else {
+        snapshot_in(c)?.revision
+    };
+    Ok((owner, role, revision))
 }

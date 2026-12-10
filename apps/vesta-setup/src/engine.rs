@@ -331,7 +331,7 @@ fn journal(root: &Path, receipt: &Receipt) -> Result<()> {
 pub fn handoff(receipt: &Receipt) -> Handoff {
     let endpoint = format!("https://127.0.0.1:{}", receipt.answers.port);
     let uri = format!(
-        "vesta://setup?endpoint={}&tls_sha256={}&installation_id={}",
+        "vesta://host?endpoint={}&tls_sha256={}&installation_id={}",
         url::form_urlencoded::byte_serialize(endpoint.as_bytes()).collect::<String>(),
         receipt.tls_sha256,
         receipt.installation_id
@@ -341,7 +341,9 @@ pub fn handoff(receipt: &Receipt) -> Handoff {
         installation_id: receipt.installation_id.clone(),
         endpoint,
         tls_sha256: receipt.tls_sha256.clone(),
-        status: "awaiting_app_onboarding".into(),
+        // The Host endpoint: claim with a setup code (`/v1/host/claim`), then create
+        // servers (`POST /v1/servers`). Discovery at `/v1/host/discovery` is a hint.
+        status: "awaiting_host_claim".into(),
         app_uri: uri,
     }
 }
@@ -491,6 +493,9 @@ pub fn prepare(
         "handoff.json",
         &serde_json::to_vec_pretty(&descriptor).map_err(|_| "setup_write_failed")?,
     )?;
+    // Absent-only machine Host configuration for `vesta-agent host`; an existing or
+    // operator-edited host.toml is never replaced.
+    crate::host::ensure_host_config(&answers.root, &receipt)?;
     let executable = answers.root.join("bin").join(if cfg!(windows) {
         "vesta-setup.exe"
     } else {
@@ -581,11 +586,32 @@ pub fn complete_view(receipt: &Receipt) -> View {
     } else {
         format!("'{}' create --help", cli.replace('\'', "'\\''"))
     };
+    let setup = paths::display(
+        &receipt
+            .answers
+            .root
+            .join("bin")
+            .join(format!("vesta-setup{}", std::env::consts::EXE_SUFFIX)),
+    );
+    let root = paths::display(&receipt.answers.root);
+    let setup_code_help = if cfg!(windows) {
+        format!(
+            "& '{}' setup-code --root '{}'",
+            setup.replace('\'', "''"),
+            root.replace('\'', "''")
+        )
+    } else {
+        format!(
+            "'{}' setup-code --root '{}'",
+            setup.replace('\'', "'\\''"),
+            root.replace('\'', "'\\''")
+        )
+    };
     View {
         step: 6,
         heading: "Vesta host installed".into(),
         description: vec![
-            "Create a server with the CLI. Launcher onboarding is not available in this build yet."
+            "Claim this host from the launcher with a setup code, then create a server. You can also create one with the CLI."
                 .into(),
         ],
         rows: vec![
@@ -594,8 +620,12 @@ pub fn complete_view(receipt: &Receipt) -> View {
                 value: receipt.external_status.label().into(),
             },
             Row::Detail {
-                label: "Setup endpoint".into(),
+                label: "Host endpoint".into(),
                 value: h.endpoint,
+            },
+            Row::Detail {
+                label: "Claim code".into(),
+                value: setup_code_help,
             },
             Row::Detail {
                 label: "Setup host startup".into(),

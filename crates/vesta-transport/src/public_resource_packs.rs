@@ -4,18 +4,7 @@ use crate::{ArtifactBody, Reply, ReplyBody, manage::error};
 use http::{Method, StatusCode};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
-use vesta_control::{host::NetworkHost, resource_packs::hosting};
-pub(crate) fn implemented(path: &str) -> bool {
-    path.starts_with("/resource-packs/")
-}
-pub(crate) fn dispatch(
-    host: &NetworkHost,
-    method: &Method,
-    path: &str,
-    downloads: Arc<Semaphore>,
-) -> Reply {
-    dispatch_handle(host.resource_packs(), method, path, downloads)
-}
+use vesta_control::resource_packs::hosting;
 pub(crate) fn dispatch_handle(
     handle: &hosting::Handle,
     method: &Method,

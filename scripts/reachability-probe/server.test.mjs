@@ -13,13 +13,14 @@ test('a real TLS connection proves the pinned certificate and installation ident
   const cert = await readFile(new URL('../../crates/vesta-transport/tests/fixtures/test-only-server.pem', import.meta.url));
   const key = await readFile(new URL('../../crates/vesta-transport/tests/fixtures/test-only-server-key.pem', import.meta.url));
   const pin = createHash('sha256').update(new X509Certificate(cert).raw).digest('hex');
+  const hostId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
   let requests = 0;
   const server = tls.createServer({ cert, key }, socket => {
     socket.on('error', () => {});
     socket.once('data', bytes => {
       requests++;
-      assert.ok(bytes.toString().startsWith('GET /api/v3/setup HTTP/1.1\r\n'));
-      const body = JSON.stringify({ installation_id: input.installation_id, status: 'awaiting_app_onboarding' });
+      assert.ok(bytes.toString().startsWith('GET /v1/host/discovery HTTP/1.1\r\n'));
+      const body = JSON.stringify({ protocol: 'host-v1', fingerprint: pin, contractId: 'vesta-api-v1', hostId });
       socket.end(`HTTP/1.1 200 OK\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
     });
   });
@@ -31,12 +32,14 @@ test('a real TLS connection proves the pinned certificate and installation ident
     assert.equal(options.port, input.port);
     return tls.connect({ ...options, host: '127.0.0.1', port: server.address().port });
   };
-  const expected = { ...input, peerAddress: '8.8.8.8', tls_sha256: pin };
+  const expected = { ...input, peerAddress: '8.8.8.8', tls_sha256: pin, installation_id: 'a'.repeat(32) };
   assert.equal(await productionCheck(expected, connect), true);
   assert.equal(requests, 1);
   assert.equal(await productionCheck({ ...expected, tls_sha256: '0'.repeat(64) }, connect), false);
   assert.equal(requests, 1, 'wrong pins must be rejected before the HTTP request');
+  // A different Host behind the same pin must fail.
   assert.equal(await productionCheck({ ...expected, installation_id: 'd'.repeat(32) }, connect), false);
+  assert.equal(requests, 2);
 });
 async function request({ peer = '8.8.8.10', body = input, check = async () => true, method = 'POST', url = '/v1/check', headers = {} } = {}) {
   const stream = new PassThrough();

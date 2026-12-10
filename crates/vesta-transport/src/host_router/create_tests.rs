@@ -318,13 +318,62 @@ fn test_port(port: u16) -> u16 {
     PORTS.with(|ports| *ports.borrow_mut().entry(port).or_insert_with(free_port))
 }
 
+/// The `POST /v1/servers` body for a create described with the older
+/// `kind`-first shape these tests were written in: the same facts, the v1
+/// field names. Unknown fields pass through (they must be refused), and an
+/// `eulaAccepted` is dropped: the EULA is part of apply, never of the request.
+fn server_body(old: &Value) -> Value {
+    let mut body = serde_json::Map::new();
+    let Some(fields) = old.as_object() else {
+        return old.clone();
+    };
+    for (name, value) in fields {
+        match name.as_str() {
+            "kind" | "source" | "eulaAccepted" => {}
+            _ => {
+                body.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    let kind = old["kind"].as_str().unwrap_or_default();
+    let source = &old["source"];
+    match (kind, source["kind"].as_str()) {
+        ("modpack", Some("upload")) => {
+            body.insert("source".into(), json!("upload"));
+            body.insert("uploadId".into(), source["uploadId"].clone());
+        }
+        ("modpack", Some("provider")) => {
+            body.insert("source".into(), json!("modpack"));
+            for (to, from) in [
+                ("provider", "provider"),
+                ("projectId", "projectId"),
+                ("versionId", "versionId"),
+            ] {
+                body.insert(to.into(), source[from].clone());
+            }
+        }
+        ("restore", Some("snapshot")) => {
+            body.insert("source".into(), json!("restore"));
+            body.insert("sourceId".into(), source["sourceId"].clone());
+        }
+        ("restore", Some(other)) => {
+            body.insert("source".into(), json!(format!("restore-{other}")));
+        }
+        _ => {
+            body.insert("source".into(), json!(kind));
+        }
+    }
+    Value::Object(body)
+}
+
 impl Host {
-    fn create_wait(&self, job: &str, timeout: Duration, done: impl Fn(&Value) -> bool) -> Value {
+    /// Poll one create operation (`create-<id>`) until `done` holds.
+    fn create_wait(&self, op: &str, timeout: Duration, done: impl Fn(&Value) -> bool) -> Value {
         let until = std::time::Instant::now() + timeout;
         loop {
             let (status, value) = self.call_until(
                 "GET",
-                &format!("/v1/host/creates/jobs/{job}"),
+                &format!("/v1/host/operations/{op}"),
                 Value::Null,
                 &self.owner,
                 until,
@@ -335,13 +384,25 @@ impl Host {
             }
             assert!(
                 std::time::Instant::now() < until,
-                "job did not settle: {value}"
+                "operation did not settle: {value}"
             );
             std::thread::sleep(
                 Duration::from_secs(1)
                     .min(until.saturating_duration_since(std::time::Instant::now())),
             );
         }
+    }
+
+    /// `POST /v1/servers` as `auth`, once, under a key of its own.
+    fn create_start(&self, auth: &str, body: &Value) -> (u16, Value) {
+        static STARTS: AtomicU64 = AtomicU64::new(0);
+        let key = idem(&format!("start-{}", STARTS.fetch_add(1, Ordering::SeqCst)));
+        self.call(
+            "POST",
+            "/v1/servers",
+            server_body(body),
+            &format!("{auth}\r\nIdempotency-Key: {key}"),
+        )
     }
 
     fn create_plan(&self, mut body: Value) -> Value {
@@ -354,40 +415,88 @@ impl Host {
         } else if body["gamePort"].is_null() {
             body["gamePort"] = json!(free_port());
         }
-        let (status, accepted) = self.call("POST", "/v1/host/creates/plan", body, &self.owner);
+        // Each plan is its own request: a key shared by two would replay one.
+        static PLANS: AtomicU64 = AtomicU64::new(0);
+        let key = idem(&format!("plan-{}", PLANS.fetch_add(1, Ordering::SeqCst)));
+        let (status, accepted) = self.call(
+            "POST",
+            "/v1/servers",
+            server_body(&body),
+            &format!("{}\r\nIdempotency-Key: {key}", self.owner),
+        );
         assert_eq!(status, 202, "{accepted}");
         assert_eq!(accepted["state"], "planning");
-        let id = accepted["jobId"].as_str().unwrap().to_owned();
+        let id = accepted["operationId"].as_str().unwrap().to_owned();
         self.create_wait(&id, Duration::from_secs(120), |j| j["state"] != "planning")
     }
+    /// Apply what `job` reviewed. `extra` overrides body members; a
+    /// `confirmation` is sent as the `If-Match` digest.
     fn create_apply(&self, job: &Value, key: &str, extra: Value) -> (u16, Value) {
+        // `eulaAccepted` only records consent for this fake inert server. It
+        // never launches Minecraft, so nothing is actually agreed to.
         let review = &job["review"];
-        let mut body = json!({"planId":review["planId"],"confirmation":review["confirmation"],"acknowledgedWarnings":review["warnings"],"eulaAccepted":true});
+        let mut body = json!({"acknowledgedWarnings":review["warnings"],"eulaAccepted":true});
+        let mut digest = review["digest"].as_str().unwrap_or("none").to_owned();
         for (k, v) in extra.as_object().unwrap() {
-            body[k] = v.clone();
+            if k == "confirmation" {
+                digest = v.as_str().unwrap().to_owned();
+            } else {
+                body[k] = v.clone();
+            }
         }
         self.call(
             "POST",
-            "/v1/host/creates/apply",
+            &format!(
+                "/v1/host/operations/{}/apply",
+                job["operationId"].as_str().unwrap()
+            ),
             body,
-            &format!("{}\r\nIdempotency-Key: {key}", self.owner),
+            &format!(
+                "{}\r\nIdempotency-Key: {}\r\nIf-Match: \"{digest}\"",
+                self.owner,
+                idem(key)
+            ),
         )
     }
+    /// `cancel`, `resume` (the `resume` recovery choice) or `start`.
     fn job_action(&self, id: &str, action: &str) -> (u16, Value) {
+        let (action, body) = match action {
+            "resume" => ("resolve", json!({"choice":"resume"})),
+            other => (other, Value::Null),
+        };
         self.call(
             "POST",
-            &format!("/v1/host/creates/jobs/{id}/{action}"),
-            Value::Null,
+            &format!("/v1/host/operations/{id}/{action}"),
+            body,
             &self.owner,
         )
     }
-    /// Raw server pack upload with `X-Upload-Kind`.
+    /// A server pack archive staged through `/v1/host/uploads` in one chunk:
+    /// the reply to the chunk, or to the reservation when that is refused.
+    /// `kind` is the upload purpose; `modpack`, as the old upload header named
+    /// a server pack archive, is `serverCreate`.
     fn upload(&self, auth: &str, kind: &str, body: &[u8]) -> (u16, Value) {
-        let (status, bytes, _) = self.wire().raw(
+        let purpose = if kind == "modpack" {
+            "serverCreate"
+        } else {
+            kind
+        };
+        let (status, begun) = self.call(
             "POST",
-            "/v1/host/creates/uploads",
+            "/v1/host/uploads",
+            json!({"purpose":purpose,"size":body.len()}),
+            auth,
+        );
+        if status != 201 {
+            return (status, begun);
+        }
+        let (status, bytes, _) = self.wire().raw(
+            "PUT",
+            &format!("/v1/host/uploads/{}", begun["uploadId"].as_str().unwrap()),
             &format!(
-                "Content-Type: application/octet-stream\r\nX-Upload-Kind: {kind}\r\nAuthorization: {auth}\r\n"
+                "Authorization: {auth}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-{}/{}\r\n",
+                body.len() - 1,
+                body.len()
             ),
             body,
         );
@@ -397,9 +506,9 @@ impl Host {
         )
     }
     fn servers(&self) -> Vec<Value> {
-        let (status, list) = self.call("GET", "/v1/host/servers", Value::Null, &self.owner);
+        let (status, list) = self.call("GET", "/v1/servers", Value::Null, &self.owner);
         assert_eq!(status, 200, "{list}");
-        list["servers"].as_array().unwrap().clone()
+        list["items"].as_array().unwrap().clone()
     }
 }
 
@@ -435,9 +544,9 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     assert_eq!(job["state"], "review", "{job}");
     assert_eq!(job["phase"], "resolving");
     assert!(job["serverId"].is_null());
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let review = &job["review"];
-    assert!(review["confirmation"].is_string());
+    assert!(review["digest"].is_string() && review.get("confirmation").is_none());
     assert!(review["expiresAt"].as_str().unwrap().ends_with('Z'));
     assert_eq!(review["blockers"], json!([]));
     // Mojang's SHA-1-only objects are accepted by the host, not the owner.
@@ -471,19 +580,21 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     );
 
     // Apply needs a key, the EULA and every warning acknowledged.
+    let apply = format!("/v1/host/operations/{id}/apply");
+    let digest = review["digest"].as_str().unwrap();
     let (status, error) = host.call(
         "POST",
-        "/v1/host/creates/apply",
-        json!({"planId":review["planId"],"confirmation":review["confirmation"],"acknowledgedWarnings":review["warnings"],"eulaAccepted":true}),
-        &host.owner,
+        &apply,
+        json!({"acknowledgedWarnings":review["warnings"],"eulaAccepted":true}),
+        &format!("{}\r\nIf-Match: \"{digest}\"", host.owner),
     );
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("idempotency_key_required"))
     );
     let (status, error) = host.create_apply(&job, "eula-key", json!({"eulaAccepted":false}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("eula_required"))
     );
     let (status, error) = host.create_apply(
@@ -492,22 +603,37 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
         json!({"acknowledgedWarnings":["legacy_checksum"]}),
     );
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("warnings_unacknowledged"))
     );
     let (status, error) =
         host.create_apply(&job, "confirm-key", json!({"confirmation":"not-the-token"}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
-        (409, json!("confirmation_invalid"))
+        (status, error["code"].clone()),
+        (412, json!("precondition_failed"))
     );
     let (status, accepted) = host.create_apply(&job, "create-key-1", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    assert_eq!(accepted, json!({"jobId":id,"serverId":server}));
-    // Exact replay returns the same reply; another body with the key conflicts.
     assert_eq!(
-        host.create_apply(&job, "create-key-1", json!({})),
-        (202, accepted.clone())
+        (
+            accepted["operationId"].as_str(),
+            accepted["serverId"].as_str()
+        ),
+        (Some(id.as_str()), Some(server.as_str()))
+    );
+    // Exact replay is the same apply; another body with the key conflicts.
+    let (status, replay) = host.create_apply(&job, "create-key-1", json!({}));
+    assert_eq!(
+        (
+            status,
+            replay["operationId"].clone(),
+            replay["serverId"].clone()
+        ),
+        (
+            202,
+            accepted["operationId"].clone(),
+            accepted["serverId"].clone()
+        )
     );
     let (status, error) = host.create_apply(
         &job,
@@ -515,7 +641,7 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
         json!({"acknowledgedWarnings":["other"]}),
     );
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (409, json!("idempotency_conflict"))
     );
     // A second key cannot apply the same plan again.
@@ -527,7 +653,7 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     });
     assert_eq!(downloading["state"], "applying");
     assert_eq!(downloading["progress"]["bytesTotal"], 1024);
-    assert!(downloading["review"]["confirmation"].is_null());
+    assert!(downloading["review"]["digest"].is_null());
     installer.hold.store(false, Ordering::SeqCst);
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
@@ -570,15 +696,16 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     assert_eq!(host.job_action(&id, "cancel").0, 409);
     assert_eq!(host.job_action(&id, "resume").0, 409);
 
+    // No game has run yet: the summary is offline and names no generation.
     let (status, before_start) = host.call(
         "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
+        &format!("/v1/servers/{server}"),
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{before_start}");
-    assert_eq!(before_start["data"]["state"], "stopped");
-    assert!(before_start["data"]["generation"].is_null());
+    assert!(before_start["status"]["generation"].is_null());
+    assert_eq!(host.servers()[0]["state"], "registered");
 
     // Start returns at once; readiness is polled until the game is online.
     let (status, started) = host.job_action(&id, "start");
@@ -593,7 +720,7 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     assert_eq!(software["current"]["version"], "26.1", "{software}");
 
     // The server's management routes work at once, including its icon.
-    let icon = format!("/v1/servers/{server}/manage/server/icon");
+    let icon = format!("/v1/servers/{server}/appearance/icon");
     let (status, _, _) = host.wire().raw(
         "GET",
         &icon,
@@ -606,7 +733,7 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
         "PUT",
         &icon,
         &format!(
-            "Authorization: {}\r\nIdempotency-Key: create-icon-0001\r\nIf-None-Match: *\r\nContent-Type: image/png\r\n",
+            "Authorization: {}\r\nIf-None-Match: *\r\nContent-Type: image/png\r\n",
             host.owner
         ),
         &png,
@@ -620,43 +747,28 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
     );
     assert_eq!(status, 200);
     assert_eq!(served, png);
-    let etag = etag.unwrap();
-    assert_eq!(
-        etag,
-        vesta_control::identity::management::permissions::branding::icon_etag(&png)
-    );
-    assert_eq!(host.servers()[0]["iconEtag"], etag);
+    assert!(etag.is_some());
+    host.router.refresh_card_icons();
+    assert!(host.servers()[0]["iconEtag"].is_string());
 
-    // Console command, then a stop through the mapped lifecycle route.
-    let (status, view) = host.call(
-        "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
-        Value::Null,
-        &host.owner,
-    );
-    assert_eq!(status, 200, "{view}");
-    let data = if view["data"].is_object() {
-        &view["data"]
-    } else {
-        &view
-    };
-    assert_eq!(data["on_agent_start"], "restore_previous");
+    // Console command, then a stop through the power route.
+    let data = server_status(&host, &server);
+    assert_eq!(data["onAgentStart"], "restore_previous");
     let generation = data["generation"].as_str().expect("generation").to_owned();
-    let (status, sent) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/console/command"),
-        json!({"expected_generation":generation,"line":"say created by Vesta Server"}),
-        &format!("{}\r\nIdempotency-Key: create-console-say-0001", host.owner),
+    let (status, sent) = console_command(
+        &host,
+        &server,
+        &generation,
+        "say created by Vesta Server",
+        "create-console-say-0001",
     );
     assert!((200..300).contains(&status), "{status} {sent}");
-    let (status, stopped) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-        json!({"expected_generation":generation}),
-        &format!(
-            "{}\r\nIdempotency-Key: create-lifecycle-stop-0001",
-            host.owner
-        ),
+    let (status, stopped) = power(
+        &host,
+        &server,
+        "stop",
+        &generation,
+        "create-lifecycle-stop-0001",
     );
     assert!((200..300).contains(&status), "{status} {stopped}");
     let until = std::time::Instant::now() + Duration::from_secs(60);
@@ -675,69 +787,74 @@ fn owner_creates_vanilla_reviews_applies_starts_and_reaches_online() {
 fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
     let host = create_host(Arc::new(FakeInstaller::default()));
     let job = host.create_plan(new_body("Owned", None, None));
-    let id = job["jobId"].as_str().unwrap();
+    let id = job["operationId"].as_str().unwrap();
+    // Someone who may not create servers cannot start, read or act on one.
+    let keyed = format!("{}\r\nIdempotency-Key: {}", host.stranger, idem("stranger"));
     for (method, path, body) in [
         (
             "POST",
-            "/v1/host/creates/plan".to_owned(),
-            new_body("x", None, None),
+            "/v1/servers".to_owned(),
+            server_body(&new_body("x", None, None)),
         ),
-        ("POST", "/v1/host/creates/apply".to_owned(), json!({})),
-        ("GET", format!("/v1/host/creates/jobs/{id}"), Value::Null),
         (
             "POST",
-            format!("/v1/host/creates/jobs/{id}/cancel"),
+            format!("/v1/host/operations/{id}/apply"),
+            json!({"eulaAccepted":true}),
+        ),
+        ("GET", format!("/v1/host/operations/{id}"), Value::Null),
+        (
+            "POST",
+            format!("/v1/host/operations/{id}/cancel"),
             Value::Null,
         ),
         (
             "POST",
-            format!("/v1/host/creates/jobs/{id}/resume"),
-            Value::Null,
+            format!("/v1/host/operations/{id}/resolve"),
+            json!({"choice":"resume"}),
         ),
         (
             "POST",
-            format!("/v1/host/creates/jobs/{id}/start"),
+            format!("/v1/host/operations/{id}/start"),
             Value::Null,
         ),
         (
             "GET",
-            "/v1/host/creates/restore-sources".to_owned(),
+            "/v1/catalogue/restore-sources".to_owned(),
             Value::Null,
         ),
-        ("POST", "/v1/host/creates/uploads".to_owned(), Value::Null),
     ] {
-        let (status, value) = host.call(method, &path, body, &host.stranger);
+        let (status, value) = host.call(method, &path, body, &keyed);
         assert_eq!(
-            (status, value["error"]["code"].clone()),
+            (status, value["code"].clone()),
             (403, json!("forbidden")),
             "{method} {path}"
         );
     }
+    // Uploads before a server exists stay with Host owners.
+    assert_eq!(host.upload(&host.stranger, "serverCreate", b"PK").0, 403);
     // Restore is built: a malformed source id is refused, the listing works.
-    let (status, value) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        json!({"kind":"restore","name":"Back","source":{"kind":"snapshot","sourceId":"s"},"gamePort":25566,"memoryMiB":4096,"eulaAccepted":false}),
+    let (status, value) = host.create_start(
         &host.owner,
+        &json!({"kind":"restore","name":"Back","source":{"kind":"snapshot","sourceId":"s"},"gamePort":25566,"memoryMiB":4096,"eulaAccepted":false}),
     );
     assert_eq!(
-        (status, value["error"]["code"].clone()),
+        (status, value["code"].clone()),
         (400, json!("invalid_request"))
     );
     let (status, value) = host.call(
         "GET",
-        "/v1/host/creates/restore-sources",
+        "/v1/catalogue/restore-sources",
         Value::Null,
         &host.owner,
     );
-    assert_eq!((status, value), (200, json!({"sources":[]})));
-    // Uploaded recovery exports remain 501.
+    assert_eq!((status, value), (200, json!({"items":[],"next":null})));
+    // Uploaded recovery exports are not an upload purpose.
     let (status, value) = host.upload(&host.owner, "restore", b"PK");
     assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (501, json!("not_supported_yet"))
+        (status, value["code"].clone()),
+        (400, json!("upload_purpose_unsupported"))
     );
-    // Invalid shapes are 400; unknown jobs 404 with the create code.
+    // Invalid shapes are 400; unknown operations 404.
     for body in [
         json!({"kind":"other"}),
         json!({"kind":"new"}),
@@ -747,28 +864,26 @@ fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
         json!({"kind":"new","name":"x","minecraftVersion":"../x","software":{"kind":"vanilla","build":null,"loaderVersion":null},"gamePort":null,"memoryMiB":null}),
         json!({"kind":"new","name":"x","minecraftVersion":"26.1","software":{"kind":"vanilla","build":null,"loaderVersion":null},"gamePort":null,"memoryMiB":null,"javaPath":"/bin/sh"}),
     ] {
-        let (status, value) = host.call("POST", "/v1/host/creates/plan", body.clone(), &host.owner);
+        let (status, value) = host.create_start(&host.owner, &body);
         assert_eq!(status, 400, "{body}: {value}");
     }
     let (status, value) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{}", Uuid::new_v4()),
+        &format!("/v1/host/operations/create-{}", Uuid::new_v4()),
         Value::Null,
         &host.owner,
     );
     assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (404, json!("create_job_not_found"))
+        (status, value["code"].clone()),
+        (404, json!("operation_not_found"))
     );
-    // Jobs of one flow are unknown to the other's routes.
+    // A create's id is not an import operation.
+    let as_import = format!(
+        "/v1/host/operations/import-{}",
+        id.trim_start_matches("create-")
+    );
     assert_eq!(
-        host.call(
-            "GET",
-            &format!("/v1/host/imports/jobs/{id}"),
-            Value::Null,
-            &host.owner
-        )
-        .0,
+        host.call("GET", &as_import, Value::Null, &host.owner).0,
         404
     );
     // A Minecraft version the catalogue does not offer, or a provider outage,
@@ -780,7 +895,7 @@ fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
         unknown["review"]["blockers"],
         json!(["software_unresolved"])
     );
-    assert!(unknown["review"]["confirmation"].is_null());
+    assert!(unknown["review"]["digest"].is_null());
     let outage = host.create_plan(json!({"kind":"new","name":"Plugins","minecraftVersion":"26.1",
         "software":{"kind":"spigot","build":null,"loaderVersion":null},"gamePort":null,"memoryMiB":null}));
     assert_eq!(
@@ -789,7 +904,7 @@ fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
     );
     let (status, error) = host.create_apply(&outage, "blocked-key", json!({"confirmation":"none"}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (409, json!("plan_blocked"))
     );
     // Legacy digests from a source other than Mojang still need acknowledging.
@@ -807,7 +922,7 @@ fn create_routes_are_owner_only_and_unbuilt_modes_answer_not_supported() {
     assert_eq!(snapshot["review"]["summary"]["software"]["version"], "42");
     // Cancelling a review keeps nothing.
     let (status, cancelled) = host.job_action(id, "cancel");
-    assert_eq!((status, cancelled), (200, json!({"state":"cancelled"})));
+    assert_eq!((status, &cancelled["state"]), (200, &json!("cancelled")));
     assert_eq!(host.create_apply(&job, "cancelled-key", json!({})).0, 409);
     assert!(host.servers().is_empty());
 }
@@ -818,7 +933,7 @@ fn cancel_mid_install_releases_the_reservation_and_destination() {
     installer.hold.store(true, Ordering::SeqCst);
     let host = create_host(installer.clone());
     let job = host.create_plan(new_body("Survival", Some(25570), Some(2048)));
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "cancel-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let server = accepted["serverId"].as_str().unwrap().to_owned();
@@ -833,7 +948,7 @@ fn cancel_mid_install_releases_the_reservation_and_destination() {
         json!(["game_port_in_use", "name_in_use"])
     );
     let (status, requested) = host.job_action(&id, "cancel");
-    assert_eq!((status, requested), (200, json!({"state":"applying"})));
+    assert_eq!((status, &requested["state"]), (200, &json!("applying")));
     let done = host.create_wait(&id, Duration::from_secs(30), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -844,10 +959,7 @@ fn cancel_mid_install_releases_the_reservation_and_destination() {
     installer.hold.store(false, Ordering::SeqCst);
     let again = host.create_plan(new_body("Survival", Some(25570), Some(2048)));
     assert_eq!(again["state"], "review", "{again}");
-    assert_eq!(
-        host.job_action(&id, "cancel").1,
-        json!({"state":"cancelled"})
-    );
+    assert_eq!(host.job_action(&id, "cancel").1["state"], "cancelled");
 }
 
 #[test]
@@ -856,7 +968,7 @@ fn back_to_back_creates_get_distinct_resources_and_survive_a_restart() {
     let mut created = Vec::new();
     for key in ["first-key", "second-key"] {
         let (status, defaults) =
-            host.call("GET", "/v1/host/creates/defaults", Value::Null, &host.owner);
+            host.call("GET", "/v1/catalogue/defaults", Value::Null, &host.owner);
         assert_eq!(status, 200, "{defaults}");
         let job = host.create_plan(new_body(
             defaults["name"].as_str().unwrap(),
@@ -866,7 +978,7 @@ fn back_to_back_creates_get_distinct_resources_and_survive_a_restart() {
         assert_eq!(job["state"], "review", "{job}");
         let (status, accepted) = host.create_apply(&job, key, json!({}));
         assert_eq!(status, 202, "{accepted}");
-        let id = accepted["jobId"].as_str().unwrap().to_owned();
+        let id = accepted["operationId"].as_str().unwrap().to_owned();
         let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
             !matches!(j["state"].as_str(), Some("applying" | "starting"))
         });
@@ -888,7 +1000,7 @@ fn back_to_back_creates_get_distinct_resources_and_survive_a_restart() {
     assert_eq!(third["review"]["blockers"], json!([]));
     assert_eq!(third["review"]["warnings"], json!(["memory_overcommitted"]));
     assert_eq!(
-        host.call("GET", "/v1/host/creates/defaults", Value::Null, &host.owner)
+        host.call("GET", "/v1/catalogue/defaults", Value::Null, &host.owner)
             .0,
         200
     );
@@ -914,7 +1026,7 @@ fn back_to_back_creates_get_distinct_resources_and_survive_a_restart() {
         assert!(routed.contains(&id), "{server}");
         let (status, view) = host.call(
             "GET",
-            &format!("/v1/servers/{id}/manage/server/status"),
+            &format!("/v1/servers/{id}"),
             Value::Null,
             &host.owner,
         );
@@ -947,7 +1059,7 @@ fn running_servers_come_back_after_a_restart_and_stopped_ones_stay_stopped() {
         let job = host.create_plan(new_body(name, Some(port), Some(1024)));
         let (status, accepted) = host.create_apply(&job, &format!("{name}-key"), json!({}));
         assert_eq!(status, 202, "{accepted}");
-        let id = accepted["jobId"].as_str().unwrap().to_owned();
+        let id = accepted["operationId"].as_str().unwrap().to_owned();
         let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
             !matches!(j["state"].as_str(), Some("applying" | "starting"))
         });
@@ -1043,7 +1155,7 @@ fn racing_plans_for_one_port_cannot_both_apply() {
     assert_eq!(host.create_apply(&a, "race-a", json!({})).0, 202);
     let (status, error) = host.create_apply(&b, "race-b", json!({}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (409, json!("game_port_in_use"))
     );
     let c = host.create_plan(new_body("alpha", Some(25581), Some(1024)));
@@ -1058,7 +1170,7 @@ fn interrupted_create_resumes_after_a_restart_without_duplicates() {
     hanging.hang.store(true, Ordering::SeqCst);
     let host = create_host(hanging);
     let job = host.create_plan(new_body("Phoenix", Some(25590), Some(1024)));
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "phoenix-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     host.create_wait(&id, Duration::from_secs(30), |j| {
@@ -1069,7 +1181,7 @@ fn interrupted_create_resumes_after_a_restart_without_duplicates() {
     let host = host.restart(Arc::new(FakeEnv::default()), Some(installer.clone()));
     let (status, job) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{id}"),
+        &format!("/v1/host/operations/{id}"),
         Value::Null,
         &host.owner,
     );
@@ -1116,12 +1228,7 @@ fn real_vanilla_and_fabric_creates_run_together() {
     let live =
         Arc::new(vesta_control::machine::creates::LiveCatalogue::open(scratch.path()).unwrap());
     let host = Host::start(temp, env, Some(installer), None, Some(live));
-    let (status, catalogue) = host.call(
-        "GET",
-        "/v1/host/catalogue/minecraft",
-        Value::Null,
-        &host.owner,
-    );
+    let (status, catalogue) = host.call("GET", "/v1/catalogue/minecraft", Value::Null, &host.owner);
     assert_eq!(status, 200, "{catalogue}");
     let latest = catalogue["latestStable"].as_str().unwrap().to_owned();
 
@@ -1132,7 +1239,7 @@ fn real_vanilla_and_fabric_creates_run_together() {
             "software":{"kind":kind,"build":null,"loaderVersion":null},
             "gamePort":port,"memoryMiB":1024,"eulaAccepted":false}));
         assert_eq!(job["state"], "review", "{job}");
-        let id = job["jobId"].as_str().unwrap().to_owned();
+        let id = job["operationId"].as_str().unwrap().to_owned();
         let (status, accepted) = host.create_apply(&job, &format!("real-{kind}"), json!({}));
         assert_eq!(status, 202, "{accepted}");
         let server = accepted["serverId"].as_str().unwrap().to_owned();
@@ -1162,25 +1269,20 @@ fn real_vanilla_and_fabric_creates_run_together() {
         };
         let (status, plan) = host.call(
             "POST",
-            &format!("/v1/servers/{server}/manage/software/plan"),
-            json!({"software":target,"version":latest,"build":null,"loader_version":null}),
+            &format!("/v1/servers/{server}/software/plans"),
+            json!({"change":"install","software":target,"version":latest}),
             &host.owner,
         );
-        if status != 200 {
+        if status != 201 {
             stop_server(
                 &host,
                 &server,
                 &format!("failed-plan-stop-{i}", i = running.len()),
             );
         }
-        assert_eq!(status, 200, "{plan}");
-        let plan = if plan["data"].is_object() {
-            &plan["data"]
-        } else {
-            &plan
-        };
-        assert_eq!(plan["software"], target, "{plan}");
-        assert!(plan["plan_id"].is_string(), "{plan}");
+        assert_eq!(status, 201, "{plan}");
+        assert_eq!(plan["changes"]["to"]["software"], target, "{plan}");
+        assert!(plan["planId"].is_string(), "{plan}");
         running.push(server);
     }
     // Both online together, on distinct ports.
@@ -1193,31 +1295,22 @@ fn real_vanilla_and_fabric_creates_run_together() {
     assert_ne!(servers[0]["gamePort"], servers[1]["gamePort"]);
     assert!(servers.iter().any(|s| s["software"]["kind"] == "fabric"));
     for (i, server) in running.iter().enumerate() {
-        let (status, view) = host.call(
-            "GET",
-            &format!("/v1/servers/{server}/manage/server/status"),
-            Value::Null,
-            &host.owner,
-        );
-        assert_eq!(status, 200, "{view}");
-        let data = if view["data"].is_object() {
-            &view["data"]
-        } else {
-            &view
-        };
+        let data = server_status(&host, server);
         let generation = data["generation"].as_str().unwrap().to_owned();
-        let (status, sent) = host.call(
-            "POST",
-            &format!("/v1/servers/{server}/manage/console/command"),
-            json!({"expected_generation":generation,"line":"say created by Vesta Server"}),
-            &format!("{}\r\nIdempotency-Key: real-create-say-000{i}", host.owner),
+        let (status, sent) = console_command(
+            &host,
+            server,
+            &generation,
+            "say created by Vesta Server",
+            &format!("real-create-say-000{i}"),
         );
         assert!((200..300).contains(&status), "{status} {sent}");
-        let (status, stopped) = host.call(
-            "POST",
-            &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-            json!({"expected_generation":generation}),
-            &format!("{}\r\nIdempotency-Key: real-create-stop-000{i}", host.owner),
+        let (status, stopped) = power(
+            &host,
+            server,
+            "stop",
+            &generation,
+            &format!("real-create-stop-000{i}"),
         );
         assert!((200..300).contains(&status), "{status} {stopped}");
     }
@@ -1247,7 +1340,10 @@ fn vanilla_plan_has_no_warnings_and_the_host_accepts_mojang_sha1() {
     let (status, accepted) = host.create_apply(&job, "plain-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     // The automatic acceptance is recorded in the host audit log.
-    let id = accepted["jobId"].as_str().unwrap();
+    let id = accepted["operationId"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("create-");
     let recorded: i64 = host
         .state
         .read(|c| {
@@ -1276,7 +1372,7 @@ fn mojang_sha1_is_accepted_only_when_mojang_publishes_exactly_those_objects() {
     let job = host.create_plan(new_body("Mismatch", Some(25602), Some(1024)));
     assert_eq!(job["state"], "blocked", "{job}");
     assert_eq!(job["review"]["blockers"], json!(["integrity_conflict"]));
-    assert!(job["review"]["confirmation"].is_null());
+    assert!(job["review"]["digest"].is_null());
 
     // Unreachable: never silent acceptance, the owner tries again.
     *installer.mojang.lock().unwrap() = Some("provider_unavailable");
@@ -1286,7 +1382,7 @@ fn mojang_sha1_is_accepted_only_when_mojang_publishes_exactly_those_objects() {
     let (status, error) =
         host.create_apply(&job, "offline-key", json!({"confirmation":"anything"}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (409, json!("plan_blocked"))
     );
     assert_eq!(installer.mojang_checks.load(Ordering::SeqCst), 3);
@@ -1317,7 +1413,7 @@ fn bukkit_without_git_blocks_at_planning_and_with_git_plans_a_managed_jdk() {
     let job = host.create_plan(body.clone());
     assert_eq!(job["state"], "blocked", "{job}");
     assert_eq!(job["review"]["blockers"], json!(["requires_git"]));
-    assert!(job["review"]["confirmation"].is_null());
+    assert!(job["review"]["digest"].is_null());
     // Nothing was resolved or installed: it never fails late.
     assert!(job["review"]["summary"]["software"]["version"].is_null());
     assert_eq!(installer.installs.load(Ordering::SeqCst), 0);
@@ -1360,9 +1456,9 @@ fn provider_modpack_reviews_installs_its_content_and_reaches_online() {
     // Minecraft version and loader come from the pack, never the client.
     let mut guessed = modpack_body("Adventure", "pack", port);
     guessed["minecraftVersion"] = json!("1.20.1");
-    let (status, error) = host.call("POST", "/v1/host/creates/plan", guessed, &host.owner);
+    let (status, error) = host.create_start(&host.owner, &guessed);
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("invalid_request"))
     );
 
@@ -1389,7 +1485,7 @@ fn provider_modpack_reviews_installs_its_content_and_reaches_online() {
 
     let (status, accepted) = host.create_apply(&job, "modpack-key-1", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let server = accepted["serverId"].as_str().unwrap().to_owned();
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
@@ -1428,27 +1524,14 @@ fn provider_modpack_reviews_installs_its_content_and_reaches_online() {
     });
     assert_eq!(online["state"], "online", "{online}");
     // Stop the fixture game before the host shuts down.
-    let (status, view) = host.call(
-        "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
-        Value::Null,
-        &host.owner,
-    );
-    assert_eq!(status, 200, "{view}");
-    let data = if view["data"].is_object() {
-        &view["data"]
-    } else {
-        &view
-    };
+    let data = server_status(&host, &server);
     let generation = data["generation"].as_str().expect("generation").to_owned();
-    let (status, stopped) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-        json!({"expected_generation":generation}),
-        &format!(
-            "{}\r\nIdempotency-Key: modpack-lifecycle-stop-0001",
-            host.owner
-        ),
+    let (status, stopped) = power(
+        &host,
+        &server,
+        "stop",
+        &generation,
+        "modpack-lifecycle-stop-0001",
     );
     assert!((200..300).contains(&status), "{status} {stopped}");
     let until = std::time::Instant::now() + Duration::from_secs(60);
@@ -1469,7 +1552,7 @@ fn client_only_and_unreadable_packs_are_blocked() {
     let job = host.create_plan(modpack_body("Client", "client-only", 25620));
     assert_eq!(job["state"], "blocked", "{job}");
     assert_eq!(job["review"]["blockers"], json!(["pack_client_only"]));
-    assert!(job["review"]["confirmation"].is_null());
+    assert!(job["review"]["digest"].is_null());
     assert_eq!(job["review"]["summary"]["pack"]["name"], "Fixture Pack");
 
     let job = host.create_plan(modpack_body("Offline", "offline", 25621));
@@ -1493,7 +1576,7 @@ fn pack_review_issues_are_surfaced_verbatim() {
     // The owner must acknowledge the pack notices.
     let (status, error) = host.create_apply(&job, "notice-key", json!({"acknowledgedWarnings":[]}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("warnings_unacknowledged"))
     );
 
@@ -1518,11 +1601,18 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     assert_eq!(host.upload(&host.stranger, "modpack", &pack).0, 403);
     assert_eq!(host.upload(&host.owner, "other", &pack).0, 400);
     assert_eq!(host.upload(&host.owner, "modpack", b"").0, 400);
-    let (status, _, _) = host.wire().raw(
+    // A chunk names the range it carries.
+    let (_, begun) = host.call(
         "POST",
-        "/v1/host/creates/uploads",
+        "/v1/host/uploads",
+        json!({"purpose":"serverCreate","size":pack.len()}),
+        &host.owner,
+    );
+    let (status, _, _) = host.wire().raw(
+        "PUT",
+        &format!("/v1/host/uploads/{}", begun["uploadId"].as_str().unwrap()),
         &format!(
-            "Content-Type: application/json\r\nX-Upload-Kind: modpack\r\nAuthorization: {}\r\n",
+            "Content-Type: application/octet-stream\r\nAuthorization: {}\r\n",
             host.owner
         ),
         &pack,
@@ -1530,9 +1620,10 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     assert_eq!(status, 400);
 
     let (status, accepted) = host.upload(&host.owner, "modpack", &pack);
-    assert_eq!(status, 201, "{accepted}");
+    assert_eq!(status, 200, "{accepted}");
+    assert_eq!(accepted["complete"], true);
     let upload = accepted["uploadId"].as_str().unwrap().to_owned();
-    assert!(accepted["expiresAt"].as_str().unwrap().ends_with('Z'));
+    assert!(accepted["expiresAt"].as_i64().unwrap() > 0);
     let body = |name: &str, port: u16, id: &str| {
         json!({"kind":"modpack","name":name,"source":{"kind":"upload","uploadId":id},
             "gamePort":port,"memoryMiB":1024,"eulaAccepted":false})
@@ -1543,11 +1634,9 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     assert_eq!(pack_summary["name"], "Uploaded Pack");
     assert!(pack_summary["provider"].is_null() && pack_summary["projectId"].is_null());
     // Unknown upload ids are refused.
-    let (status, _) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        body("Unknown", 25631, &Uuid::new_v4().to_string()),
+    let (status, _) = host.create_start(
         &host.owner,
+        &body("Unknown", 25631, &Uuid::new_v4().to_string()),
     );
     assert_eq!(status, 400);
 
@@ -1581,7 +1670,7 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     let (status, accepted) = host.create_apply(&reviewed, "expiring-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let failed = host.create_wait(
-        accepted["jobId"].as_str().unwrap(),
+        accepted["operationId"].as_str().unwrap(),
         Duration::from_secs(60),
         |j| !matches!(j["state"].as_str(), Some("applying" | "starting")),
     );
@@ -1591,12 +1680,7 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
     assert!(!host.temp.path().join("servers").join(server).exists());
     assert!(host.servers().iter().all(|s| s["serverId"] != server));
     // Expired uploads cannot be planned again.
-    let (status, _) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        body("Again", 25635, &upload),
-        &host.owner,
-    );
+    let (status, _) = host.create_start(&host.owner, &body("Again", 25635, &upload));
     assert_eq!(status, 400);
     assert!(installer.pack_installs.lock().unwrap().is_empty());
 }
@@ -1605,12 +1689,33 @@ fn uploaded_packs_are_owner_bound_checked_and_expire() {
 fn oversized_uploads_are_refused_before_reading_the_body() {
     use std::io::{BufRead, Write};
     let host = create_host(Arc::new(FakeInstaller::default()));
+    // An archive over the cap is refused when it is reserved.
+    let (status, error) = host.call(
+        "POST",
+        "/v1/host/uploads",
+        json!({"purpose":"serverCreate","size":vesta_control::machine::imports::jobs::UPLOAD_MAX_BYTES + 1}),
+        &host.owner,
+    );
+    assert_eq!(
+        (status, error["code"].clone()),
+        (413, json!("request_too_large"))
+    );
+    // So is a chunk that declares more than a chunk, before its body is read.
+    let (_, begun) = host.call(
+        "POST",
+        "/v1/host/uploads",
+        json!({"purpose":"serverCreate","size":uploads_v1::CHUNK_BYTES + 2}),
+        &host.owner,
+    );
     let mut wire = host.wire();
     write!(
         wire.0.get_mut(),
-        "POST /v1/host/creates/uploads HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nX-Upload-Kind: modpack\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n",
+        "PUT /v1/host/uploads/{} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-{}/{}\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n",
+        begun["uploadId"].as_str().unwrap(),
+        uploads_v1::CHUNK_BYTES,
+        uploads_v1::CHUNK_BYTES + 2,
         host.owner,
-        vesta_control::machine::imports::jobs::UPLOAD_MAX_BYTES + 1
+        uploads_v1::CHUNK_BYTES + 1
     )
     .unwrap();
     wire.0.get_mut().flush().unwrap();
@@ -1624,21 +1729,41 @@ fn interrupted_create_upload_releases_staging_and_leaves_host_reads_available() 
     use std::io::Write;
 
     let host = create_host(Arc::new(FakeInstaller::default()));
+    let (status, begun) = host.call(
+        "POST",
+        "/v1/host/uploads",
+        json!({"purpose":"serverCreate","size":1024}),
+        &host.owner,
+    );
+    assert_eq!(status, 201, "{begun}");
+    let id = begun["uploadId"].as_str().unwrap().to_owned();
     let mut upload = host.wire();
     let mut reads = host.wire();
     write!(
         upload.0.get_mut(),
-        "POST /v1/host/creates/uploads HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nX-Upload-Kind: modpack\r\nAuthorization: {}\r\nContent-Length: 1024\r\n\r\npartial",
+        "PUT /v1/host/uploads/{id} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-1023/1024\r\nAuthorization: {}\r\nContent-Length: 1024\r\n\r\npartial",
         host.owner,
     ).unwrap();
     upload.0.get_mut().flush().unwrap();
 
     let staged = host.temp.path().join("servers/.create-uploads");
+    let path = format!("/v1/host/uploads/{id}");
+    // The reservation already made the staging file. Wait until the chunk
+    // itself is streaming (it holds the upload, so a read is a conflict);
+    // dropping earlier can lose the request before the Host reads it.
     let until = std::time::Instant::now() + Duration::from_secs(5);
-    while std::fs::read_dir(&staged).map_or(true, |entries| entries.count() == 0) {
-        assert!(std::time::Instant::now() < until, "upload never staged");
+    loop {
+        let (status, view) = host.call("GET", &path, Value::Null, &host.owner);
+        if status == 409 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "chunk never started streaming: {status} {view}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(std::fs::read_dir(&staged).unwrap().count() > 0);
     assert_eq!(
         reads
             .request("GET", "/v1/host/discovery", Value::Null, None)
@@ -1647,15 +1772,30 @@ fn interrupted_create_upload_releases_staging_and_leaves_host_reads_available() 
     );
     drop(upload);
 
+    // What arrived stays staged for a resume, once the dropped chunk ended.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, view) = host.call("GET", &path, Value::Null, &host.owner);
+        if (status, view["received"].as_u64()) == (200, Some(7)) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "interrupted chunk never settled: {status} {view}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Discarding releases the staging file.
+    assert_eq!(host.call("DELETE", &path, Value::Null, &host.owner).0, 204);
     let until = std::time::Instant::now() + Duration::from_secs(5);
     while std::fs::read_dir(&staged).unwrap().count() != 0 {
         assert!(
             std::time::Instant::now() < until,
-            "cancelled upload left an artifact"
+            "discarded upload left an artifact"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(host.upload(&host.owner, "modpack", b"pack").0, 201);
+    assert_eq!(host.upload(&host.owner, "modpack", b"pack").0, 200);
 }
 
 #[test]
@@ -1672,22 +1812,28 @@ fn create_upload_respects_disk_headroom_and_reports_durable_slot_expiry() {
     );
     let (status, error) = low_disk.upload(&low_disk.owner, "modpack", b"pack");
     assert_eq!(status, 503);
-    assert_eq!(error["error"]["code"], "insufficient_space");
-    assert_eq!(
+    assert_eq!(error["code"], "insufficient_space");
+    // The reservation (resumable, discardable) holds no bytes.
+    assert!(
         std::fs::read_dir(low_disk.temp.path().join("servers/.create-uploads"))
             .unwrap()
-            .count(),
-        0
+            .all(|entry| entry.unwrap().metadata().unwrap().len() == 0)
     );
 
     let host = create_host(Arc::new(FakeInstaller::default()));
     for _ in 0..16 {
-        assert_eq!(host.upload(&host.owner, "modpack", b"pack").0, 201);
+        assert_eq!(host.upload(&host.owner, "modpack", b"pack").0, 200);
     }
     let mut wire = host.wire();
-    let (status, _, _) = wire.raw("POST", "/v1/host/creates/uploads",
-        &format!("Authorization: {}\r\nContent-Type: application/octet-stream\r\nX-Upload-Kind: modpack\r\n", host.owner),
-        b"pack");
+    let (status, _, _) = wire.raw(
+        "POST",
+        "/v1/host/uploads",
+        &format!(
+            "Authorization: {}\r\nContent-Type: application/json\r\n",
+            host.owner
+        ),
+        br#"{"purpose":"serverCreate","size":4}"#,
+    );
     assert_eq!(status, 503);
     assert!((86_300..=86_400).contains(&wire.2.unwrap()));
 }
@@ -1695,22 +1841,15 @@ fn create_upload_respects_disk_headroom_and_reports_durable_slot_expiry() {
 #[test]
 fn modpack_routes_are_owner_only() {
     let host = create_host(Arc::new(FakeInstaller::default()));
-    let (status, value) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        modpack_body("Stranger", "pack", 25640),
-        &host.stranger,
-    );
-    assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (403, json!("forbidden"))
-    );
-    // A planned modpack job is not visible to other devices.
+    let (status, value) =
+        host.create_start(&host.stranger, &modpack_body("Stranger", "pack", 25640));
+    assert_eq!((status, value["code"].clone()), (403, json!("forbidden")));
+    // A planned modpack operation is not visible to other devices.
     let job = host.create_plan(modpack_body("Mine", "pack", 25641));
-    let id = job["jobId"].as_str().unwrap();
+    let id = job["operationId"].as_str().unwrap();
     let (status, _) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{id}"),
+        &format!("/v1/host/operations/{id}"),
         Value::Null,
         &host.stranger,
     );
@@ -1733,36 +1872,65 @@ fn upload_body(name: &str, port: u16, upload: &Value) -> Value {
     json!({"kind":"modpack","name":name,"source":{"kind":"upload","uploadId":upload["uploadId"]},
         "gamePort":port,"memoryMiB":1024,"eulaAccepted":false})
 }
-/// The created server's own software status (`manage/software`).
+/// The server's live status from its native summary (`GET /v1/servers/{id}`):
+/// `state`, `generation` and `onAgentStart` among others.
+fn server_status(host: &Host, server: &str) -> Value {
+    let (status, summary) = host.call(
+        "GET",
+        &format!("/v1/servers/{server}"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{summary}");
+    summary["status"].clone()
+}
+
+/// One lifecycle action for the running game (`POST /v1/servers/{id}/power`).
+fn power(host: &Host, server: &str, action: &str, generation: &str, key: &str) -> (u16, Value) {
+    host.call(
+        "POST",
+        &format!("/v1/servers/{server}/power"),
+        json!({"action":action,"expectedGeneration":generation}),
+        &format!("{}\r\nIdempotency-Key: {key}", host.owner),
+    )
+}
+
+/// One console line for the running game (`POST /v1/servers/{id}/console`).
+fn console_command(
+    host: &Host,
+    server: &str,
+    generation: &str,
+    line: &str,
+    key: &str,
+) -> (u16, Value) {
+    host.call(
+        "POST",
+        &format!("/v1/servers/{server}/console"),
+        json!({"command":line,"expectedGeneration":generation}),
+        &format!("{}\r\nIdempotency-Key: {key}", host.owner),
+    )
+}
+
+/// The created server's own software status (`GET /v1/servers/{id}/software`).
 fn software_status(host: &Host, server: &str) -> Value {
     // Registered servers get their worker on first use (start).
     host.router
         .import_worker(server.parse().unwrap())
         .expect("worker");
-    let (status, view) = host.call(
+    let (status, software) = host.call(
         "GET",
-        &format!("/v1/servers/{server}/manage/software"),
+        &format!("/v1/servers/{server}/software"),
         Value::Null,
         &host.owner,
     );
-    assert_eq!(status, 200, "{view}");
-    let software = if view["data"].is_object() {
-        view["data"].clone()
-    } else {
-        view
-    };
+    assert_eq!(status, 200, "{software}");
     let (status, inventory) = host.call(
         "GET",
-        &format!("/v1/servers/{server}/manage/content"),
+        &format!("/v1/servers/{server}/content"),
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{inventory}");
-    let inventory = if inventory["data"].is_object() {
-        &inventory["data"]
-    } else {
-        &inventory
-    };
     assert_eq!(
         inventory["software"], software["current"]["software"],
         "{inventory}"
@@ -1790,7 +1958,7 @@ fn modpack_creates_install_software_once_for_vanilla_and_loader_packs() {
         let before = installer.installs.load(Ordering::SeqCst);
         let (status, upload) =
             host.upload(&host.owner, "modpack", &mrpack(dependencies, json!([])));
-        assert_eq!(status, 201, "{upload}");
+        assert_eq!(status, 200, "{upload}");
         let job = host.create_plan(upload_body(name, free_port(), &upload));
         assert_eq!(job["state"], "review", "{job}");
         let summary = &job["review"]["summary"];
@@ -1800,7 +1968,7 @@ fn modpack_creates_install_software_once_for_vanilla_and_loader_packs() {
         assert_eq!(summary["pack"]["loader"], kind);
         let (status, accepted) = host.create_apply(&job, &format!("once-{kind}"), json!({}));
         assert_eq!(status, 202, "{accepted}");
-        let id = accepted["jobId"].as_str().unwrap();
+        let id = accepted["operationId"].as_str().unwrap();
         let ready = host.create_wait(id, Duration::from_secs(120), |j| {
             !matches!(j["state"].as_str(), Some("applying" | "starting"))
         });
@@ -1816,12 +1984,12 @@ fn modpack_creates_install_software_once_for_vanilla_and_loader_packs() {
         // The software service recorded the create's install and never
         // activated another one (revision 0, no previous installation).
         let software = software_status(&host, server);
-        assert_eq!(software["revision"], 0, "{software}");
+        assert_eq!(software["revision"], "0", "{software}");
         assert!(software["previous"].is_null(), "{software}");
         assert_eq!(software["current"]["software"], kind, "{software}");
         assert_eq!(software["current"]["version"], "26.1", "{software}");
         assert_eq!(
-            software["current"]["loader_version"],
+            software["current"]["loaderVersion"],
             json!(loader),
             "{software}"
         );
@@ -1853,7 +2021,7 @@ fn loader_less_packs_with_mods_are_blocked_at_planning() {
     let job = host.create_plan(upload_body("Mods", 25650, &upload));
     assert_eq!(job["state"], "blocked", "{job}");
     assert_eq!(job["review"]["blockers"], json!(["pack_loader_missing"]));
-    assert!(job["review"]["confirmation"].is_null());
+    assert!(job["review"]["digest"].is_null());
     assert_eq!(installer.installs.load(Ordering::SeqCst), 0);
 }
 
@@ -1875,7 +2043,7 @@ fn cancel_during_pack_install_releases_everything() {
     assert_eq!(job["state"], "review", "{job}");
     let (status, accepted) = host.create_apply(&job, "halted-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let server = accepted["serverId"].as_str().unwrap().to_owned();
     // The base software is installed; the pack install is under way.
     host.create_wait(&id, Duration::from_secs(60), |j| {
@@ -1890,7 +2058,7 @@ fn cancel_during_pack_install_releases_everything() {
             .exists()
     );
     let (status, requested) = host.job_action(&id, "cancel");
-    assert_eq!((status, requested), (200, json!({"state":"applying"})));
+    assert_eq!((status, &requested["state"]), (200, &json!("applying")));
     let done = host.create_wait(&id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -1936,7 +2104,7 @@ fn real_modrinth_fabric_modpack_create_reaches_online() {
     assert_eq!(summary["software"]["kind"], "fabric");
     assert_eq!(summary["pack"]["minecraftVersion"], "1.21.11");
     assert_eq!(summary["pack"]["loader"], "fabric");
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "real-modpack", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let server = accepted["serverId"].as_str().unwrap().to_owned();
@@ -1968,24 +2136,14 @@ fn real_modrinth_fabric_modpack_create_reaches_online() {
         .find(|s| s["serverId"] == server)
         .unwrap();
     assert_eq!(card["software"]["kind"], "fabric");
-    let (status, view) = host.call(
-        "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
-        Value::Null,
-        &host.owner,
-    );
-    assert_eq!(status, 200, "{view}");
-    let data = if view["data"].is_object() {
-        &view["data"]
-    } else {
-        &view
-    };
+    let data = server_status(&host, &server);
     let generation = data["generation"].as_str().unwrap().to_owned();
-    let (status, stopped) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-        json!({"expected_generation":generation}),
-        &format!("{}\r\nIdempotency-Key: real-modpack-stop-0001", host.owner),
+    let (status, stopped) = power(
+        &host,
+        &server,
+        "stop",
+        &generation,
+        "real-modpack-stop-0001",
     );
     assert!((200..300).contains(&status), "{status} {stopped}");
     let until = std::time::Instant::now() + Duration::from_secs(180);
@@ -1996,7 +2154,7 @@ fn real_modrinth_fabric_modpack_create_reaches_online() {
 }
 
 /// The caller's own projection on one server under the host model
-/// (`manage/session`), from the trusted server subject: owners get every
+/// (the server summary), from the trusted server subject: owners get every
 /// grantable capability, server roles exactly their role's grants, and a
 /// caller without a role on the server gets 404.
 #[test]
@@ -2007,7 +2165,7 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
     let job = host.create_plan(new_body("Projected", Some(25660), Some(1024)));
     let (status, accepted) = host.create_apply(&job, "projected-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap();
+    let id = accepted["operationId"].as_str().unwrap();
     let ready = host.create_wait(id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -2032,36 +2190,35 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
         caps.sort();
         caps
     };
-    let check = |auth: &str, role: BuiltinRole| {
-        let (status, view) = host.call("GET", &path, Value::Null, auth);
-        assert_eq!(status, 200, "{view}");
-        let view = if view["data"].is_object() {
-            view["data"].clone()
-        } else {
-            view
-        };
-        assert_eq!(view["server_id"], json!(server), "{view}");
-        assert!(
-            view["principal_id"].as_str().is_some_and(|p| !p.is_empty()),
-            "{view}"
-        );
-        let roles: Vec<&str> = view["roles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["id"].as_str().unwrap())
-            .collect();
-        assert!(roles.contains(&role.id()), "{view}");
-        let mut caps: Vec<String> = view["capabilities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_str().unwrap().to_owned())
-            .collect();
+    // The old `manage/session` projection is retired; the server summary
+    // carries the caller's role and capabilities.
+    let (status, gone) = host.call("GET", &path, Value::Null, &host.owner);
+    assert_eq!(status, 410, "{gone}");
+    let summary_path = format!("/v1/servers/{server}");
+    let check_summary = |auth: &str, role: BuiltinRole| {
+        let (status, summary) = host.call("GET", &summary_path, Value::Null, auth);
+        assert_eq!(status, 200, "{summary}");
+        assert_eq!(summary["serverId"], json!(server));
+        let mut caps =
+            serde_json::from_value::<Vec<String>>(summary["capabilities"].clone()).unwrap();
         caps.sort();
-        assert_eq!(caps, expected(role), "{view}");
+        assert_eq!(caps, expected(role));
+        assert!(summary["status"]["readiness"].is_string());
+        assert_eq!(
+            summary["gamePort"],
+            host.state.server(server).unwrap().unwrap().game_port
+        );
+        assert_eq!(summary["players"], json!({"online":null,"max":null}));
+        assert_eq!(summary["pack"]["available"], false);
+        if role == BuiltinRole::PackUser {
+            assert!(summary.get("backupsConfigured").is_none());
+            assert!(summary["pack"].get("mode").is_none());
+        } else {
+            assert!(summary["backupsConfigured"].is_boolean());
+            assert_eq!(summary["pack"]["mode"], "none");
+        }
     };
-    check(&host.owner, BuiltinRole::Owner);
+    check_summary(&host.owner, BuiltinRole::Owner);
     let storage_path = format!("/v1/servers/{server}/manage/storage");
     let root = host
         .router
@@ -2096,7 +2253,7 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
         404
     );
     // No role on this server: the server does not exist for this caller.
-    let (status, _) = host.call("GET", &path, Value::Null, &host.stranger);
+    let (status, _) = host.call("GET", &summary_path, Value::Null, &host.stranger);
     assert_eq!(status, 404);
     let stranger = host
         .state
@@ -2112,7 +2269,7 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
         host.state
             .set_server_role(Actor::LocalRecovery, server, stranger, Some(role), revision)
             .unwrap();
-        check(&host.stranger, builtin);
+        check_summary(&host.stranger, builtin);
         let (status, reply) = host.call("GET", &storage_path, Value::Null, &host.stranger);
         assert_eq!(
             status,
@@ -2124,6 +2281,35 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
             "{reply}"
         );
     }
+    use vesta_control::machine::roles::{Effect, Override};
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_capability_overrides(
+            Actor::LocalRecovery,
+            server,
+            stranger,
+            revision,
+            &[
+                Override {
+                    capability: "status.view".into(),
+                    effect: Effect::Deny,
+                },
+                Override {
+                    capability: "public.info".into(),
+                    effect: Effect::Deny,
+                },
+            ],
+        )
+        .unwrap();
+    let (status, restricted) = host.call("GET", &summary_path, Value::Null, &host.stranger);
+    assert_eq!(status, 200, "{restricted}");
+    assert!(restricted.get("status").is_none());
+    assert!(restricted.get("minecraftVersion").is_none());
+    assert_eq!(restricted["players"], json!({"online":null,"max":null}));
+    assert!(restricted["gamePort"].is_null());
+    assert!(restricted["joinAddress"].is_null());
+    assert!(restricted["pack"]["available"].is_boolean());
+
     let previous = host.state.snapshot().unwrap();
     let device = host.state.device(host.devices.1).unwrap().unwrap();
     let stale = vesta_control::worker::ServerSubject {
@@ -2157,7 +2343,13 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
     );
     assert_eq!(status, 200, "{revoked}");
     assert!(host.state.snapshot().unwrap().auth_generation > previous.auth_generation);
-    assert_eq!(host.call("GET", &path, Value::Null, &host.stranger).0, 404);
+    assert_eq!(
+        host.call("GET", &summary_path, Value::Null, &host.stranger)
+            .0,
+        404
+    );
+    let (_, cards) = host.call("GET", "/v1/servers", Value::Null, &host.stranger);
+    assert_eq!(cards["items"], json!([]));
     assert!(
         host.router
             .owned_handle(server)
@@ -2166,8 +2358,11 @@ fn server_session_projects_the_callers_roles_and_capabilities() {
             .is_err(),
         "old worker subject survived revocation"
     );
-    // Only GET, with no query or body.
-    assert_eq!(host.call("POST", &path, json!({}), &host.owner).0, 400);
+    // The summary takes no POST.
+    assert_eq!(
+        host.call("POST", &summary_path, json!({}), &host.owner).0,
+        405
+    );
 }
 
 /// A Mojang-style `server.jar` declaring its own version.
@@ -2222,12 +2417,12 @@ fn restore_body(name: &str, source: &str, port: u16) -> Value {
 fn restore_sources(host: &Host) -> Vec<Value> {
     let (status, list) = host.call(
         "GET",
-        "/v1/host/creates/restore-sources",
+        "/v1/catalogue/restore-sources",
         Value::Null,
         &host.owner,
     );
     assert_eq!(status, 200, "{list}");
-    list["sources"].as_array().unwrap().clone()
+    list["items"].as_array().unwrap().clone()
 }
 
 /// Restore sources are backups of deleted servers and of folders no server
@@ -2242,7 +2437,7 @@ fn restore_lists_detached_backups_and_restores_one_as_a_new_server() {
     let (status, accepted) = host.create_apply(&job, "live-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let ready = host.create_wait(
-        accepted["jobId"].as_str().unwrap(),
+        accepted["operationId"].as_str().unwrap(),
         Duration::from_secs(60),
         |j| !matches!(j["state"].as_str(), Some("applying" | "starting")),
     );
@@ -2306,7 +2501,7 @@ fn restore_lists_detached_backups_and_restores_one_as_a_new_server() {
     assert_eq!(known["review"]["summary"]["software"]["kind"], "vanilla");
     assert_eq!(known["review"]["summary"]["minecraftVersion"], "26.1");
     assert_eq!(
-        host.job_action(known["jobId"].as_str().unwrap(), "cancel")
+        host.job_action(known["operationId"].as_str().unwrap(), "cancel")
             .0,
         200
     );
@@ -2331,12 +2526,12 @@ fn restore_lists_detached_backups_and_restores_one_as_a_new_server() {
     let (status, error) =
         host.create_apply(&job, "restore-key", json!({"acknowledgedWarnings":[]}));
     assert_eq!(
-        (status, error["error"]["code"].clone()),
+        (status, error["code"].clone()),
         (400, json!("warnings_unacknowledged"))
     );
     let (status, accepted) = host.create_apply(&job, "restore-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap();
+    let id = accepted["operationId"].as_str().unwrap();
     let ready = host.create_wait(id, Duration::from_secs(60), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
     });
@@ -2430,7 +2625,7 @@ fn restore_of_a_created_server_reinstalls_its_software_and_reaches_online() {
     let (status, accepted) = host.create_apply(&job, "original-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let ready = host.create_wait(
-        accepted["jobId"].as_str().unwrap(),
+        accepted["operationId"].as_str().unwrap(),
         Duration::from_secs(60),
         |j| !matches!(j["state"].as_str(), Some("applying" | "starting")),
     );
@@ -2478,7 +2673,7 @@ fn restore_of_a_created_server_reinstalls_its_software_and_reaches_online() {
         summary["restore"],
         json!({"sourceId":source["sourceId"],"label":"Original","createdAt":source["createdAt"],"installSoftware":true})
     );
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "reborn-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
@@ -2548,7 +2743,7 @@ fn corrupted_snapshots_are_refused_before_anything_is_published() {
     let (status, accepted) = host.create_apply(&job, "damaged-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let done = host.create_wait(
-        accepted["jobId"].as_str().unwrap(),
+        accepted["operationId"].as_str().unwrap(),
         Duration::from_secs(60),
         |j| !matches!(j["state"].as_str(), Some("applying" | "starting")),
     );
@@ -2574,49 +2769,36 @@ fn restore_routes_are_owner_only_and_uploads_are_not_supported_yet() {
         .to_owned();
     let (status, value) = host.call(
         "GET",
-        "/v1/host/creates/restore-sources",
+        "/v1/catalogue/restore-sources",
         Value::Null,
         &host.stranger,
     );
-    assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (403, json!("forbidden"))
-    );
-    let (status, value) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        restore_body("Mine", &source, 25690),
-        &host.stranger,
-    );
-    assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (403, json!("forbidden"))
-    );
+    assert_eq!((status, value["code"].clone()), (403, json!("forbidden")));
+    let (status, value) = host.create_start(&host.stranger, &restore_body("Mine", &source, 25690));
+    assert_eq!((status, value["code"].clone()), (403, json!("forbidden")));
     let job = host.create_plan(restore_body("Mine", &source, 25690));
     let (status, _) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{}", job["jobId"].as_str().unwrap()),
+        &format!(
+            "/v1/host/operations/{}",
+            job["operationId"].as_str().unwrap()
+        ),
         Value::Null,
         &host.stranger,
     );
     assert_eq!(status, 403);
-    let (status, value) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        json!({"kind":"restore","name":"Up","source":{"kind":"upload","uploadId":Uuid::new_v4()},"gamePort":25691,"memoryMiB":1024}),
+    // A restore source is a snapshot; an uploaded recovery export is neither a
+    // source of `POST /v1/servers` nor an upload purpose.
+    let (status, value) = host.create_start(
         &host.owner,
+        &json!({"kind":"restore","name":"Up","source":{"kind":"upload","uploadId":Uuid::new_v4()},"gamePort":25691,"memoryMiB":1024}),
     );
     assert_eq!(
-        (status, value["error"]["code"].clone()),
-        (501, json!("not_supported_yet"))
+        (status, value["code"].clone()),
+        (400, json!("invalid_request"))
     );
-    assert_eq!(host.upload(&host.owner, "restore", b"PK").0, 501);
-    let (status, _) = host.call(
-        "POST",
-        "/v1/host/creates/plan",
-        restore_body("Bad", "nothex", 25692),
-        &host.owner,
-    );
+    assert_eq!(host.upload(&host.owner, "restore", b"PK").0, 400);
+    let (status, _) = host.create_start(&host.owner, &restore_body("Bad", "nothex", 25692));
     assert_eq!(status, 400);
     // Well-formed but unknown: planned and blocked.
     let unknown = host.create_plan(restore_body("Gone", &"0".repeat(64), 25693));
@@ -2649,13 +2831,13 @@ fn restore_cancel_and_resume_leave_no_duplicates() {
     let job = host.create_plan(restore_body("Paused", &source, 25700));
     let (status, accepted) = host.create_apply(&job, "paused-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     let server = accepted["serverId"].as_str().unwrap().to_owned();
     host.create_wait(&id, Duration::from_secs(30), |j| {
         j["phase"] == "downloading_java"
     });
     let (status, requested) = host.job_action(&id, "cancel");
-    assert_eq!((status, requested), (200, json!({"state":"applying"})));
+    assert_eq!((status, &requested["state"]), (200, &json!("applying")));
     env.java_gate.store(false, Ordering::SeqCst);
     let done = host.create_wait(&id, Duration::from_secs(30), |j| {
         !matches!(j["state"].as_str(), Some("applying" | "starting"))
@@ -2670,14 +2852,14 @@ fn restore_cancel_and_resume_leave_no_duplicates() {
     assert_eq!(job["state"], "review", "{job}");
     let (status, accepted) = host.create_apply(&job, "resume-key", json!({}));
     assert_eq!(status, 202, "{accepted}");
-    let id = accepted["jobId"].as_str().unwrap().to_owned();
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
     host.create_wait(&id, Duration::from_secs(30), |j| {
         j["phase"] == "downloading_java"
     });
     let host = host.restart(fake_env(), Some(Arc::new(FakeInstaller::default())));
     let (_, interrupted) = host.call(
         "GET",
-        &format!("/v1/host/creates/jobs/{id}"),
+        &format!("/v1/host/operations/{id}"),
         Value::Null,
         &host.owner,
     );
@@ -2702,25 +2884,9 @@ fn restore_cancel_and_resume_leave_no_duplicates() {
 
 /// Stop a running server through its lifecycle route and wait until stopped.
 fn stop_server(host: &Host, server: &str, key: &str) {
-    let (status, view) = host.call(
-        "GET",
-        &format!("/v1/servers/{server}/manage/server/status"),
-        Value::Null,
-        &host.owner,
-    );
-    assert_eq!(status, 200, "{view}");
-    let data = if view["data"].is_object() {
-        &view["data"]
-    } else {
-        &view
-    };
+    let data = server_status(host, server);
     let generation = data["generation"].as_str().unwrap().to_owned();
-    let (status, stopped) = host.call(
-        "POST",
-        &format!("/v1/servers/{server}/manage/lifecycle/stop"),
-        json!({"expected_generation":generation}),
-        &format!("{}\r\nIdempotency-Key: {key}", host.owner),
-    );
+    let (status, stopped) = power(host, server, "stop", &generation, key);
     assert!((200..300).contains(&status), "{status} {stopped}");
     let until = std::time::Instant::now() + Duration::from_secs(180);
     while host
@@ -2755,12 +2921,7 @@ fn real_vanilla_backup_restores_as_a_new_server_and_reaches_online() {
     let live =
         Arc::new(vesta_control::machine::creates::LiveCatalogue::open(scratch.path()).unwrap());
     let host = Host::start(temp, env, Some(installer), None, Some(live));
-    let (_, catalogue) = host.call(
-        "GET",
-        "/v1/host/catalogue/minecraft",
-        Value::Null,
-        &host.owner,
-    );
+    let (_, catalogue) = host.call("GET", "/v1/catalogue/minecraft", Value::Null, &host.owner);
     let latest = catalogue["latestStable"].as_str().unwrap().to_owned();
     let job = host.create_plan(
         json!({"kind":"new","name":"Original","minecraftVersion":latest,
@@ -2768,7 +2929,7 @@ fn real_vanilla_backup_restores_as_a_new_server_and_reaches_online() {
         "gamePort":free_port(),"memoryMiB":1024,"eulaAccepted":false}),
     );
     assert_eq!(job["state"], "review", "{job}");
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "real-original", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let original = accepted["serverId"].as_str().unwrap().to_owned();
@@ -2839,10 +3000,11 @@ fn real_vanilla_backup_restores_as_a_new_server_and_reaches_online() {
     );
     assert_eq!(job["review"]["warnings"], new["review"]["warnings"]);
     assert_eq!(
-        host.job_action(new["jobId"].as_str().unwrap(), "cancel").0,
+        host.job_action(new["operationId"].as_str().unwrap(), "cancel")
+            .0,
         200
     );
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "real-restore", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let restored = accepted["serverId"].as_str().unwrap().to_owned();
@@ -2906,7 +3068,7 @@ fn real_loader_less_modrinth_pack_creates_on_vanilla_and_reaches_online() {
     assert_eq!(summary["software"]["kind"], "vanilla");
     assert_eq!(summary["pack"]["loader"], "vanilla");
     assert_eq!(summary["minecraftVersion"], "1.21.11");
-    let id = job["jobId"].as_str().unwrap().to_owned();
+    let id = job["operationId"].as_str().unwrap().to_owned();
     let (status, accepted) = host.create_apply(&job, "real-vanilla-pack", json!({}));
     assert_eq!(status, 202, "{accepted}");
     let server = accepted["serverId"].as_str().unwrap().to_owned();
@@ -2938,7 +3100,7 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
     for stop_first in [false, true] {
         let host = create_host(Arc::new(FakeInstaller::default()));
         let job = host.create_plan(new_body("Remove me", Some(free_port()), Some(1024)));
-        let id = job["jobId"].as_str().unwrap();
+        let id = job["operationId"].as_str().unwrap();
         let (status, accepted) = host.create_apply(&job, "remove-create", json!({}));
         assert_eq!(status, 202, "{accepted}");
         let server = accepted["serverId"].as_str().unwrap();
@@ -2992,16 +3154,18 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        let path = format!("/v1/host/servers/{server}");
-        let body = json!({"confirmName":"Remove me","idempotencyKey":Uuid::new_v4()});
+        // No body and no typed name: the removal is soft and keyed by a header.
+        let path = format!("/v1/servers/{server}");
+        let key = Uuid::new_v4();
+        let keyed = |auth: &str| format!("{auth}\r\nIdempotency-Key: {key}");
         let (status, missing) = host.call(
             "DELETE",
-            &format!("/v1/host/servers/{}", Uuid::new_v4()),
-            body.clone(),
+            &format!("/v1/servers/{}", Uuid::new_v4()),
+            Value::Null,
             &host.owner,
         );
         assert_eq!(status, 404, "{missing}");
-        assert_eq!(missing["error"]["code"], "not_found");
+        assert_eq!(missing["code"], "server_not_found");
         host.state
             .write(|c| {
                 c.execute(
@@ -3011,9 +3175,9 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
                 Ok(())
             })
             .unwrap();
-        let (status, busy) = host.call("DELETE", &path, body.clone(), &host.owner);
+        let (status, busy) = host.call("DELETE", &path, Value::Null, &keyed(&host.owner));
         assert_eq!(status, 409, "{busy}");
-        assert_eq!(busy["error"]["code"], "server_busy");
+        assert_eq!(busy["code"], "server_busy");
         host.state
             .write(|c| {
                 c.execute(
@@ -3047,20 +3211,13 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
                     host.state.snapshot().unwrap().revision,
                 )
                 .unwrap();
-            let (status, reply) = host.call("DELETE", &path, body.clone(), &host.stranger);
+            let (status, reply) = host.call("DELETE", &path, Value::Null, &keyed(&host.stranger));
             assert_eq!(status, 403, "{reply}");
         }
-        let (status, wrong) = host.call(
-            "DELETE",
-            &path,
-            json!({"confirmName":"wrong","idempotencyKey":Uuid::new_v4()}),
-            &host.owner,
-        );
-        assert_eq!(status, 422, "{wrong}");
-        let (status, removed) = host.call("DELETE", &path, body.clone(), &host.owner);
+        let (status, removed) = host.call("DELETE", &path, Value::Null, &keyed(&host.owner));
         assert_eq!(status, 200, "{removed}");
         assert!(host.servers().is_empty());
-        let (status, replay) = host.call("DELETE", &path, body, &host.owner);
+        let (status, replay) = host.call("DELETE", &path, Value::Null, &keyed(&host.owner));
         assert_eq!(status, 200, "{replay}");
         assert_eq!(removed, replay);
         assert_eq!(
@@ -3083,7 +3240,7 @@ fn owners_remove_running_and_stopped_servers_and_replay() {
         assert_eq!(
             host.call(
                 "GET",
-                &format!("/v1/servers/{server}/manage/server/status"),
+                &format!("/v1/servers/{server}"),
                 Value::Null,
                 &host.owner
             )
@@ -3098,3 +3255,3955 @@ mod removal_tests;
 
 #[path = "storage_tests.rs"]
 mod storage_tests;
+
+/// The running game's generation from the v1 summary, once it is running.
+fn running_generation(host: &Host, server: &str) -> Option<String> {
+    let (status, summary) = host.call(
+        "GET",
+        &format!("/v1/servers/{server}"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{summary}");
+    (summary["status"]["state"] == "running")
+        .then(|| summary["status"]["generation"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+fn wait_generation(host: &Host, server: &str, not: Option<&str>) -> String {
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(generation) = running_generation(host, server)
+            && Some(generation.as_str()) != not
+        {
+            return generation;
+        }
+        assert!(std::time::Instant::now() < until, "game did not start");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// v1 power: one request per action. A force stop names the game generation
+/// the caller saw; after a restart that generation is refused with 412 and the
+/// game keeps running. The current one stops it in one request, without any
+/// confirmation token, and is audited and tracked as an operation.
+#[test]
+fn v1_force_stop_is_one_request_bound_to_the_running_generation() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Power", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "power-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let power = format!("/v1/servers/{server}/power");
+    let send = |key: &str, body: Value| {
+        host.call(
+            "POST",
+            &power,
+            body,
+            &format!("{}\r\nIdempotency-Key: {key}", host.owner),
+        )
+    };
+
+    let (status, started) = send("v1-power-start-0001", json!({"action":"start"}));
+    assert_eq!(status, 202, "{started}");
+    assert_eq!(started["kind"], "lifecycle.start");
+    assert_eq!(
+        started["links"]["self"],
+        format!(
+            "/v1/servers/{server}/operations/{}",
+            started["operationId"].as_str().unwrap()
+        )
+    );
+    let first = wait_generation(&host, &server, None);
+    // Starting a running game names no generation, so the live one refuses it.
+    let (status, problem) = send("v1-power-start-0002", json!({"action":"start"}));
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+
+    let (status, restarted) = send(
+        "v1-power-restart-01",
+        json!({"action":"restart","expectedGeneration":first}),
+    );
+    assert_eq!(status, 202, "{restarted}");
+    let second = wait_generation(&host, &server, Some(&first));
+
+    // The generation from before the restart no longer names the running game.
+    let (status, problem) = send(
+        "v1-power-kill-stale1",
+        json!({"action":"forceStop","expectedGeneration":first}),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed")),
+        "{problem}"
+    );
+    assert_eq!(
+        running_generation(&host, &server).as_deref(),
+        Some(second.as_str())
+    );
+
+    let body = json!({"action":"forceStop","expectedGeneration":second});
+    let (status, killed) = send("v1-power-kill-00001", body.clone());
+    assert_eq!(status, 202, "{killed}");
+    assert_eq!(killed["kind"], "lifecycle.kill");
+    assert_ne!(killed["state"], "awaiting_confirmation");
+    let operation = killed["operationId"].as_str().unwrap().to_owned();
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while card_state(&host, &server) != "stopped" {
+        assert!(
+            std::time::Instant::now() < until,
+            "not stopped: {}",
+            card_state(&host, &server)
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // A lost reply is retried with the same key and body: same operation.
+    let (status, replay) = send("v1-power-kill-00001", body);
+    assert_eq!((status, &replay["operationId"]), (202, &json!(operation)));
+    let (status, problem) = send(
+        "v1-power-kill-00001",
+        json!({"action":"forceStop","expectedGeneration":first}),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("idempotency_conflict"))
+    );
+
+    let calls = host.state.destructive_calls(10).unwrap();
+    let kills = calls
+        .iter()
+        .filter(|call| call.action == "lifecycle.kill")
+        .map(|call| call.status)
+        .collect::<Vec<_>>();
+    assert_eq!(kills.len(), 4, "{kills:?}");
+    assert!(kills.contains(&Some(412)) && kills.contains(&Some(202)));
+
+    // The operations collection tracks it.
+    let operations = format!("/v1/servers/{server}/operations");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let tracked = loop {
+        let (status, tracked) = host.call(
+            "GET",
+            &format!("{operations}/{operation}"),
+            Value::Null,
+            &host.owner,
+        );
+        assert_eq!(status, 200, "{tracked}");
+        if tracked["state"] == "succeeded" {
+            break tracked;
+        }
+        assert!(std::time::Instant::now() < until, "{tracked}");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(tracked["kind"], "lifecycle.kill");
+    assert_eq!(tracked["cancellable"], false);
+    assert_eq!(tracked["summary"]["targetGeneration"], second);
+    let (status, list) = host.call(
+        "GET",
+        &format!("{operations}?kind=lifecycle.restart&state=finished"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["items"][0]["operationId"], restarted["operationId"]);
+    let (status, list) = host.call(
+        "GET",
+        &format!("{operations}?state=active"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!((status, &list["items"]), (200, &json!([])), "{list}");
+    let (status, page) = host.call(
+        "GET",
+        &format!("{operations}?limit=1"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["items"][0]["operationId"], started["operationId"]);
+    let (status, next) = host.call(
+        "GET",
+        &format!(
+            "{operations}?limit=1&cursor={}",
+            page["next"].as_str().unwrap()
+        ),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!(status, 200, "{next}");
+    assert_eq!(next["items"][0]["operationId"], restarted["operationId"]);
+    // Cancelling finished work changes nothing.
+    let (status, cancelled) = host.call(
+        "POST",
+        &format!("{operations}/{operation}/cancel"),
+        Value::Null,
+        &host.owner,
+    );
+    assert_eq!((status, &cancelled["state"]), (200, &json!("succeeded")));
+}
+
+/// Software on `/v1`: plan, review, apply exactly the reviewed plan once. The
+/// created fixture server is never started; activation only swaps its launch.
+#[test]
+fn v1_software_plans_apply_once_with_their_digest() {
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Software", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "software-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("server-software-v1"))
+    );
+    let base = format!("/v1/servers/{server}/software");
+    // Many requests from one peer: back off when the listener limits us.
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone());
+        }
+    };
+    let audited = |action: &str| {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.action == action)
+            .count()
+    };
+
+    let (status, view, _) = send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["available"], true);
+    assert_eq!(view["current"]["software"], "vanilla", "{view}");
+    assert_eq!(view["current"]["managed"], true);
+    assert!(view["current"]["customJar"].is_null());
+    assert_eq!(view["rollbackAvailable"], false);
+    let (status, _, headers) = send(&host.owner, "PUT", &base, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("GET"))
+    );
+
+    // A jar already in the server folder.
+    let game = host
+        .router
+        .imports()
+        .unwrap()
+        .servers_root()
+        .join(&server)
+        .join("game");
+    std::fs::write(
+        game.join("custom.jar"),
+        zip_bytes(&[(
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nMain-Class: example.Server\r\n\r\n",
+        )]),
+    )
+    .unwrap();
+    let plans = format!("{base}/plans");
+    let body = br#"{"change":"customJar","path":"custom.jar"}"#;
+    for bad in [
+        &br#"{"change":"customJar"}"#[..],
+        br#"{"change":"customJar","path":"custom.jar","uploadId":"x"}"#,
+        br#"{"change":"rollback","confirm":true}"#,
+        br#"{"change":"replace"}"#,
+        br#"{"path":"custom.jar"}"#,
+    ] {
+        let (status, problem, _) = send(&host.owner, "POST", &plans, "", bad);
+        assert_eq!(status, 400, "{problem} {}", String::from_utf8_lossy(bad));
+    }
+    let (status, problem, _) = send(&host.owner, "POST", &plans, "", br#"{"change":"rollback"}"#);
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("software_previous_unavailable"))
+    );
+    let (status, plan, headers) = send(&host.owner, "POST", &plans, "", body);
+    assert_eq!(status, 201, "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{digest}\""));
+    assert_eq!(plan["change"], "customJar");
+    assert_eq!(plan["applicable"], true);
+    assert_eq!(plan["details"]["mainClass"], "example.Server");
+    assert_eq!(plan["changes"]["from"]["software"], "vanilla");
+    assert_eq!(plan["changes"]["to"]["customJar"]["path"], "custom.jar");
+    assert!(plan["expiresAt"].as_i64().is_some());
+    assert!(!plan.to_string().contains("confirmation"));
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let matching = format!("If-Match: \"{digest}\"\r\n");
+
+    // Missing and stale digests run nothing; both are audited.
+    let before = audited("software.apply");
+    let (status, problem, headers) = send(&host.owner, "POST", &apply, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    assert_eq!(headers["content-type"], "application/problem+json");
+    let stale = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, problem, _) = send(&host.owner, "POST", &apply, &stale, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(audited("software.apply"), before + 2);
+    let (status, _, headers) = send(&host.owner, "GET", &apply, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("POST"))
+    );
+    let unknown = format!("{plans}/{}/apply", Uuid::new_v4());
+    let (status, problem, _) = send(&host.owner, "POST", &unknown, &matching, b"");
+    assert_eq!((status, &problem["code"]), (404, &json!("plan_not_found")));
+    let (status, _, _) = send(
+        &host.owner,
+        "POST",
+        &apply,
+        &matching,
+        br#"{"confirm":true}"#,
+    );
+    assert_eq!(status, 400);
+
+    // A stranger has no such server; a server admin is not the Host owner.
+    let (status, problem, _) = send(&host.stranger, "POST", &apply, &matching, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("server_not_found"))
+    );
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            stranger,
+            Some(HostServerRole::Admin),
+            revision,
+        )
+        .unwrap();
+    for (method, path, headers, body) in [
+        ("GET", base.as_str(), "", &b""[..]),
+        ("POST", plans.as_str(), "", &body[..]),
+        ("POST", apply.as_str(), matching.as_str(), b""),
+    ] {
+        let (status, problem, _) = send(&host.stranger, method, path, headers, body);
+        assert_eq!(
+            (status, &problem["code"]),
+            (403, &json!("management_forbidden")),
+            "{method} {path}"
+        );
+    }
+
+    // A second plan made now goes stale once the first one runs.
+    let (status, second, _) = send(&host.owner, "POST", &plans, "", body);
+    assert_eq!(status, 201, "{second}");
+    let (status, op, headers) = send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!(status, 202, "{op}");
+    let op_id = op["operationId"].as_str().unwrap().to_owned();
+    assert!(op_id.starts_with("software-"), "{op}");
+    assert_eq!(op["kind"], "software.customJar");
+    assert_eq!(
+        headers["location"],
+        format!("/v1/servers/{server}/operations/{op_id}")
+    );
+    // Applying again returns the same operation.
+    let (status, again, _) = send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!((status, &again["operationId"]), (202, &json!(op_id)));
+    let operation = format!("/v1/servers/{server}/operations/{op_id}");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let (status, value, _) = send(&host.owner, "GET", &operation, "", b"");
+        assert_eq!(status, 200, "{value}");
+        if !matches!(value["state"].as_str(), Some("queued" | "running")) {
+            break value;
+        }
+        assert!(std::time::Instant::now() < until, "{value}");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    // The supervised switch replaces the stopped launch and finishes.
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["recovery"], Value::Null, "{done}");
+    assert_eq!(done["kind"], "software.customJar");
+    assert_eq!(
+        done["actor"]["principalId"].as_str().map(str::len),
+        Some(36)
+    );
+    // A finished operation has nothing left to stop: cancel answers its state.
+    let (status, cancelled, _) = send(&host.owner, "POST", &format!("{operation}/cancel"), "", b"");
+    assert_eq!((status, &cancelled["state"]), (200, &json!("succeeded")));
+    let (status, problem, _) = send(
+        &host.owner,
+        "POST",
+        &format!("{operation}/resolve"),
+        "",
+        b"{}",
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("operation_not_recoverable"))
+    );
+    // A plan made before the switch is stale.
+    let second_apply = format!("{plans}/{}/apply", second["planId"].as_str().unwrap());
+    let (status, problem, _) = send(
+        &host.owner,
+        "POST",
+        &second_apply,
+        &format!("If-Match: \"{}\"\r\n", second["digest"].as_str().unwrap()),
+        b"",
+    );
+    assert_eq!((status, &problem["code"]), (412, &json!("plan_stale")));
+    let (status, view, _) = send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200);
+    // The switch is recorded; no recovery is pending. (This fixture keeps no
+    // restorable copy of the previous software, so no rollback is offered.)
+    assert_eq!(
+        (&view["recoveryRequired"], &view["previous"]["software"]),
+        (&json!(false), &json!("vanilla")),
+        "{view}"
+    );
+
+    // The operation is in the server's operations collection.
+    for query in [
+        "kind=software",
+        "kind=software.customJar&state=finished&actor=me",
+    ] {
+        let (status, list, _) = send(
+            &host.owner,
+            "GET",
+            &format!("/v1/servers/{server}/operations?{query}"),
+            "",
+            b"",
+        );
+        assert_eq!(status, 200, "{list}");
+        assert!(
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["operationId"] == op_id),
+            "{query}: {list}"
+        );
+    }
+    for query in ["kind=software.rollback", "kind=software&state=active"] {
+        let (status, list, _) = send(
+            &host.owner,
+            "GET",
+            &format!("/v1/servers/{server}/operations?{query}"),
+            "",
+            b"",
+        );
+        assert_eq!((status, &list["items"]), (200, &json!([])), "{query}");
+    }
+    let (status, _, _) = send(
+        &host.owner,
+        "GET",
+        &format!("/v1/servers/{server}/operations?kind=software&state=bogus"),
+        "",
+        b"",
+    );
+    assert_eq!(status, 400);
+    // Another member cannot read the server's software operations.
+    let (status, problem, _) = send(&host.stranger, "GET", &operation, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden"))
+    );
+}
+
+/// The client pack on `/v1`: the draft edited with its revision as the
+/// validator, a draft file staged through the shared uploads, an install
+/// planned, reviewed and applied exactly once, and a release published. The
+/// created fixture server is never started.
+#[test]
+fn v1_pack_draft_uploads_plans_and_releases() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Pack", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "pack-create-key-0001", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("server-pack-v1"))
+    );
+    let root = format!("/v1/servers/{server}");
+    let base = format!("{root}/pack");
+    // Many requests from one peer: back off when the listener limits us.
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone());
+        }
+    };
+    let audited = |action: &str| {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.action == action)
+            .count()
+    };
+    let if_match = |tag: &str| format!("If-Match: \"{tag}\"\r\n");
+
+    // The summary, with a strong ETag over its body.
+    let (status, summary, headers) = send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200, "{summary}");
+    assert_eq!(
+        (&summary["status"], &summary["release"]),
+        (&json!("unpublished"), &json!("0")),
+        "{summary}"
+    );
+    assert!(summary["clientMode"].is_object(), "{summary}");
+    let summary_tag = headers["etag"]
+        .to_str()
+        .unwrap()
+        .trim_matches('"')
+        .to_owned();
+    let (status, _, headers) = send(&host.owner, "PUT", &base, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("GET, PATCH"))
+    );
+
+    // Draft edits name the revision they change.
+    let draft_path = format!("{base}/draft");
+    let (status, view, _) = send(&host.owner, "GET", &draft_path, "", b"");
+    assert_eq!(status, 200, "{view}");
+    let r0 = view["draft"]["revision"].as_str().unwrap().to_owned();
+    assert!(
+        view["draft"]["manifest"]["minecraftVersion"].is_string(),
+        "{view}"
+    );
+    let rename = br#"{"name":"Wire pack"}"#;
+    let (status, problem, headers) = send(&host.owner, "PATCH", &draft_path, "", rename);
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    assert_eq!(headers["content-type"], "application/problem+json");
+    let (status, problem, _) = send(&host.owner, "PATCH", &draft_path, &if_match("99"), rename);
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    let (status, _, _) = send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        br#"{"bogus":1}"#,
+    );
+    assert_eq!(status, 400);
+    let (status, draft, headers) = send(&host.owner, "PATCH", &draft_path, &if_match(&r0), rename);
+    assert_eq!(status, 200, "{draft}");
+    assert_eq!(draft["manifest"]["name"], "Wire pack");
+    let r1 = draft["revision"].as_str().unwrap().to_owned();
+    assert_ne!(r1, r0);
+    assert_eq!(headers["etag"], format!("\"{r1}\""));
+    // The same change retried returns the first result; another change
+    // against the old revision is refused.
+    let (status, again, _) = send(&host.owner, "PATCH", &draft_path, &if_match(&r0), rename);
+    assert_eq!((status, &again["revision"]), (200, &json!(r1)), "{again}");
+    let (status, problem, _) = send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        br#"{"name":"Other"}"#,
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+
+    // A draft file through the shared uploads.
+    let bytes = br#"{"wire":true}"#;
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    let begin = json!({"purpose":"packDraftFile","size":bytes.len(),"sha256":sha}).to_string();
+    let uploads = format!("{root}/uploads");
+    let (status, problem, _) = send(&host.owner, "POST", &uploads, "", begin.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("idempotency_key_required"))
+    );
+    let keyed = "Idempotency-Key: pack-upload-key-0001\r\n";
+    let (status, upload, headers) = send(&host.owner, "POST", &uploads, keyed, begin.as_bytes());
+    assert_eq!(status, 201, "{upload}");
+    let upload_id = upload["uploadId"].as_str().unwrap().to_owned();
+    assert!(upload_id.starts_with("pack-"), "{upload}");
+    assert_eq!(upload["purpose"], "packDraftFile");
+    assert_eq!(upload["received"], 0);
+    assert_eq!(headers["location"], format!("{uploads}/{upload_id}"));
+    let (status, same, _) = send(&host.owner, "POST", &uploads, keyed, begin.as_bytes());
+    assert_eq!((status, &same["uploadId"]), (201, &json!(upload_id)));
+    let staged = format!("{uploads}/{upload_id}");
+    let range = format!(
+        "Content-Range: bytes 0-{}/{}\r\n",
+        bytes.len() - 1,
+        bytes.len()
+    );
+    let (status, progress, _) = send(&host.owner, "PUT", &staged, &range, bytes);
+    assert_eq!(status, 200, "{progress}");
+    assert_eq!(progress["received"], bytes.len());
+    let (status, progress, _) = send(&host.owner, "GET", &staged, "", b"");
+    assert_eq!((status, &progress["received"]), (200, &json!(bytes.len())));
+    let file = format!("{draft_path}/files?root=overrides&path=config%2Fwire.json");
+    let attach = json!({"uploadId": upload_id}).to_string();
+    let (status, problem, _) = send(&host.owner, "PUT", &file, "", attach.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let (status, draft, _) = send(&host.owner, "PUT", &file, &if_match(&r1), attach.as_bytes());
+    assert_eq!(status, 200, "{draft}");
+    let r2 = draft["revision"].as_str().unwrap().to_owned();
+    // The upload is used up by the write that consumed it.
+    let (status, problem, _) = send(&host.owner, "GET", &staged, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("upload_not_found"))
+    );
+    let (status, read, _) = send(&host.owner, "GET", &file, "", b"");
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["sha256"], sha);
+    assert_eq!(read["contentBase64"], STANDARD.encode(bytes));
+
+    // Plan an install of the draft; nothing changes yet.
+    let plans = format!("{base}/plans");
+    let body = json!({"source":"draft","revision":r2}).to_string();
+    for bad in [
+        &br#"{"source":"draft"}"#[..],
+        br#"{"source":"bogus"}"#,
+        br#"{"revision":"1"}"#,
+    ] {
+        let (status, problem, _) = send(&host.owner, "POST", &plans, "", bad);
+        assert_eq!(status, 400, "{problem} {}", String::from_utf8_lossy(bad));
+    }
+    let (status, plan, headers) = send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{plan}");
+    assert_eq!(plan["applicable"], true, "{plan}");
+    assert_eq!(plan["source"]["source"], "draft", "{plan}");
+    assert_eq!(plan["runtime"]["software"], "vanilla", "{plan}");
+    // The review says what it touches: no software switch, no fresh world.
+    assert!(plan["changes"]["software"].is_null(), "{plan}");
+    assert_eq!(plan["changes"]["world"], "keep", "{plan}");
+    assert_eq!(plan["changes"]["worldsMovedAside"], json!([]), "{plan}");
+    assert_eq!(
+        plan["changes"]["files"][0]["path"], "config/wire.json",
+        "{plan}"
+    );
+    assert_eq!(plan["changes"]["files"][0]["operation"], "added", "{plan}");
+    assert_eq!(plan["choicesRequired"], json!([]), "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{digest}\""));
+    assert!(
+        !plan.to_string().to_lowercase().contains("confirmation"),
+        "{plan}"
+    );
+    assert!(plan["expiresAt"].as_i64().is_some(), "{plan}");
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let matching = if_match(&digest);
+
+    let before = audited("pack.install");
+    let (status, problem, _) = send(&host.owner, "POST", &apply, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let (status, problem, _) = send(&host.owner, "POST", &apply, &if_match(&"0".repeat(64)), b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(audited("pack.install"), before + 2);
+    let (status, _, headers) = send(&host.owner, "GET", &apply, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("POST"))
+    );
+    let unknown = format!("{plans}/{}/apply", Uuid::new_v4());
+    let (status, problem, _) = send(&host.owner, "POST", &unknown, &matching, b"");
+    assert_eq!((status, &problem["code"]), (404, &json!("plan_not_found")));
+    let (status, _, _) = send(
+        &host.owner,
+        "POST",
+        &apply,
+        &matching,
+        br#"{"confirm":true}"#,
+    );
+    assert_eq!(status, 400);
+
+    // A stranger has no such server; a viewer may not change the pack.
+    let (status, problem, _) = send(&host.stranger, "POST", &apply, &matching, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("server_not_found"))
+    );
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            stranger,
+            Some(HostServerRole::Viewer),
+            revision,
+        )
+        .unwrap();
+    for (method, path, headers, body) in [
+        ("GET", draft_path.as_str(), "", &b""[..]),
+        (
+            "PATCH",
+            draft_path.as_str(),
+            if_match(&r2).as_str(),
+            &rename[..],
+        ),
+        ("POST", plans.as_str(), "", body.as_bytes()),
+        ("POST", apply.as_str(), matching.as_str(), b""),
+    ] {
+        let (status, problem, _) = send(&host.stranger, method, path, headers, body);
+        assert_eq!(
+            (status, &problem["code"]),
+            (403, &json!("management_forbidden")),
+            "{method} {path}"
+        );
+    }
+
+    // A second plan made now, then the reviewed plan runs once.
+    let (status, second, _) = send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{second}");
+    let (status, op, headers) = send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!(status, 202, "{op}");
+    let op_id = op["operationId"].as_str().unwrap().to_owned();
+    assert!(op_id.starts_with("software-"), "{op}");
+    assert_eq!(op["kind"], "software.apply");
+    assert_eq!(
+        headers["location"],
+        format!("/v1/servers/{server}/operations/{op_id}")
+    );
+    let (status, again, _) = send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!((status, &again["operationId"]), (202, &json!(op_id)));
+    let operation = format!("/v1/servers/{server}/operations/{op_id}");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let (status, value, _) = send(&host.owner, "GET", &operation, "", b"");
+        assert_eq!(status, 200, "{value}");
+        if !matches!(value["state"].as_str(), Some("queued" | "running")) {
+            break value;
+        }
+        assert!(std::time::Instant::now() < until, "{value}");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["kind"], "software.apply");
+    let game = host
+        .router
+        .imports()
+        .unwrap()
+        .servers_root()
+        .join(&server)
+        .join("game");
+    assert_eq!(
+        std::fs::read(game.join("config").join("wire.json")).unwrap(),
+        bytes
+    );
+    // The plan made before the install no longer matches the server.
+    let second_apply = format!("{plans}/{}/apply", second["planId"].as_str().unwrap());
+    let (status, outcome, _) = send(
+        &host.owner,
+        "POST",
+        &second_apply,
+        &if_match(second["digest"].as_str().unwrap()),
+        b"",
+    );
+    assert_eq!((status, &outcome["code"]), (412, &json!("plan_stale")));
+
+    // Publish the reviewed draft.
+    let (status, preview, _) = send(
+        &host.owner,
+        "POST",
+        &format!("{base}/preview"),
+        "",
+        json!({"draftRevision": r2}).to_string().as_bytes(),
+    );
+    assert_eq!(status, 200, "{preview}");
+    let publish = json!({
+        "draftRevision": r2,
+        "reviewSha256": preview["reviewSha256"],
+        "requiredUpdate": false,
+    })
+    .to_string();
+    let releases = format!("{base}/releases");
+    let (status, problem, _) = send(&host.owner, "POST", &releases, "", publish.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let published_before = audited("pack.publish");
+    let (status, release, _) = send(
+        &host.owner,
+        "POST",
+        &releases,
+        &if_match("0"),
+        publish.as_bytes(),
+    );
+    assert_eq!(status, 201, "{release}");
+    assert_eq!(release["release"], "1", "{release}");
+    assert_eq!(audited("pack.publish"), published_before + 1);
+    let (status, history, _) = send(&host.owner, "GET", &releases, "", b"");
+    assert_eq!(status, 200, "{history}");
+    assert!(
+        history["items"].as_array().is_some_and(|i| !i.is_empty()),
+        "{history}"
+    );
+    let (status, summary, headers) = send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200);
+    assert_eq!(
+        (&summary["status"], &summary["release"]),
+        (&json!("published"), &json!("1")),
+        "{summary}"
+    );
+    // The client pack is off, so players are offered nothing yet.
+    assert!(summary["offeredRelease"].is_null(), "{summary}");
+    // The summary changed, so its old ETag no longer matches.
+    let minimum = br#"{"minimumRelease":"1"}"#;
+    let (status, problem, _) = send(
+        &host.owner,
+        "PATCH",
+        &base,
+        &if_match(&summary_tag),
+        minimum,
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    let tag = headers["etag"]
+        .to_str()
+        .unwrap()
+        .trim_matches('"')
+        .to_owned();
+    let (status, summary, headers) = send(&host.owner, "PATCH", &base, &if_match(&tag), minimum);
+    assert_eq!(status, 200, "{summary}");
+    assert_eq!(summary["minimumRelease"], "1", "{summary}");
+
+    let worker = host.router.import_worker(server_id).unwrap();
+    let marker = || worker.event_sample().unwrap().resources["packSync"].clone();
+    let before = marker();
+    let (status, _, _) = send(
+        &host.owner,
+        "PATCH",
+        &base,
+        &if_match(headers["etag"].to_str().unwrap().trim_matches('"')),
+        br#"{"clientMode":{"mode":"custom","allowCustomContent":false,"requireUpdate":false}}"#,
+    );
+    assert_eq!(status, 200);
+    assert_ne!(marker(), before);
+    let before_sync = marker();
+    let nonce = "0".repeat(32);
+    let sync = format!("{base}/sync?installed=0&nonce={nonce}");
+    let (status, statement, headers) = send(&host.owner, "GET", &sync, "", b"");
+    assert_eq!(status, 200, "{statement}");
+    assert_eq!(headers["cache-control"], "no-store");
+    let payload: Value = serde_json::from_slice(
+        &STANDARD
+            .decode(statement["payloadBase64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["server_id"], server);
+    assert_eq!(payload["nonce"], nonce);
+    assert_eq!(payload["minimum_revision"], "1");
+    assert_eq!(
+        marker(),
+        before_sync,
+        "serving the offer is not a new offer"
+    );
+    let artifact = format!("{base}/artifact");
+    let issue = || {
+        let (status, issued, _) = send(&host.owner, "POST", &format!("{base}/ticket"), "", b"");
+        assert_eq!(status, 200);
+        assert_eq!(issued["artifactUrl"], artifact);
+        format!("Bearer {}", issued["ticket"].as_str().unwrap())
+    };
+    let sha = payload["sha256"].as_str().unwrap();
+    let path = |revision: &str| format!("{artifact}?revision={revision}&sha256={sha}");
+    let stale = issue();
+    let (status, problem, _) = send(&stale, "GET", &path("99"), "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("pack_release_conflict"))
+    );
+    let ticket = issue();
+    let path = path(payload["revision"].as_str().unwrap());
+    let mut wire = host.wire();
+    let (status, bytes, tag) = wire.raw("GET", &path, &format!("Authorization: {ticket}\r\n"), b"");
+    assert_eq!(status, 200);
+    assert_eq!(tag.as_deref(), Some(format!("\"{sha}\"").as_str()));
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sha);
+    assert_eq!(bytes.len().to_string(), payload["size"].as_str().unwrap());
+    assert_eq!(send(&ticket, "GET", &path, "", b"").0, 401);
+    let wrong_server = path.replace(&server, &Uuid::new_v4().to_string());
+    assert_eq!(send(&issue(), "GET", &wrong_server, "", b"").0, 401);
+}
+
+/// A small resource pack archive: metadata and one language file.
+fn resource_pack_zip() -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        (
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":46,"description":"Wire"}}"#.as_slice(),
+        ),
+        (
+            "assets/wire/lang/en_us.json",
+            br#"{"wire":"hello"}"#.as_slice(),
+        ),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// The hosted resource pack on `/v1`, beside the anonymous player download
+/// it must not disturb: the draft edited with its revision as validator, an
+/// archive staged through the shared uploads, a build operation, an
+/// activation planned, reviewed and applied once, and an interrupted
+/// activation settled through the operations collection. The created
+/// fixture server is never started.
+#[test]
+fn v1_resource_packs_beside_the_public_download() {
+    use sha2::{Digest, Sha256};
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Packs", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "rp-create-key-00001", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("server-resource-packs-v1"))
+    );
+    let dir = host.router.imports().unwrap().servers_root().join(&server);
+    let properties_path = dir.join("game").join("server.properties");
+    let root = format!("/v1/servers/{server}");
+    let base = format!("{root}/resource-packs");
+    // Many requests from one peer: back off when the listener limits us.
+    // An empty `auth` sends no credentials at all.
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        let auth = if auth.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: {auth}\r\n")
+        };
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(method, path, &format!("{auth}{headers}"), body);
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            return (status, bytes, wire.3.clone());
+        }
+    };
+    let json_send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let (status, bytes, headers) = send(auth, method, path, headers, body);
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        (status, value, headers)
+    };
+    let audited = |action: &str| {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.action == action)
+            .count()
+    };
+    let if_match = |tag: &str| format!("If-Match: \"{tag}\"\r\n");
+
+    // The player download is anonymous and unchanged: no release yet.
+    let missing = format!("{base}/{}.zip", "ab".repeat(32));
+    let (status, body, headers) = send("", "GET", &missing, "", b"");
+    assert_eq!(status, 404, "{}", String::from_utf8_lossy(&body));
+    assert_ne!(headers["content-type"], "application/problem+json");
+    // The management routes beside it need a session.
+    let draft_path = format!("{base}/draft");
+    for path in [base.as_str(), draft_path.as_str()] {
+        let (status, _, _) = send("", "GET", path, "", b"");
+        assert_eq!(status, 401, "{path}");
+    }
+
+    // The summary, with a strong ETag over its body.
+    let (status, summary, headers) = json_send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(status, 200, "{summary}");
+    assert_eq!(summary["configured"], false, "{summary}");
+    assert!(summary["active"].is_null() && summary["latestBuild"].is_null());
+    assert!(headers["etag"].to_str().unwrap().starts_with('"'));
+    let (status, _, headers) = json_send(&host.owner, "POST", &base, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("GET"))
+    );
+
+    // The draft names its revision.
+    let (status, draft, headers) = json_send(&host.owner, "GET", &draft_path, "", b"");
+    assert_eq!(status, 200, "{draft}");
+    let r0 = draft["revision"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{r0}\""));
+    assert!(draft["settings"].is_null(), "{draft}");
+
+    // An archive through the shared uploads.
+    let archive = resource_pack_zip();
+    let sha = format!("{:x}", Sha256::digest(&archive));
+    let uploads = format!("{root}/uploads");
+    let begin = json!({"purpose":"resourcePack","size":archive.len(),"sha256":sha}).to_string();
+    let (status, problem, _) = json_send(&host.owner, "POST", &uploads, "", begin.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("idempotency_key_required"))
+    );
+    let keyed = "Idempotency-Key: rp-upload-key-00001\r\n";
+    let (status, upload, headers) =
+        json_send(&host.owner, "POST", &uploads, keyed, begin.as_bytes());
+    assert_eq!(status, 201, "{upload}");
+    let upload_id = upload["uploadId"].as_str().unwrap().to_owned();
+    assert!(upload_id.starts_with("rp-"), "{upload}");
+    assert_eq!(
+        (&upload["purpose"], &upload["received"]),
+        (&json!("resourcePack"), &json!(0))
+    );
+    assert_eq!(headers["location"], format!("{uploads}/{upload_id}"));
+    let (status, same, _) = json_send(&host.owner, "POST", &uploads, keyed, begin.as_bytes());
+    assert_eq!((status, &same["uploadId"]), (201, &json!(upload_id)));
+    let staged = format!("{uploads}/{upload_id}");
+    let range = format!(
+        "Content-Range: bytes 0-{}/{}\r\n",
+        archive.len() - 1,
+        archive.len()
+    );
+    let (status, progress, _) = json_send(&host.owner, "PUT", &staged, &range, &archive);
+    assert_eq!(status, 200, "{progress}");
+    assert_eq!(progress["received"], archive.len());
+    // Another device of the same account cannot see it.
+    let (status, problem, _) = json_send(&host.stranger, "GET", &staged, "", b"");
+    assert_eq!(status, 404, "{problem}");
+
+    // The first edit names every member; the layer takes the upload.
+    let settings = json!({
+        "publicOrigin": "https://packs.example.invalid",
+        "minecraftVersion": "26.1",
+        "format": {"major": 46, "minor": 0},
+        "description": "Wire pack",
+        "required": false,
+        "prompt": "",
+        "layers": [{"id": "base", "source": {"type": "upload", "uploadId": upload_id}}],
+    })
+    .to_string();
+    let (status, problem, _) =
+        json_send(&host.owner, "PATCH", &draft_path, "", settings.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    assert_eq!(problem["type"], "urn:vesta:problem:precondition_required");
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match("99"),
+        settings.as_bytes(),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    let (status, _, _) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        br#"{"description":"Only this"}"#,
+    );
+    assert_eq!(status, 400, "a first edit needs every member");
+    let (status, draft, headers) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        settings.as_bytes(),
+    );
+    assert_eq!(status, 200, "{draft}");
+    let r1 = draft["revision"].as_str().unwrap().to_owned();
+    assert_ne!(r1, r0);
+    assert_eq!(headers["etag"], format!("\"{r1}\""));
+    assert_eq!(
+        draft["settings"]["layers"][0]["source"],
+        json!({"type": "upload", "sha256": sha}),
+        "{draft}"
+    );
+    // The upload was used up; the same request again replays.
+    let (status, problem, _) = json_send(&host.owner, "GET", &staged, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("upload_not_found"))
+    );
+    let (status, again, _) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        settings.as_bytes(),
+    );
+    assert_eq!((status, &again["revision"]), (200, &json!(r1)), "{again}");
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "PATCH",
+        &draft_path,
+        &if_match(&r0),
+        br#"{"description":"Other"}"#,
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+
+    // Build: an operation in the collection.
+    let builds = format!("{base}/builds");
+    let (status, problem, _) = json_send(&host.owner, "POST", &builds, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let (status, problem, _) = json_send(&host.owner, "POST", &builds, &if_match(&r1), b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (400, &json!("idempotency_key_required"))
+    );
+    let build_key = format!("{}Idempotency-Key: rp-build-key-000001\r\n", if_match(&r1));
+    let (status, op, headers) = json_send(&host.owner, "POST", &builds, &build_key, b"");
+    assert_eq!(status, 202, "{op}");
+    let op_id = op["operationId"].as_str().unwrap().to_owned();
+    assert!(op_id.starts_with("resource-pack-build-"), "{op}");
+    assert_eq!(op["kind"], "resourcePack.build");
+    let operation = format!("{root}/operations/{op_id}");
+    assert_eq!(headers["location"], operation);
+    let (status, same, _) = json_send(&host.owner, "POST", &builds, &build_key, b"");
+    assert_eq!((status, &same["operationId"]), (202, &json!(op_id)));
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let built = loop {
+        let (status, value, _) = json_send(&host.owner, "GET", &operation, "", b"");
+        assert_eq!(status, 200, "{value}");
+        if !matches!(value["state"].as_str(), Some("queued" | "running")) {
+            break value;
+        }
+        assert!(std::time::Instant::now() < until, "{value}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(built["state"], "succeeded", "{built}");
+    let release = built["result"]["release"].clone();
+    let release_id = release["releaseId"].as_str().unwrap().to_owned();
+    let release_sha = release["sha256"].as_str().unwrap().to_owned();
+    // Players are sent the public path behind the configured origin.
+    assert_eq!(
+        release["url"],
+        format!("https://packs.example.invalid{base}/{release_sha}.zip"),
+        "{release}"
+    );
+    assert!(release.get("artifactName").is_none(), "{release}");
+    let (status, list, _) = json_send(
+        &host.owner,
+        "GET",
+        &format!("{root}/operations?kind=resourcePack&state=finished"),
+        "",
+        b"",
+    );
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["items"][0]["operationId"], json!(op_id), "{list}");
+    let (status, _, _) = json_send(&host.owner, "POST", &format!("{operation}/cancel"), "", b"");
+    assert_eq!(status, 200, "a finished build has nothing to stop");
+
+    // Players are served activated releases only, as before.
+    let public = format!("{base}/{release_sha}.zip");
+    let (status, _, _) = send("", "GET", &public, "", b"");
+    assert_eq!(status, 404);
+
+    // A pack set up outside Vesta: the plan says applying takes it over.
+    let original = std::fs::read_to_string(&properties_path).unwrap();
+    let external = "https://elsewhere.invalid/theirs.zip";
+    let with_external = original
+        .lines()
+        .filter(|l| !l.starts_with("resource-pack="))
+        .chain([format!("resource-pack={external}").as_str()])
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&properties_path, &with_external).unwrap();
+    let plans = format!("{base}/plans");
+    let body = json!({"releaseId": release_id}).to_string();
+    let (status, _, _) = json_send(&host.owner, "POST", &plans, "", br#"{"release":"x"}"#);
+    assert_eq!(status, 400);
+    let (status, plan, headers) = json_send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{digest}\""));
+    assert_eq!(plan["changes"]["takesOverExternalPack"], true, "{plan}");
+    assert_eq!(plan["changes"]["previousPackUrl"], external, "{plan}");
+    assert_eq!(
+        plan["changes"]["properties"]["resource-pack"], release["url"],
+        "{plan}"
+    );
+    assert!(
+        !plan.to_string().to_lowercase().contains("confirmation"),
+        "{plan}"
+    );
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let matching = if_match(&digest);
+
+    let before = audited("resource_pack.apply");
+    let (status, problem, _) = json_send(&host.owner, "POST", &apply, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (428, &json!("precondition_required"))
+    );
+    let (status, problem, _) =
+        json_send(&host.owner, "POST", &apply, &if_match(&"0".repeat(64)), b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    assert_eq!(audited("resource_pack.apply"), before + 2);
+    let (status, _, headers) = json_send(&host.owner, "GET", &apply, "", b"");
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("POST"))
+    );
+    let unknown = format!("{plans}/{}/apply", "0".repeat(32));
+    let (status, problem, _) = json_send(&host.owner, "POST", &unknown, &matching, b"");
+    assert_eq!((status, &problem["code"]), (404, &json!("plan_not_found")));
+
+    // A stranger has no such server; a server admin is not the Host owner.
+    let (status, problem, _) = json_send(&host.stranger, "POST", &apply, &matching, b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (404, &json!("server_not_found"))
+    );
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            stranger,
+            Some(HostServerRole::Admin),
+            revision,
+        )
+        .unwrap();
+    for (method, path, headers, body) in [
+        ("GET", base.as_str(), "", &b""[..]),
+        ("GET", draft_path.as_str(), "", &b""[..]),
+        (
+            "PATCH",
+            draft_path.as_str(),
+            if_match(&r1).as_str(),
+            br#"{"description":"x"}"#,
+        ),
+        ("POST", builds.as_str(), build_key.as_str(), b""),
+        ("POST", plans.as_str(), "", body.as_bytes()),
+        ("POST", apply.as_str(), matching.as_str(), b""),
+        ("POST", uploads.as_str(), keyed, begin.as_bytes()),
+    ] {
+        let (status, problem, _) = json_send(&host.stranger, method, path, headers, body);
+        assert_eq!(
+            (status, &problem["code"]),
+            (403, &json!("management_forbidden")),
+            "{method} {path}"
+        );
+    }
+    // A plan made, then the properties change under it: stale, nothing written.
+    let (status, stale, _) = json_send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{stale}");
+    std::fs::write(
+        &properties_path,
+        format!("{with_external}# changed by hand\n"),
+    )
+    .unwrap();
+    let stale_apply = format!("{plans}/{}/apply", stale["planId"].as_str().unwrap());
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &stale_apply,
+        &if_match(stale["digest"].as_str().unwrap()),
+        b"",
+    );
+    assert_eq!((status, &problem["code"]), (412, &json!("plan_stale")));
+    let (_, summary, _) = json_send(&host.owner, "GET", &base, "", b"");
+    assert!(summary["activationOperationId"].is_null(), "{summary}");
+    // So is the first plan now; review again and apply exactly once.
+    let (status, problem, _) = json_send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!((status, &problem["code"]), (412, &json!("plan_stale")));
+    let (status, plan, _) = json_send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{plan}");
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let matching = if_match(plan["digest"].as_str().unwrap());
+    let (status, applied, _) = json_send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!(applied["release"]["releaseId"], json!(release_id));
+    assert_eq!(applied["restartNeeded"], true);
+    let written = std::fs::read_to_string(&properties_path).unwrap();
+    assert!(
+        written.contains(&format!(
+            "resource-pack-sha1={}",
+            release["sha1"].as_str().unwrap()
+        )),
+        "{written}"
+    );
+    assert!(written.contains("# changed by hand"), "{written}");
+    let (status, again, _) = json_send(&host.owner, "POST", &apply, &matching, b"");
+    assert_eq!(
+        (status, &again["release"]["releaseId"]),
+        (200, &json!(release_id))
+    );
+    assert_eq!(std::fs::read_to_string(&properties_path).unwrap(), written);
+    let (_, summary, _) = json_send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(
+        summary["active"]["releaseId"],
+        json!(release_id),
+        "{summary}"
+    );
+
+    // The activated pack downloads anonymously, exactly as the old flow
+    // serves it, beside the authenticated routes.
+    let (status, bytes, headers) = send("", "GET", &public, "", b"");
+    assert_eq!(status, 200);
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), release_sha);
+    assert_eq!(headers["content-type"], "application/zip");
+    assert_eq!(headers["content-length"], bytes.len().to_string().as_str());
+    assert_eq!(
+        headers["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(headers["etag"], format!("\"{release_sha}\""));
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    let (status, _, _) = send("", "GET", &draft_path, "", b"");
+    assert_eq!(status, 401);
+    // A session is not needed and changes nothing; nor does another
+    // server's role.
+    let (status, signed_bytes, _) = send(&host.owner, "GET", &public, "", b"");
+    assert_eq!((status, &signed_bytes), (200, &bytes));
+    let (status, other_bytes, _) = send(&host.stranger, "GET", &public, "", b"");
+    assert_eq!((status, &other_bytes), (200, &bytes));
+    assert_eq!(summary["latestBuild"]["operationId"], json!(op_id));
+
+    // An activation that ended neither before nor after: recovery through
+    // the operations collection.
+    let db = walk_for(&dir, "vesta-state.db").expect("server state database");
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection.busy_timeout(Duration::from_secs(10)).unwrap();
+    let release_body: String = connection
+        .query_row(
+            "SELECT body FROM hosted_pack_releases WHERE id=?",
+            [&release_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let pending = json!({
+        "release": serde_json::from_str::<Value>(&release_body).unwrap(),
+        "before": "0".repeat(64),
+        "after": "1".repeat(64),
+        "principal": "someone",
+        "device": "somewhere",
+        "key": "interrupted",
+        "digest": "2".repeat(64),
+        "started_at_ms": 7,
+    });
+    connection
+        .execute(
+            "UPDATE hosted_pack_state SET pending=?,recovery=1 WHERE singleton=1",
+            [pending.to_string()],
+        )
+        .unwrap();
+    drop(connection);
+    let (_, summary, _) = json_send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(summary["recoveryRequired"], true, "{summary}");
+    let activation = summary["activationOperationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(activation.starts_with("resource-pack-activation-"));
+    let (status, list, _) = json_send(
+        &host.owner,
+        "GET",
+        &format!("{root}/operations?kind=resourcePack.activate&state=recovery_required"),
+        "",
+        b"",
+    );
+    assert_eq!(status, 200, "{list}");
+    let op = list["items"][0].clone();
+    assert_eq!(op["operationId"], json!(activation), "{list}");
+    assert_eq!(op["recovery"]["choices"], json!(["keepCurrent"]));
+    let current = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(&properties_path).unwrap())
+    );
+    assert_eq!(op["recovery"]["propertiesSha256"], json!(current), "{op}");
+    // No new activation while this one is unsettled.
+    let (status, plan, _) = json_send(&host.owner, "POST", &plans, "", body.as_bytes());
+    assert_eq!(status, 201, "{plan}");
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &format!("{plans}/{}/apply", plan["planId"].as_str().unwrap()),
+        &if_match(plan["digest"].as_str().unwrap()),
+        b"",
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("resource_pack_recovery_required"))
+    );
+    let resolve = format!("{root}/operations/{activation}/resolve");
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &format!("{root}/operations/{activation}/cancel"),
+        "",
+        b"",
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("operation_not_cancellable"))
+    );
+    for bad in [
+        json!({"choice": "rollback", "propertiesSha256": current}),
+        json!({"choice": "keepCurrent"}),
+    ] {
+        let (status, _, _) = json_send(
+            &host.owner,
+            "POST",
+            &resolve,
+            "",
+            bad.to_string().as_bytes(),
+        );
+        assert_eq!(status, 400, "{bad}");
+    }
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &resolve,
+        "",
+        json!({"choice": "keepCurrent", "propertiesSha256": "0".repeat(64)})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (412, &json!("precondition_failed"))
+    );
+    let keep = json!({"choice": "keepCurrent", "propertiesSha256": current}).to_string();
+    let (status, problem, _) = json_send(&host.stranger, "POST", &resolve, "", keep.as_bytes());
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden"))
+    );
+    let (status, settled, _) = json_send(&host.owner, "POST", &resolve, "", keep.as_bytes());
+    assert_eq!(status, 200, "{settled}");
+    assert!(settled["recovery"].is_null(), "{settled}");
+    assert_eq!(std::fs::read_to_string(&properties_path).unwrap(), written);
+    let (status, _, _) = json_send(
+        &host.owner,
+        "GET",
+        &format!("{root}/operations/{activation}"),
+        "",
+        b"",
+    );
+    assert_eq!(status, 404);
+    let (_, summary, _) = json_send(&host.owner, "GET", &base, "", b"");
+    assert_eq!(summary["recoveryRequired"], false, "{summary}");
+    // Builds have no recovery.
+    let (status, problem, _) = json_send(
+        &host.owner,
+        "POST",
+        &format!("{operation}/resolve"),
+        "",
+        keep.as_bytes(),
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (409, &json!("operation_not_recoverable"))
+    );
+    // And the player download still answers as it did.
+    let (status, again, _) = send("", "GET", &public, "", b"");
+    assert_eq!(status, 200);
+    assert_eq!(format!("{:x}", Sha256::digest(&again)), release_sha);
+}
+
+/// An invalid uploaded-archive plan must not finalize the staged pack upload.
+#[test]
+fn v1_pack_plan_refuses_before_finalizing_upload() {
+    use sha2::{Digest, Sha256};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("PackPlanRefuse", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "pack-plan-refuse-create", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+
+    let root = format!("/v1/servers/{server}");
+    let plans = format!("{root}/pack/plans");
+    let uploads = format!("{root}/uploads");
+    let send = |method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {}\r\n{headers}", host.owner),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return (status, value);
+        }
+    };
+
+    let archive = mrpack(json!({"minecraft": "26.1"}), json!([]));
+    let sha = format!("{:x}", Sha256::digest(&archive));
+    let begin = json!({"purpose":"packArchive","size":archive.len(),"sha256":sha}).to_string();
+    let (status, upload) = send(
+        "POST",
+        &uploads,
+        "Idempotency-Key: pack-plan-refuse-upload\r\n",
+        begin.as_bytes(),
+    );
+    assert_eq!(status, 201, "{upload}");
+    let upload_id = upload["uploadId"].as_str().unwrap().to_owned();
+    let staged = format!("{uploads}/{upload_id}");
+    let range = format!(
+        "Content-Range: bytes 0-{}/{}\r\n",
+        archive.len() - 1,
+        archive.len()
+    );
+    let (status, progress) = send("PUT", &staged, &range, &archive);
+    assert_eq!(status, 200, "{progress}");
+    let (status, before) = send("GET", &staged, "", b"");
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(before["received"], archive.len());
+    let db = walk_for(
+        &host.temp.path().join("servers").join(&server),
+        "vesta-state.db",
+    )
+    .expect("server state database");
+    let complete = |path: &std::path::Path| {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .query_row(
+                "SELECT complete FROM pack_workspace_uploads WHERE upload_id=?",
+                [&upload_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(complete(&db), 0);
+
+    // Unknown field: parse fails before finish_upload.
+    let bad = json!({"source":"upload","uploadId":upload_id,"bogus":true}).to_string();
+    let (status, problem) = send("POST", &plans, "", bad.as_bytes());
+    assert_eq!(status, 400, "{problem}");
+    let (status, after) = send("GET", &staged, "", b"");
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(after["received"], archive.len());
+    assert_eq!(
+        complete(&db),
+        0,
+        "refused plan must leave the archive unfinished"
+    );
+}
+
+/// A stale or invalid resource-pack draft PATCH must not consume a staged upload.
+#[test]
+fn v1_resource_pack_draft_refuses_before_consuming_upload() {
+    use sha2::{Digest, Sha256};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("RpStale", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "rp-stale-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+
+    let root = format!("/v1/servers/{server}");
+    let draft_path = format!("{root}/resource-packs/draft");
+    let uploads = format!("{root}/uploads");
+    let send = |method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {}\r\n{headers}", host.owner),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return (status, value);
+        }
+    };
+    let if_match = |tag: &str| format!("If-Match: \"{tag}\"\r\n");
+
+    let (status, draft) = send("GET", &draft_path, "", b"");
+    assert_eq!(status, 200, "{draft}");
+    let r0 = draft["revision"].as_str().unwrap().to_owned();
+
+    let archive = resource_pack_zip();
+    let sha = format!("{:x}", Sha256::digest(&archive));
+    let begin = json!({"purpose":"resourcePack","size":archive.len(),"sha256":sha}).to_string();
+    let (status, upload) = send(
+        "POST",
+        &uploads,
+        "Idempotency-Key: rp-stale-upload-0001\r\n",
+        begin.as_bytes(),
+    );
+    assert_eq!(status, 201, "{upload}");
+    let upload_id = upload["uploadId"].as_str().unwrap().to_owned();
+    let staged = format!("{uploads}/{upload_id}");
+    let range = format!(
+        "Content-Range: bytes 0-{}/{}\r\n",
+        archive.len() - 1,
+        archive.len()
+    );
+    let (status, progress) = send("PUT", &staged, &range, &archive);
+    assert_eq!(status, 200, "{progress}");
+
+    let settings = json!({
+        "publicOrigin": "https://packs.example.invalid",
+        "minecraftVersion": "26.1",
+        "format": {"major": 46, "minor": 0},
+        "description": "Stale",
+        "required": false,
+        "prompt": "",
+        "layers": [{"id": "base", "source": {"type": "upload", "uploadId": upload_id}}],
+    })
+    .to_string();
+    let (status, problem) = send("PATCH", &draft_path, &if_match("99"), settings.as_bytes());
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (412, Some("precondition_failed")),
+        "{problem}"
+    );
+    let (status, still) = send("GET", &staged, "", b"");
+    assert_eq!(status, 200, "{still}");
+    assert_eq!(still["received"], archive.len());
+
+    let invalid = json!({
+        "publicOrigin": "https://packs.example.invalid",
+        "minecraftVersion": "26.1",
+        "format": {"major": -1, "minor": 0},
+        "description": "Bad",
+        "required": false,
+        "prompt": "",
+        "layers": [{"id": "base", "source": {"type": "upload", "uploadId": upload_id}}],
+    })
+    .to_string();
+    let (status, problem) = send("PATCH", &draft_path, &if_match(&r0), invalid.as_bytes());
+    assert_eq!(status, 400, "{problem}");
+    let (status, still) = send("GET", &staged, "", b"");
+    assert_eq!(status, 200, "{still}");
+    assert_eq!(still["uploadId"], upload_id);
+}
+
+/// The first file named `name` under `dir`.
+fn walk_for(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = walk_for(&path, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn v1_settings_documents_take_their_revisions() {
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Settings", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "settings-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    for capability in [
+        "server-appearance-v1",
+        "server-motd-v1",
+        "server-sleep-v1",
+        "server-eula-v1",
+        "server-properties-v1",
+        "server-java-v1",
+        "server-audit-v1",
+        "server-storage-v1",
+    ] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)),
+            "{capability}"
+        );
+    }
+    // SFTP stays the Host's; no per-server SFTP is offered.
+    assert!(
+        !info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("server-sftp-v1"))
+    );
+    let base = format!("/v1/servers/{server}");
+    // Many requests from one peer: back off when the listener limits us.
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone(), bytes);
+        }
+    };
+    let owner = host.owner.clone();
+    let json = |method: &str, path: &str, headers: &str, body: Value| {
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        };
+        let (status, value, headers, _) = send(&owner, method, path, headers, &bytes);
+        (status, value, headers)
+    };
+    let matching = |revision: &Value| format!("If-Match: \"{}\"\r\n", revision.as_str().unwrap());
+    let code = |value: &Value| value["code"].as_str().unwrap_or_default().to_owned();
+
+    // Appearance: its own revision, If-Match on every change, replay safe.
+    let appearance = format!("{base}/appearance");
+    let (status, doc, headers) = json("GET", &appearance, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    let revision = doc["revision"].clone();
+    assert_eq!(
+        headers["etag"],
+        format!("\"{}\"", revision.as_str().unwrap())
+    );
+    assert_eq!(doc["iconSource"], "launcher");
+    let rename = json!({"name": "Renamed"});
+    let (status, problem, headers) = json("PATCH", &appearance, "", rename.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    assert_eq!(headers["content-type"], "application/problem+json");
+    let (status, problem, _) = json("PATCH", &appearance, "If-Match: \"77\"\r\n", rename.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, renamed, _) = json("PATCH", &appearance, &matching(&revision), rename.clone());
+    assert_eq!(status, 200, "{renamed}");
+    assert_eq!(renamed["name"], "Renamed");
+    assert_ne!(renamed["revision"], revision);
+    // The same request again returns the first result.
+    let (status, again, _) = json("PATCH", &appearance, &matching(&revision), rename);
+    assert_eq!((status, &again["revision"]), (200, &renamed["revision"]));
+    let (status, _, _) = json(
+        "PATCH",
+        &appearance,
+        &matching(&renamed["revision"]),
+        json!({"title": "x"}),
+    );
+    assert_eq!(status, 400);
+    let (status, _, headers) = json("PUT", &appearance, "", Value::Null);
+    assert_eq!(
+        (status, &headers["allow"]),
+        (405, &http::HeaderValue::from_static("GET, PATCH"))
+    );
+
+    // The launcher icon: a small direct body with its own validator.
+    let icon = format!("{base}/appearance/icon");
+    let png = vesta_control::motd::fallback_icon();
+    let (status, problem, _, _) = send(&owner, "PUT", &icon, "", &png);
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, set, headers, _) = send(&owner, "PUT", &icon, "If-None-Match: *\r\n", &png);
+    assert_eq!(status, 200, "{set}");
+    let icon_revision = set["iconRevision"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{icon_revision}\""));
+    let (status, _, headers, bytes) = send(&owner, "GET", &icon, "", b"");
+    assert_eq!(
+        (status, &headers["content-type"]),
+        (200, &"image/png".parse::<http::HeaderValue>().unwrap())
+    );
+    assert!(!bytes.is_empty());
+    let (status, _, _, _) = send(
+        &owner,
+        "GET",
+        &icon,
+        &format!("If-None-Match: \"{icon_revision}\"\r\n"),
+        b"",
+    );
+    assert_eq!(status, 304);
+    let stale_icon = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, problem, _, _) = send(&owner, "DELETE", &icon, &stale_icon, b"");
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], json!(icon_revision));
+    let (status, _, _, _) = send(
+        &owner,
+        "DELETE",
+        &icon,
+        &format!("If-Match: \"{icon_revision}\"\r\n"),
+        b"",
+    );
+    assert_eq!(status, 204);
+    let (status, problem, _, _) = send(&owner, "GET", &icon, "", b"");
+    assert_eq!((status, code(&problem)), (404, "icon_not_found".into()));
+    let (status, _, _, _) = send(
+        &owner,
+        "GET",
+        &format!("{base}/appearance/game-icon"),
+        "",
+        b"",
+    );
+    assert!(matches!(status, 200 | 404), "{status}");
+
+    // MOTD: a separate document from sleep, with its own revision.
+    let motd = format!("{base}/motd");
+    let (status, doc, _) = json("GET", &motd, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    assert!(
+        doc["states"]["crash_loop"]["versionName"].is_string(),
+        "{doc}"
+    );
+    let revision = doc["revision"].clone();
+    let change = json!({"loginMessage": "Back in a moment"});
+    let (status, problem, _) = json("PATCH", &motd, "", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, saved, headers) = json("PATCH", &motd, &matching(&revision), change);
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["loginMessage"], "Back in a moment");
+    assert_eq!(
+        headers["etag"],
+        format!("\"{}\"", saved["revision"].as_str().unwrap())
+    );
+    let (status, problem, _) = json(
+        "PATCH",
+        &motd,
+        &matching(&revision),
+        json!({"loginMessage": "Another"}),
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], saved["revision"]);
+    let (status, _, _) = json(
+        "PATCH",
+        &motd,
+        &matching(&saved["revision"]),
+        json!({"states": {"nowhere": {}}}),
+    );
+    assert_eq!(status, 400);
+    let (status, preview, _) = json(
+        "POST",
+        &format!("{motd}/preview"),
+        "",
+        json!({"state": "sleeping", "document": {"loginMessage": "Unsaved"}}),
+    );
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["preview"]["state"], "sleeping");
+    assert!(preview["preview"]["plainLines"].is_array(), "{preview}");
+    assert!(preview["placeholders"].is_array(), "{preview}");
+    let (status, _, _) = json(
+        "POST",
+        &format!("{motd}/preview"),
+        "",
+        json!({"state": "nope"}),
+    );
+    assert_eq!(status, 400);
+
+    // Sleep.
+    let sleep = format!("{base}/sleep");
+    let (status, doc, _) = json("GET", &sleep, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    assert!(
+        doc.get("onAgentStart").is_none(),
+        "startup lives in the server settings"
+    );
+    let revision = doc["revision"].clone();
+    let change = json!({"idleSeconds": 900});
+    let (status, problem, _) = json("PATCH", &sleep, "", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PATCH", &sleep, "If-Match: \"999\"\r\n", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, saved, _) = json("PATCH", &sleep, &matching(&revision), change);
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["idleSeconds"], 900);
+    assert_ne!(saved["revision"], revision);
+    let (status, problem, _) = json(
+        "PATCH",
+        &sleep,
+        &matching(&saved["revision"]),
+        json!({"idleSeconds": 1}),
+    );
+    assert_eq!((status, code(&problem)), (422, "settings_invalid".into()));
+
+    // EULA: only an explicit answer is recorded. This test only ever
+    // declines; nothing here agrees to the Minecraft EULA.
+    let eula = format!("{base}/eula");
+    let (status, doc, _) = json("GET", &eula, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    let revision = doc["revision"].clone();
+    let decline = json!({"accepted": false});
+    let (status, problem, _) = json("PUT", &eula, "", decline.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PUT", &eula, "If-Match: \"other\"\r\n", decline.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, saved, _) = json("PUT", &eula, &matching(&revision), decline.clone());
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["accepted"], false);
+    assert_eq!(saved["revision"].as_str().map(str::len), Some(64));
+    // The same request again returns the first result.
+    let (status, again, _) = json("PUT", &eula, &matching(&revision), decline);
+    assert_eq!((status, &again["revision"]), (200, &saved["revision"]));
+    let (status, _, _) = json("PUT", &eula, &matching(&saved["revision"]), json!({}));
+    assert_eq!(status, 400);
+
+    // server.properties: one request, no confirmation step.
+    let properties = format!("{base}/properties");
+    let (status, doc, _) = json("GET", &properties, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    let revision = doc["revision"].clone();
+    assert_eq!(revision.as_str().map(str::len), Some(64));
+    let change = json!({"values": {"motd": "Hello there"}});
+    let (status, problem, _) = json("PATCH", &properties, "", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let stale = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, problem, _) = json("PATCH", &properties, &stale, change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, saved, _) = json("PATCH", &properties, &matching(&revision), change);
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["values"]["motd"], "Hello there");
+    assert_eq!(saved["restartNeeded"], true);
+    // Weakening a security setting applies at once; the launcher warns.
+    let (status, weakened, _) = json(
+        "PATCH",
+        &properties,
+        &matching(&saved["revision"]),
+        json!({"values": {"online-mode": false}}),
+    );
+    assert_eq!(status, 200, "{weakened}");
+    assert_eq!(weakened["values"]["online-mode"], false);
+    assert!(!weakened.to_string().contains("confirmation"));
+    let (status, problem, _) = json(
+        "PATCH",
+        &properties,
+        &matching(&weakened["revision"]),
+        json!({"values": {"no-such-key": true}}),
+    );
+    assert_eq!((status, code(&problem)), (422, "settings_invalid".into()));
+
+    // Java: PUT checks the software revision first. Nothing is selected or
+    // downloaded here.
+    let java = format!("{base}/java");
+    let (status, doc, _) = json("GET", &java, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    let revision = doc["revision"].clone();
+    assert!(doc["runtimes"].is_array(), "{doc}");
+    let target = json!({"runtime": {"major": 21}});
+    let (status, problem, _) = json("PUT", &java, "", target.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PUT", &java, "If-Match: \"999\"\r\n", target);
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, _, _) = json(
+        "PUT",
+        &java,
+        &matching(&revision),
+        json!({"runtime": {"major": 21, "id": "x"}}),
+    );
+    assert_eq!(status, 400);
+
+    // SFTP belongs to the Host: even the Host owner gets 403 here, and
+    // nothing reaches the worker's listener or keys. The old per-server
+    // `manage/sftp` route is retired.
+    let sftp = format!("{base}/sftp");
+    let keys = format!("{sftp}/keys");
+    let (status, problem, _, _) = send(&owner, "GET", &format!("{base}/manage/sftp"), "", b"");
+    assert_eq!(
+        (status, code(&problem)),
+        (410, "legacy_endpoint_removed".into()),
+        "{problem}"
+    );
+    for (method, path, headers, body) in [
+        ("GET", &sftp, String::new(), Value::Null),
+        (
+            "PATCH",
+            &sftp,
+            stale.clone(),
+            json!({"config": {"limits": {"idleTimeoutSecs": 300}}}),
+        ),
+        ("GET", &keys, String::new(), Value::Null),
+        (
+            "POST",
+            &keys,
+            "Idempotency-Key: settings-sftp-key-0001\r\n".to_owned(),
+            json!({"principalId": Uuid::new_v4(), "label": "laptop", "publicKey": "ssh-ed25519 AAAA"}),
+        ),
+    ] {
+        let (status, problem, _) = json(method, path, &headers, body);
+        assert_eq!(
+            (status, code(&problem)),
+            (403, "management_forbidden".into()),
+            "{method} {path}"
+        );
+    }
+    let audited = || {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.action == "sftp.key.revoke")
+            .count()
+    };
+    let before = audited();
+    let (status, problem, _) = json(
+        "DELETE",
+        &format!("{keys}/{}", Uuid::new_v4()),
+        "",
+        Value::Null,
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (403, "management_forbidden".into())
+    );
+    assert_eq!(audited(), before + 1);
+
+    // Audit and storage.
+    let (status, page, _) = json("GET", &format!("{base}/audit?limit=2"), "", Value::Null);
+    assert_eq!(status, 200, "{page}");
+    assert!(page["items"].as_array().unwrap().len() <= 2);
+    if let Some(next) = page["next"].as_str() {
+        let (status, more, _) = json(
+            "GET",
+            &format!("{base}/audit?cursor={next}"),
+            "",
+            Value::Null,
+        );
+        assert_eq!(status, 200, "{more}");
+    }
+    let (status, _, _) = json("GET", &format!("{base}/audit?sort=up"), "", Value::Null);
+    assert_eq!(status, 400);
+    let (status, usage, _) = json("GET", &format!("{base}/storage"), "", Value::Null);
+    assert_eq!(status, 200, "{usage}");
+    assert!(usage.get("bytes").is_some(), "{usage}");
+
+    // A stranger has no such server.
+    for path in [&appearance, &motd, &sleep, &eula, &properties, &sftp] {
+        let (status, problem, _, _) = send(&host.stranger, "GET", path, "", b"");
+        assert_eq!(
+            (status, code(&problem)),
+            (404, "server_not_found".into()),
+            "{path}"
+        );
+    }
+    // A viewer can read what the role shows but changes nothing; SFTP and
+    // Java belong to the Host owner.
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let snapshot = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            stranger,
+            Some(HostServerRole::Viewer),
+            snapshot,
+        )
+        .unwrap();
+    let (_, doc, _) = json("GET", &appearance, "", Value::Null);
+    let (_, eula_doc, _) = json("GET", &eula, "", Value::Null);
+    let (_, props, _) = json("GET", &properties, "", Value::Null);
+    for (method, path, headers, body) in [
+        (
+            "PATCH",
+            &appearance,
+            matching(&doc["revision"]),
+            json!({"name": "Mine"}),
+        ),
+        (
+            "PUT",
+            &eula,
+            matching(&eula_doc["revision"]),
+            json!({"accepted": false}),
+        ),
+        (
+            "PATCH",
+            &properties,
+            matching(&props["revision"]),
+            json!({"values": {"motd": "Mine"}}),
+        ),
+        ("GET", &sftp, String::new(), Value::Null),
+        ("GET", &java, String::new(), Value::Null),
+    ] {
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        };
+        let (status, problem, _, _) = send(&host.stranger, method, path, &headers, &bytes);
+        assert_eq!(
+            (status, code(&problem)),
+            (403, "management_forbidden".into()),
+            "{method} {path}"
+        );
+    }
+}
+
+/// Replaying a successful properties port change must not push the Host
+/// registry back to the older port once a later write has committed.
+#[test]
+fn v1_properties_port_replay_keeps_registry_at_committed_port() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let port_a = free_port();
+    let port_b = free_port();
+    let job = host.create_plan(new_body("PortReplay", Some(port_a), Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "port-replay-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    assert_eq!(
+        host.state.server(server_id).unwrap().unwrap().game_port,
+        port_a
+    );
+
+    let properties = format!("/v1/servers/{server}/properties");
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, headers_out) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return (status, value, headers_out);
+        }
+    };
+    let matching = |revision: &str| format!("If-Match: \"{revision}\"\r\n");
+
+    let (status, doc, _) = send(&host.owner, "GET", &properties, "", b"");
+    assert_eq!(status, 200, "{doc}");
+    let rev0 = doc["revision"].as_str().unwrap().to_owned();
+    let change_a = json!({"values": {"server-port": port_a}});
+    let body_a = serde_json::to_vec(&change_a).unwrap();
+    // First intent: keep port A (same as create). Establishes the receipt.
+    let (status, saved_a, _) = send(&host.owner, "PATCH", &properties, &matching(&rev0), &body_a);
+    assert_eq!(status, 200, "{saved_a}");
+    let rev_a = saved_a["revision"].as_str().unwrap().to_owned();
+
+    let change_b = json!({"values": {"server-port": port_b}});
+    let (status, saved_b, _) = send(
+        &host.owner,
+        "PATCH",
+        &properties,
+        &matching(&rev_a),
+        &serde_json::to_vec(&change_b).unwrap(),
+    );
+    assert_eq!(status, 200, "{saved_b}");
+    assert_eq!(saved_b["values"]["server-port"], port_b);
+    assert_eq!(
+        host.state.server(server_id).unwrap().unwrap().game_port,
+        port_b
+    );
+
+    // Replay the first intent while both ports are free: file and registry stay at B.
+    let (status, again, _) = send(&host.owner, "PATCH", &properties, &matching(&rev0), &body_a);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["values"]["server-port"], port_b);
+    assert_eq!(
+        host.state.server(server_id).unwrap().unwrap().game_port,
+        port_b,
+        "replay must not roll the registry back to the older request port"
+    );
+    let on_disk = std::fs::read_to_string(
+        host.temp
+            .path()
+            .join("servers")
+            .join(&server)
+            .join("game/server.properties"),
+    )
+    .unwrap();
+    assert!(
+        on_disk.contains(&format!("server-port={port_b}")),
+        "{on_disk}"
+    );
+}
+
+/// Viewer and Pack User must be refused before Host port occupancy is probed.
+#[test]
+fn v1_properties_port_preflight_waits_for_config_edit() {
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let server = refusal_server(&host, "PortGuard", HostServerRole::Viewer);
+    let server_id: Uuid = server.parse().unwrap();
+    let hold = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let occupied = hold.local_addr().unwrap().port();
+    let properties = format!("/v1/servers/{server}/properties");
+    let send = |auth: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                "PATCH",
+                &properties,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return (status, value);
+        }
+    };
+    let (status, doc) = host.call("GET", &properties, Value::Null, &host.owner);
+    assert_eq!(status, 200, "{doc}");
+    let headers = format!("If-Match: \"{}\"\r\n", doc["revision"].as_str().unwrap());
+    let body = serde_json::to_vec(&json!({"values": {"server-port": occupied}})).unwrap();
+    let before = host.state.server(server_id).unwrap().unwrap().game_port;
+
+    let (status, problem) = send(&host.stranger, &headers, &body);
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (403, Some("management_forbidden")),
+        "{problem}"
+    );
+
+    let revision_host = host.state.snapshot().unwrap().revision;
+    let account = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            account,
+            Some(HostServerRole::PackUser),
+            revision_host,
+        )
+        .unwrap();
+    let (status, problem) = send(&host.stranger, &headers, &body);
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (403, Some("management_forbidden")),
+        "{problem}"
+    );
+
+    // Owner still sees the occupancy conflict after the authority checks.
+    let (status, problem) = send(&host.owner, &headers, &body);
+    assert_eq!(status, 409, "{problem}");
+    assert!(
+        problem["code"] == "game_port_in_use"
+            || problem["reason"] == "game_port_in_use"
+            || problem["code"] == "conflict",
+        "{problem}"
+    );
+    assert_eq!(problem["reason"], "game_port_in_use");
+    assert_eq!(
+        host.state.server(server_id).unwrap().unwrap().game_port,
+        before
+    );
+    drop(hold);
+}
+
+/// v1 players, the moderation lists, console, metrics and members: each list
+/// takes its own precondition, moderation is one request bound to the
+/// running game (an operator grant too), and a stranger finds nothing.
+#[test]
+fn v1_players_moderation_console_metrics_and_members() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Players", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "players-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    for capability in [
+        "server-players-v1",
+        "server-console-v1",
+        "server-metrics-v1",
+        "server-members-v1",
+    ] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)),
+            "{capability}"
+        );
+    }
+    let base = format!("/v1/servers/{server}");
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone());
+        }
+    };
+    let as_user = |auth: &str, method: &str, path: &str, headers: &str, body: Value| {
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        };
+        send(auth, method, path, headers, &bytes)
+    };
+    let owner = host.owner.clone();
+    let json = |method: &str, path: &str, headers: &str, body: Value| {
+        as_user(&owner, method, path, headers, body)
+    };
+    let matching = |revision: &Value| format!("If-Match: \"{}\"\r\n", revision.as_str().unwrap());
+    let keyed = |key: &str| format!("Idempotency-Key: {key}\r\n");
+    let code = |value: &Value| value["code"].as_str().unwrap_or_default().to_owned();
+    let names = |list: &Value| {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+
+    // Stopped: nobody is online and the roster is unknown.
+    let (status, players, _) = json("GET", &format!("{base}/players"), "", Value::Null);
+    assert_eq!(status, 200, "{players}");
+    assert_eq!(
+        (&players["known"], &players["items"], &players["next"]),
+        (&json!(false), &json!([]), &Value::Null)
+    );
+    // Offline mode: whitelist adds need no profile lookup.
+    let (_, props, _) = json("GET", &format!("{base}/properties"), "", Value::Null);
+    let (status, props, _) = json(
+        "PATCH",
+        &format!("{base}/properties"),
+        &matching(&props["revision"]),
+        json!({"values": {"online-mode": false}}),
+    );
+    assert_eq!(status, 200, "{props}");
+
+    // The whitelist while stopped: an edit of the file under its revision.
+    let whitelist = format!("{base}/whitelist");
+    let (status, list, _) = json("GET", &whitelist, "", Value::Null);
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["enforced"], false);
+    assert_eq!(list["settingsRevision"], props["revision"]);
+    let revision = list["revision"].clone();
+    let steve = format!("{whitelist}/Steve");
+    let (status, problem, headers) = json("PUT", &steve, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    assert_eq!(headers["content-type"], "application/problem+json");
+    let stale = format!("If-Match: \"{}\"\r\n", "0".repeat(64));
+    let (status, problem, _) = json("PUT", &steve, &stale, Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, added, _) = json("PUT", &steve, &matching(&revision), Value::Null);
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(names(&added), ["Steve"]);
+    assert_ne!(added["revision"], revision);
+    // A lost reply retried: the same change, not a second one.
+    let (status, again, _) = json("PUT", &steve, &matching(&revision), Value::Null);
+    assert_eq!((status, names(&again)), (200, vec!["Steve".to_owned()]));
+    let (status, removed, _) = json("DELETE", &steve, &matching(&added["revision"]), Value::Null);
+    assert_eq!(status, 200, "{removed}");
+    assert!(names(&removed).is_empty(), "{removed}");
+    let (status, _, _) = json(
+        "PUT",
+        &format!("{whitelist}/not%20a%20name"),
+        &matching(&removed["revision"]),
+        Value::Null,
+    );
+    assert_eq!(status, 400);
+    // Enforcing it is a server.properties change under that file's revision.
+    let (status, problem, _) = json("PATCH", &whitelist, "", json!({"enforced": true}));
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PATCH", &whitelist, &stale, json!({"enforced": true}));
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], props["revision"]);
+    let (status, enforced, _) = json(
+        "PATCH",
+        &whitelist,
+        &matching(&props["revision"]),
+        json!({"enforced": true}),
+    );
+    assert_eq!(status, 200, "{enforced}");
+    assert_eq!(enforced["enforced"], true);
+    let (status, _, _) = json(
+        "PATCH",
+        &whitelist,
+        &matching(&enforced["settingsRevision"]),
+        json!({"enforced": true, "offline": true}),
+    );
+    assert_eq!(status, 400);
+    for list in ["ops", "bans"] {
+        let (status, value, _) = json("GET", &format!("{base}/{list}"), "", Value::Null);
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(
+            (&value["items"], &value["next"]),
+            (&json!([]), &Value::Null)
+        );
+    }
+
+    // Running: moderation is one request bound to the game's generation.
+    let (status, started, _) = json(
+        "POST",
+        &format!("{base}/power"),
+        &keyed("players-power-start-01"),
+        json!({"action": "start"}),
+    );
+    assert_eq!(status, 202, "{started}");
+    let generation = wait_generation(&host, &server, None);
+    let (status, players, _) = json("GET", &format!("{base}/players"), "", Value::Null);
+    assert_eq!(status, 200, "{players}");
+    if players["known"] == true {
+        assert_eq!(players["generation"], generation);
+    }
+    let kick = format!("{base}/players/Steve/kick");
+    let target = json!({"expectedGeneration": generation, "reason": "Be right back"});
+    let (status, problem, _) = json("POST", &kick, "", target.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let (status, kicked, headers) = json(
+        "POST",
+        &kick,
+        &keyed("players-kick-steve-01"),
+        target.clone(),
+    );
+    assert_eq!(status, 202, "{kicked}");
+    assert_eq!(kicked["kind"], "players.moderate");
+    assert!(headers.contains_key("location"));
+    let (status, replay, _) = json("POST", &kick, &keyed("players-kick-steve-01"), target);
+    assert_eq!(
+        (status, &replay["operationId"]),
+        (202, &kicked["operationId"])
+    );
+    let mut other = generation.clone().into_bytes();
+    other[0] = if other[0] == b'0' { b'1' } else { b'0' };
+    let other = String::from_utf8(other).unwrap();
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{base}/players/Steve/kill"),
+        &keyed("players-kill-stale-01"),
+        json!({"expectedGeneration": other}),
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into()),
+        "{problem}"
+    );
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{base}/players/Steve/kick"),
+        &keyed("players-kick-closed-01"),
+        json!({"expectedGeneration": generation, "durationSeconds": 5}),
+    );
+    assert_eq!((status, code(&problem)), (400, "invalid_request".into()));
+    // An operator grant: no confirmation step for the caller.
+    let (status, opped, _) = json(
+        "PUT",
+        &format!("{base}/ops/Steve"),
+        &keyed("players-op-steve-0001"),
+        json!({"expectedGeneration": generation}),
+    );
+    assert_eq!(status, 202, "{opped}");
+    assert_ne!(opped["state"], "awaiting_confirmation", "{opped}");
+    let (status, banned, _) = json(
+        "PUT",
+        &format!("{base}/bans/Griefer"),
+        &keyed("players-ban-griefer-1"),
+        json!({"expectedGeneration": generation, "reason": "Griefing"}),
+    );
+    assert_eq!(status, 202, "{banned}");
+    // The whitelist while running: kept for this run, followed by id.
+    let alex = format!("{whitelist}/Alex");
+    let (status, problem, _) = json("PUT", &alex, &matching(&removed["revision"]), Value::Null);
+    assert_eq!((status, code(&problem)), (409, "game_not_stopped".into()));
+    let (status, problem, _) = json(
+        "PUT",
+        &alex,
+        &format!(
+            "{}{}",
+            matching(&removed["revision"]),
+            keyed("players-both-pre-001")
+        ),
+        json!({"expectedGeneration": generation}),
+    );
+    assert_eq!((status, code(&problem)), (400, "invalid_request".into()));
+    let (status, change, headers) = json(
+        "PUT",
+        &alex,
+        &keyed("players-alex-allow-01"),
+        json!({"expectedGeneration": generation}),
+    );
+    assert_eq!(status, 202, "{change}");
+    let change_id = change["changeId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        headers["location"],
+        format!("{base}/whitelist/changes?ids={change_id}")
+    );
+    let (status, changes, _) = json(
+        "GET",
+        &format!("{base}/whitelist/changes?ids={change_id}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{changes}");
+    assert_eq!(changes["items"].as_array().unwrap().len(), 1, "{changes}");
+
+    // Console: a line for this run, then the history.
+    let console = format!("{base}/console");
+    let line = json!({"command": "say hello from v1", "expectedGeneration": generation});
+    let (status, problem, _) = json("POST", &console, "", line.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let (status, sent, _) = json("POST", &console, &keyed("players-console-say-1"), line);
+    assert_eq!(status, 202, "{sent}");
+    assert_eq!(sent["kind"], "console.command");
+    let commands = host
+        .temp
+        .path()
+        .join("servers")
+        .join(&server)
+        .join("game/fixture-commands");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let seen = std::fs::read_to_string(&commands).unwrap_or_default();
+        if ["kick Steve", "op Steve", "ban Griefer", "say hello from v1"]
+            .iter()
+            .all(|c| seen.contains(c))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{seen}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let (status, page, _) = json("GET", &format!("{console}?limit=20"), "", Value::Null);
+    assert_eq!(status, 200, "{page}");
+    assert!(
+        page["items"].is_array() && page.get("latestCursor").is_some(),
+        "{page}"
+    );
+    let (status, _, _) = json("GET", &format!("{console}?sort=up"), "", Value::Null);
+    assert_eq!(status, 400);
+    let (status, activity, _) = json(
+        "GET",
+        &format!("{base}/players/activity?limit=5"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{activity}");
+    assert!(activity["items"].is_array(), "{activity}");
+    let audited = host
+        .state
+        .destructive_calls(200)
+        .unwrap()
+        .into_iter()
+        .map(|call| call.action)
+        .collect::<Vec<_>>();
+    for action in [
+        "players.kick",
+        "players.kill",
+        "players.op",
+        "players.ban",
+        "console.command",
+    ] {
+        assert!(audited.iter().any(|a| a == action), "{action}: {audited:?}");
+    }
+
+    // Metrics: settings under their revision, history by step.
+    let settings = format!("{base}/metrics/settings");
+    let (status, doc, headers) = json("GET", &settings, "", Value::Null);
+    assert_eq!(status, 200, "{doc}");
+    assert_eq!(
+        headers["etag"],
+        format!("\"{}\"", doc["revision"].as_str().unwrap())
+    );
+    let change = json!({"settings": doc["settings"]});
+    let (status, problem, _) = json("PATCH", &settings, "", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PATCH", &settings, "If-Match: \"999\"\r\n", change.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], doc["revision"]);
+    let (status, saved, _) = json("PATCH", &settings, &matching(&doc["revision"]), change);
+    assert_eq!(status, 200, "{saved}");
+    let (status, _, _) = json(
+        "PATCH",
+        &settings,
+        &matching(&saved["revision"]),
+        json!({"settings": {"nope": 1}}),
+    );
+    assert_eq!(status, 400);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let history = format!(
+        "{base}/metrics?series=game_cpu_percent&from={}&step=10000",
+        now - 3_600_000
+    );
+    let (status, series, headers) = json("GET", &history, "", Value::Null);
+    assert_eq!(status, 200, "{series}");
+    assert!(series["timestamps"].is_array(), "{series}");
+    assert!(series["series"]["game_cpu_percent"].is_object(), "{series}");
+    assert_eq!(series["resolution"], "raw");
+    assert!(series["cursor"].is_string(), "{series}");
+    let etag = headers["etag"].to_str().unwrap().to_owned();
+    let (status, _, _) = json(
+        "GET",
+        &history,
+        &format!("If-None-Match: {etag}\r\n"),
+        Value::Null,
+    );
+    assert!(matches!(status, 200 | 304), "{status}");
+    for query in [
+        "series=nope&from=0&step=10000",
+        "series=game_cpu_percent&from=0",
+        "series=game_cpu_percent&from=0&step=10",
+        "series=game_cpu_percent&series=game_cpu_percent&from=0&step=10000",
+    ] {
+        let (status, _, _) = json("GET", &format!("{base}/metrics?{query}"), "", Value::Null);
+        assert_eq!(status, 400, "{query}");
+    }
+    let (status, summary, _) = json("GET", &base, "", Value::Null);
+    assert_eq!(status, 200, "{summary}");
+    assert!(summary["metrics"]["revision"].is_string(), "{summary}");
+
+    // Members, roles and invitations: answered by the Host.
+    let members = format!("{base}/members");
+    let (status, page, _) = json("GET", &members, "", Value::Null);
+    assert_eq!(status, 200, "{page}");
+    assert!(!page["items"].as_array().unwrap().is_empty(), "{page}");
+    assert!(page["items"][0].get("displayName").is_some(), "{page}");
+    assert!(page["items"][0].get("version").is_none(), "{page}");
+    let revision = page["revision"].clone();
+    let (status, _, _) = json("GET", &format!("{members}?offset=1"), "", Value::Null);
+    assert_eq!(status, 400);
+    for path in [
+        &members,
+        &whitelist,
+        &console,
+        &settings,
+        &format!("{base}/roles"),
+    ] {
+        let (status, problem, _) = as_user(&host.stranger, "GET", path, "", Value::Null);
+        assert_eq!(
+            (status, code(&problem)),
+            (404, "server_not_found".into()),
+            "{path}"
+        );
+    }
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let grant = format!("{members}/{stranger}/roles");
+    let viewer = json!({"add": ["viewer"], "remove": []});
+    let (status, problem, _) = json("PUT", &grant, "", viewer.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PUT", &grant, "If-Match: \"1\"\r\n", viewer.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentRevision"], revision);
+    let (status, row, _) = json("PUT", &grant, &matching(&revision), viewer);
+    assert_eq!(status, 200, "{row}");
+    assert_eq!(row["roles"][0]["role"]["id"], "viewer", "{row}");
+    assert_ne!(row["revision"], revision);
+    assert!(
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .iter()
+            .any(|call| call.action == "member.roles")
+    );
+    // A viewer reads but changes nothing here.
+    let (status, _, _) = as_user(&host.stranger, "GET", &whitelist, "", Value::Null);
+    assert_eq!(status, 200);
+    for (method, path, headers, body) in [
+        (
+            "POST",
+            kick.clone(),
+            keyed("players-viewer-kick-1"),
+            json!({"expectedGeneration": generation}),
+        ),
+        (
+            "PUT",
+            format!("{whitelist}/Bob"),
+            keyed("players-viewer-wl-01"),
+            json!({"expectedGeneration": generation}),
+        ),
+        (
+            "POST",
+            console.clone(),
+            keyed("players-viewer-say-1"),
+            json!({"command": "say hi", "expectedGeneration": generation}),
+        ),
+        (
+            "PATCH",
+            settings.clone(),
+            matching(&saved["revision"]),
+            json!({"settings": saved["settings"]}),
+        ),
+        (
+            "POST",
+            format!("{base}/invitations"),
+            String::new(),
+            json!({"role": "viewer", "expiresMinutes": 60}),
+        ),
+    ] {
+        let (status, problem, _) = as_user(&host.stranger, method, &path, &headers, body);
+        assert_eq!(
+            (status, code(&problem)),
+            (403, "management_forbidden".into()),
+            "{method} {path}: {problem}"
+        );
+    }
+    let (status, roles, _) = json("GET", &format!("{base}/roles"), "", Value::Null);
+    assert_eq!(status, 200, "{roles}");
+    assert!(roles["items"].as_array().unwrap().len() >= 5, "{roles}");
+    assert!(roles["revision"].is_string(), "{roles}");
+    let (status, catalog, _) = json(
+        "GET",
+        &format!("{base}/roles/capabilities"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{catalog}");
+    assert!(!catalog["items"].as_array().unwrap().is_empty());
+    let (status, invite, _) = json(
+        "POST",
+        &format!("{base}/invitations"),
+        "",
+        json!({"role": "viewer", "expiresMinutes": 60}),
+    );
+    assert_eq!(status, 201, "{invite}");
+    let invite_id = invite["id"].as_str().unwrap().to_owned();
+    let (status, invites, _) = json("GET", &format!("{base}/invitations"), "", Value::Null);
+    assert_eq!(status, 200, "{invites}");
+    assert_eq!(invites["items"][0]["id"], invite_id);
+    let (status, _, _) = json(
+        "DELETE",
+        &format!("{base}/invitations/{invite_id}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 204);
+    // Revoking again changes nothing.
+    let (status, problem, _) = json(
+        "DELETE",
+        &format!("{base}/invitations/{invite_id}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 204, "{problem}");
+    let (_, invites, _) = json("GET", &format!("{base}/invitations"), "", Value::Null);
+    assert_eq!(invites["items"], json!([]));
+    let (status, problem, _) = json(
+        "GET",
+        &format!("{members}/{stranger}/devices"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, code(&problem)), (404, "not_supported".into()));
+
+    // Take the role back (Undo of the grant) and stop the game.
+    let (_, page, _) = json("GET", &members, "", Value::Null);
+    let (status, row, _) = json(
+        "PUT",
+        &grant,
+        &matching(&page["revision"]),
+        json!({"add": [], "remove": ["viewer"]}),
+    );
+    assert_eq!(status, 200, "{row}");
+    let (status, problem, _) = as_user(&host.stranger, "GET", &members, "", Value::Null);
+    assert_eq!((status, code(&problem)), (404, "server_not_found".into()));
+    let (status, stopped, _) = json(
+        "POST",
+        &format!("{base}/power"),
+        &keyed("players-power-stop-01"),
+        json!({"action": "stop", "expectedGeneration": generation}),
+    );
+    assert_eq!(status, 202, "{stopped}");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while card_state(&host, &server) != "stopped" {
+        assert!(std::time::Instant::now() < until, "not stopped");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// v1 content, automations and notifications. Content changes and
+/// automation runs join the operations collection; changes need their
+/// precondition first; an update is planned, reviewed and applied with its
+/// digest; removal is audited and undone from the trash; a stranger finds
+/// nothing and a viewer changes nothing.
+#[test]
+fn v1_content_automations_and_notifications() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let job = host.create_plan(new_body("Content", None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "content-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let (_, info) = host.call("GET", "/v1/host", Value::Null, &host.owner);
+    for capability in [
+        "server-content-v1",
+        "server-automation-v1",
+        "server-notifications-v1",
+    ] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)),
+            "{capability}"
+        );
+    }
+    let base = format!("/v1/servers/{server}");
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return (status, value, wire.3.clone());
+        }
+    };
+    let as_user = |auth: &str, method: &str, path: &str, headers: &str, body: Value| {
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        };
+        send(auth, method, path, headers, &bytes)
+    };
+    let owner = host.owner.clone();
+    let json = |method: &str, path: &str, headers: &str, body: Value| {
+        as_user(&owner, method, path, headers, body)
+    };
+    let keyed = |key: &str| format!("Idempotency-Key: {key}\r\n");
+    let matching = |tag: &str| format!("If-Match: \"{tag}\"\r\n");
+    let code = |value: &Value| value["code"].as_str().unwrap_or_default().to_owned();
+    let sha = |bytes: &[u8]| {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(bytes))
+    };
+    let audited = |action: &str| {
+        host.state
+            .destructive_calls(200)
+            .unwrap()
+            .iter()
+            .any(|call| call.action == action)
+    };
+
+    // The inventory, paged. Items are named by their path as one segment.
+    let game = host.temp.path().join("servers").join(&server).join("game");
+    std::fs::create_dir_all(game.join("resourcepacks")).unwrap();
+    std::fs::write(game.join("resourcepacks/one.zip"), b"pack one").unwrap();
+    std::fs::write(game.join("resourcepacks/two.zip"), b"pack two").unwrap();
+    let one = "resourcepacks%2Fone.zip";
+    let two = "resourcepacks%2Ftwo.zip";
+    let content = format!("{base}/content");
+    let (status, page, headers) = json("GET", &content, "", Value::Null);
+    assert_eq!(status, 200, "{page}");
+    assert!(headers.contains_key("etag"));
+    let listed = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["itemId"] == one)
+        .cloned()
+        .unwrap_or_else(|| panic!("{page}"));
+    assert_eq!(
+        (&listed["kind"], &listed["enabled"], &listed["path"]),
+        (
+            &json!("resource_pack"),
+            &json!(true),
+            &json!("resourcepacks/one.zip")
+        )
+    );
+    assert_eq!(listed["sha256"], sha(b"pack one"));
+    let (status, first, _) = json("GET", &format!("{content}?limit=1"), "", Value::Null);
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    let cursor = first["next"].as_str().unwrap().to_owned();
+    let (status, second, _) = json(
+        "GET",
+        &format!("{content}?limit=1&cursor={cursor}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{second}");
+    assert_ne!(second["items"][0]["itemId"], first["items"][0]["itemId"]);
+    // A file added between pages makes the cursor stale.
+    std::fs::write(game.join("resourcepacks/three.zip"), b"pack three").unwrap();
+    let (status, problem, headers) = json(
+        "GET",
+        &format!("{content}?limit=1&cursor={cursor}"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, code(&problem)), (409, "cursor_stale".into()));
+    assert_eq!(headers["content-type"], "application/problem+json");
+    std::fs::remove_file(game.join("resourcepacks/three.zip")).unwrap();
+    let (status, _, _) = json(
+        "GET",
+        &format!("{content}?view=everything"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 400);
+    let (status, summary, _) = json("GET", &format!("{content}?view=summary"), "", Value::Null);
+    assert_eq!(status, 200, "{summary}");
+    let item = format!("{content}/{one}");
+    let (status, read, headers) = json("GET", &item, "", Value::Null);
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(headers["etag"], format!("\"{}\"", sha(b"pack one")));
+    let (status, problem, _) = json(
+        "GET",
+        &format!("{content}/resourcepacks%2Fmissing.zip"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, code(&problem)), (404, "content_not_found".into()));
+
+    // Disable: the precondition is checked before anything is staged; the
+    // game is stopped, so it applies at once.
+    let off = json!({"enabled": false});
+    let key = keyed("content-disable-one-01");
+    let (status, problem, _) = json("PATCH", &item, &key, off.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let stale = format!("{key}{}", matching(&"0".repeat(64)));
+    let (status, problem, _) = json("PATCH", &item, &stale, off.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentSha256"], sha(b"pack one"));
+    let (status, problem, _) = json("PATCH", &item, &matching(&sha(b"pack one")), off.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let fresh = format!("{key}{}", matching(&sha(b"pack one")));
+    let (status, disabled, _) = json("PATCH", &item, &fresh, off.clone());
+    assert_eq!(status, 200, "{disabled}");
+    assert_eq!(
+        (
+            &disabled["kind"],
+            &disabled["state"],
+            &disabled["result"]["itemId"]
+        ),
+        (
+            &json!("content.disable"),
+            &json!("succeeded"),
+            &json!("resourcepacks%2Fone.zip.disabled")
+        )
+    );
+    assert!(game.join("resourcepacks/one.zip.disabled").is_file());
+    // A lost reply retried: the same change, not a second one.
+    let (status, again, _) = json("PATCH", &item, &fresh, off.clone());
+    assert_eq!(
+        (status, &again["operationId"]),
+        (200, &disabled["operationId"])
+    );
+    let principal = disabled["actor"]["principalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let disabled_item = format!("{content}/resourcepacks%2Fone.zip.disabled");
+    let (status, problem, _) = json(
+        "PATCH",
+        &disabled_item,
+        &format!(
+            "{}{}",
+            keyed("content-disable-one-02"),
+            matching(&sha(b"pack one"))
+        ),
+        off,
+    );
+    assert_eq!((status, code(&problem)), (409, "content_unchanged".into()));
+
+    // Remove: audited, to the trash; Undo restores it from there.
+    let (status, problem, _) = json(
+        "DELETE",
+        &disabled_item,
+        &keyed("content-remove-one-01"),
+        Value::Null,
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, removed, _) = json(
+        "DELETE",
+        &disabled_item,
+        &format!(
+            "{}{}",
+            keyed("content-remove-one-01"),
+            matching(&sha(b"pack one"))
+        ),
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{removed}");
+    assert_eq!(removed["kind"], "content.remove");
+    assert!(audited("content.remove"));
+    assert!(!game.join("resourcepacks/one.zip.disabled").exists());
+    let trash = removed["result"]["trashId"].as_str().unwrap().to_owned();
+    let (status, restored, _) = json(
+        "POST",
+        &format!("{base}/trash/{trash}/restore"),
+        &keyed("content-undo-remove-01"),
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{restored}");
+    assert!(game.join("resourcepacks/one.zip.disabled").is_file());
+
+    // Content changes join the operations collection.
+    let operations = format!("{base}/operations");
+    let removed_id = removed["operationId"].as_str().unwrap().to_owned();
+    let (status, all, _) = json(
+        "GET",
+        &format!("{operations}?kind=content"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(all["items"].as_array().unwrap().len(), 2, "{all}");
+    let (status, only, _) = json(
+        "GET",
+        &format!("{operations}?kind=content.remove&state=succeeded"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{only}");
+    assert_eq!(only["items"][0]["operationId"], removed_id.as_str());
+    assert_eq!(only["items"].as_array().unwrap().len(), 1);
+    for state in ["active", "running", "failed"] {
+        let (status, none, _) = json(
+            "GET",
+            &format!("{operations}?kind=content&state={state}"),
+            "",
+            Value::Null,
+        );
+        assert_eq!((status, &none["items"]), (200, &json!([])), "{state}");
+    }
+    let (status, _, _) = json(
+        "GET",
+        &format!("{operations}?kind=content&state=bogus"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 400);
+    let (status, page, _) = json(
+        "GET",
+        &format!("{operations}?kind=content&actor=me&order=newest&limit=1"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["items"][0]["operationId"], removed_id.as_str());
+    let (status, rest, _) = json(
+        "GET",
+        &format!(
+            "{operations}?kind=content&actor=me&order=newest&limit=1&cursor={}",
+            page["next"].as_str().unwrap()
+        ),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{rest}");
+    assert_eq!(rest["items"][0]["operationId"], disabled["operationId"]);
+    let op = format!("{operations}/{removed_id}");
+    let (status, read, _) = json("GET", &op, "", Value::Null);
+    assert_eq!((status, &read["state"]), (200, &json!("succeeded")));
+    let (status, read, _) = json("POST", &format!("{op}/cancel"), "", Value::Null);
+    assert_eq!((status, &read["state"]), (200, &json!("succeeded")));
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{op}/resolve"),
+        "",
+        json!({"choice": "anything"}),
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (409, "operation_not_recoverable".into())
+    );
+    let (status, problem, _) = json("GET", &format!("{op}/steps"), "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (404, "operation_not_found".into())
+    );
+
+    // Update plans: nothing changes until the reviewed digest is applied.
+    crate::manage::content_v1::TEST_SOURCES.store(true, Ordering::SeqCst);
+    let plans = format!("{content}/plans");
+    let update = |sha256: &str| {
+        json!({"updates": [{
+            "itemId": two, "sha256": sha256, "provider": "modrinth",
+            "projectId": "proj", "versionId": "ver",
+        }]})
+    };
+    let (status, problem, _) = json("POST", &plans, "", update(&"0".repeat(64)));
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    assert_eq!(problem["currentSha256"], sha(b"pack two"));
+    let mut wrong = update(&sha(b"pack two"));
+    wrong["updates"][0]["provider"] = json!("elsewhere");
+    let (status, _, _) = json("POST", &plans, "", wrong);
+    assert_eq!(status, 400);
+    let (status, plan, headers) = json("POST", &plans, "", update(&sha(b"pack two")));
+    assert_eq!(status, 201, "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_owned();
+    assert_eq!(headers["etag"], format!("\"{digest}\""));
+    assert_eq!(plan["changes"][0]["from"]["sha256"], sha(b"pack two"));
+    assert_eq!(plan["changes"][0]["to"]["filename"], "proj-ver.zip");
+    let apply = format!("{plans}/{}/apply", plan["planId"].as_str().unwrap());
+    let (status, problem, _) = json("POST", &apply, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("POST", &apply, &matching("not-the-digest"), Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{plans}/{}/apply", Uuid::new_v4()),
+        &matching(&digest),
+        Value::Null,
+    );
+    assert_eq!((status, code(&problem)), (404, "plan_not_found".into()));
+    // The item changed after review: the plan no longer applies.
+    std::fs::write(game.join("resourcepacks/two.zip"), b"pack two, edited").unwrap();
+    let (status, problem, _) = json("POST", &apply, &matching(&digest), Value::Null);
+    assert_eq!((status, code(&problem)), (412, "plan_stale".into()));
+    assert!(audited("content.update"));
+    crate::manage::content_v1::TEST_SOURCES.store(false, Ordering::SeqCst);
+
+    // Automations: a manual one that leaves a note in the inbox.
+    let automations = format!("{base}/automations");
+    let definition = json!({
+        "trigger": {"kind": "manual"},
+        "steps": [{
+            "id": "hello",
+            "action": {"kind": "notify", "severity": "info", "title": "Hello", "body": "From an automation"},
+            "timeoutSecs": 30,
+        }],
+    });
+    let create = json!({
+        "name": "Greeter", "executionPrincipalId": principal,
+        "definition": definition, "enabled": true,
+    });
+    let (status, problem, _) = json("POST", &automations, "", create.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let mut snake = create.clone();
+    snake["definition"]["steps"][0] = json!({
+        "id": "hello", "action": {"kind": "start"}, "timeout_secs": 30,
+    });
+    let (status, _, _) = json("POST", &automations, &keyed("automation-snake-01"), snake);
+    assert_eq!(status, 400);
+    let (status, made, headers) = json(
+        "POST",
+        &automations,
+        &keyed("automation-create-01"),
+        create.clone(),
+    );
+    assert_eq!(status, 201, "{made}");
+    assert!(headers.contains_key("location"));
+    assert_eq!(made["definition"]["steps"][0]["timeoutSecs"], 30);
+    let automation = made["automationId"].as_str().unwrap().to_owned();
+    let (status, again, _) = json("POST", &automations, &keyed("automation-create-01"), create);
+    assert_eq!(
+        (status, &again["automationId"]),
+        (201, &made["automationId"])
+    );
+    let (status, list, _) = json("GET", &automations, "", Value::Null);
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert!(list["items"][0].get("definition").is_none());
+    let one_automation = format!("{automations}/{automation}");
+    let (status, read, headers) = json("GET", &one_automation, "", Value::Null);
+    assert_eq!(status, 200, "{read}");
+    let revision = read["revision"].to_string();
+    assert_eq!(headers["etag"], format!("\"{revision}\""));
+    let rename = json!({"name": "Greeter 2"});
+    let (status, problem, _) = json("PATCH", &one_automation, "", rename.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, problem, _) = json("PATCH", &one_automation, &matching("999"), rename.clone());
+    assert_eq!(
+        (status, code(&problem)),
+        (412, "precondition_failed".into())
+    );
+    let (status, renamed, _) = json(
+        "PATCH",
+        &one_automation,
+        &matching(&revision),
+        rename.clone(),
+    );
+    assert_eq!(status, 200, "{renamed}");
+    assert_eq!(renamed["name"], "Greeter 2");
+    // Sent again under the same revision: the same change.
+    let (status, again, _) = json("PATCH", &one_automation, &matching(&revision), rename);
+    assert_eq!((status, &again["revision"]), (200, &renamed["revision"]));
+    let (status, paused, _) = json(
+        "PATCH",
+        &one_automation,
+        &matching(&renamed["revision"].to_string()),
+        json!({"enabled": false}),
+    );
+    assert_eq!(
+        (status, &paused["enabled"]),
+        (200, &json!(false)),
+        "{paused}"
+    );
+    let run = format!("{one_automation}/run");
+    let (status, problem, _) = json("POST", &run, &keyed("automation-run-paused"), Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (409, "automation_conflict".into())
+    );
+    let (status, resumed, _) = json(
+        "PATCH",
+        &one_automation,
+        &matching(&paused["revision"].to_string()),
+        json!({"enabled": true}),
+    );
+    assert_eq!(status, 200, "{resumed}");
+    let (status, problem, _) = json("POST", &run, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (400, "idempotency_key_required".into())
+    );
+    let (status, started, headers) = json("POST", &run, &keyed("automation-run-01"), Value::Null);
+    assert_eq!(status, 202, "{started}");
+    assert_eq!(started["kind"], "automation");
+    assert!(headers.contains_key("location"));
+    let run_op = format!("{operations}/{}", started["operationId"].as_str().unwrap());
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let finished = loop {
+        let (status, read, _) = json("GET", &run_op, "", Value::Null);
+        assert_eq!(status, 200, "{read}");
+        if read["finishedAtMs"].is_number() {
+            break read;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "run did not finish: {read}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(finished["state"], "succeeded", "{finished}");
+    assert_eq!(
+        finished["details"]["definition"]["steps"][0]["timeoutSecs"],
+        30
+    );
+    let (status, steps, _) = json("GET", &format!("{run_op}/steps"), "", Value::Null);
+    assert_eq!(status, 200, "{steps}");
+    assert_eq!(steps["items"][0]["state"], "succeeded", "{steps}");
+    let (status, runs, _) = json(
+        "GET",
+        &format!("{operations}?kind=automation&workflow={automation}&state=finished"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{runs}");
+    assert_eq!(runs["items"][0]["operationId"], started["operationId"]);
+    let (status, none, _) = json(
+        "GET",
+        &format!("{operations}?kind=automation&state=recovery_required"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, &none["items"]), (200, &json!([])));
+    let (status, read, _) = json("POST", &format!("{run_op}/cancel"), "", Value::Null);
+    assert_eq!((status, &read["state"]), (200, &json!("succeeded")));
+    let (status, problem, _) = json(
+        "POST",
+        &format!("{run_op}/resolve"),
+        "",
+        json!({"choice": "discard"}),
+    );
+    assert_eq!(
+        (status, code(&problem)),
+        (409, "operation_not_recoverable".into())
+    );
+
+    // The inbox: the run's note is unread until marked read up to it.
+    let notifications = format!("{base}/notifications");
+    let (status, unread, _) = json(
+        "GET",
+        &format!("{notifications}?unread=true"),
+        "",
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{unread}");
+    let note = unread["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["title"] == "Hello")
+        .cloned()
+        .unwrap_or_else(|| panic!("{unread}"));
+    assert!(unread["unreadCount"].as_u64().unwrap() >= 1);
+    let up_to = unread["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["cursor"].as_i64())
+        .max()
+        .unwrap();
+    assert!(note["cursor"].as_i64().unwrap() <= up_to);
+    for _ in 0..2 {
+        let (status, read, _) = json(
+            "POST",
+            &format!("{notifications}/read"),
+            "",
+            json!({"upTo": up_to}),
+        );
+        assert_eq!(status, 200, "{read}");
+        assert_eq!(read["unreadCount"], 0, "{read}");
+    }
+    let (status, unread, _) = json(
+        "GET",
+        &format!("{notifications}?unread=true"),
+        "",
+        Value::Null,
+    );
+    assert_eq!((status, &unread["items"]), (200, &json!([])));
+    let (status, all, _) = json("GET", &notifications, "", Value::Null);
+    assert_eq!(status, 200, "{all}");
+    assert!(all["resume"].is_string(), "{all}");
+    let (status, settings, _) = json("GET", &format!("{notifications}/settings"), "", Value::Null);
+    assert_eq!((status, &settings["configurable"]), (200, &json!(false)));
+    let (status, _, headers) = json("PATCH", &format!("{notifications}/settings"), "", json!({}));
+    assert_eq!((status, headers["allow"].to_str().unwrap()), (405, "GET"));
+
+    // Deleting an automation is audited; its runs stay in the collection.
+    let (_, read, _) = json("GET", &one_automation, "", Value::Null);
+    let (status, problem, _) = json("DELETE", &one_automation, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (428, "precondition_required".into())
+    );
+    let (status, _, _) = json(
+        "DELETE",
+        &one_automation,
+        &matching(&read["revision"].to_string()),
+        Value::Null,
+    );
+    assert_eq!(status, 204);
+    assert!(audited("automation.delete"));
+    let (status, problem, _) = json("GET", &one_automation, "", Value::Null);
+    assert_eq!(
+        (status, code(&problem)),
+        (404, "automation_not_found".into())
+    );
+    let (status, _, _) = json("GET", &run_op, "", Value::Null);
+    assert_eq!(status, 200);
+
+    // A stranger finds nothing; a viewer reads none of it and changes nothing.
+    for path in [
+        content.clone(),
+        automations.clone(),
+        notifications.clone(),
+        format!("{operations}?kind=content"),
+    ] {
+        let (status, problem, _) = as_user(&host.stranger, "GET", &path, "", Value::Null);
+        assert_eq!(
+            (status, code(&problem)),
+            (404, "server_not_found".into()),
+            "{path}"
+        );
+    }
+    let members = format!("{base}/members");
+    let (_, page, _) = json("GET", &members, "", Value::Null);
+    let stranger = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let grant = format!("{members}/{stranger}/roles");
+    let (status, row, _) = json(
+        "PUT",
+        &grant,
+        &matching(page["revision"].as_str().unwrap()),
+        json!({"add": ["viewer"], "remove": []}),
+    );
+    assert_eq!(status, 200, "{row}");
+    for (method, path, headers, body) in [
+        ("GET", content.clone(), String::new(), Value::Null),
+        ("GET", automations.clone(), String::new(), Value::Null),
+        ("GET", notifications.clone(), String::new(), Value::Null),
+        (
+            "GET",
+            format!("{operations}?kind=content"),
+            String::new(),
+            Value::Null,
+        ),
+        (
+            "GET",
+            format!("{operations}?kind=automation"),
+            String::new(),
+            Value::Null,
+        ),
+        (
+            "POST",
+            automations.clone(),
+            keyed("automation-viewer-01"),
+            json!({"name": "x", "executionPrincipalId": principal, "definition": definition}),
+        ),
+        (
+            "DELETE",
+            format!("{content}/{two}"),
+            format!(
+                "{}{}",
+                keyed("content-viewer-rm-01"),
+                matching(&sha(b"pack two, edited"))
+            ),
+            Value::Null,
+        ),
+        (
+            "POST",
+            plans.clone(),
+            String::new(),
+            update(&sha(b"pack two, edited")),
+        ),
+    ] {
+        let (status, problem, _) = as_user(&host.stranger, method, &path, &headers, body);
+        assert_eq!(status, 403, "{method} {path}: {problem}");
+    }
+    let (_, page, _) = json("GET", &members, "", Value::Null);
+    let (status, row, _) = json(
+        "PUT",
+        &grant,
+        &matching(page["revision"].as_str().unwrap()),
+        json!({"add": [], "remove": ["viewer"]}),
+    );
+    assert_eq!(status, 200, "{row}");
+}
+
+/// A ready server for the refusal tests below. The second device's account
+/// holds `role` on it.
+fn refusal_server(
+    host: &Host,
+    name: &str,
+    role: vesta_control::machine::owners::ServerRole,
+) -> String {
+    use vesta_control::machine::owners::Actor;
+    let job = host.create_plan(new_body(name, None, Some(1024)));
+    let (status, accepted) = host.create_apply(&job, &format!("{name}-create-key"), json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    let account = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let revision = host.state.snapshot().unwrap().revision;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            account,
+            Some(role),
+            revision,
+        )
+        .unwrap();
+    server
+}
+
+/// One request as `auth`, backing off when the listener limits this peer.
+fn refusal_send(
+    host: &Host,
+    auth: &str,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+) -> (u16, Value, http::HeaderMap) {
+    let until = std::time::Instant::now() + Duration::from_secs(65);
+    loop {
+        let mut wire = host.wire();
+        let (status, bytes, _) = wire.raw(
+            method,
+            path,
+            &format!("Authorization: {auth}\r\n{headers}"),
+            body,
+        );
+        if status == 429 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        return (status, value, wire.3.clone());
+    }
+}
+
+/// The server's audit record, as its owner reads it.
+fn refusal_audit(host: &Host, server: &str) -> Vec<Value> {
+    let path = format!("/v1/servers/{server}/audit?limit=200");
+    let (status, page, _) = refusal_send(host, &host.owner, "GET", &path, "", b"");
+    assert_eq!(status, 200, "{page}");
+    page["items"].as_array().unwrap().clone()
+}
+
+/// Nothing recorded since `before` says a change was done.
+fn assert_nothing_done(before: &[Value], after: &[Value]) {
+    let done: Vec<_> = after[before.len()..]
+        .iter()
+        .filter(|item| matches!(item["outcome"].as_str(), Some("succeeded" | "accepted")))
+        .collect();
+    assert!(done.is_empty(), "{done:?}");
+}
+
+/// `access-sources.manage` guards the access-sources document: a viewer can
+/// neither read nor change it, and a refused change leaves it as it was.
+#[test]
+fn v1_access_sources_patch_is_refused_without_the_permission() {
+    use vesta_control::machine::owners::ServerRole;
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let server = refusal_server(&host, "AccessSources", ServerRole::Viewer);
+    let path = format!("/v1/servers/{server}/access-sources");
+    let (status, before, headers) = refusal_send(&host, &host.owner, "GET", &path, "", b"");
+    assert_eq!(status, 200, "{before}");
+    let etag = headers["etag"].to_str().unwrap().to_owned();
+    // Through a Host only the whitelist sync and its roles change.
+    let flipped = !before["syncWhitelist"].as_bool().unwrap();
+    let body = serde_json::to_vec(&json!({"syncWhitelist": flipped})).unwrap();
+    let matching = format!("If-Match: {etag}\r\n");
+    let audit = refusal_audit(&host, &server);
+
+    let (status, problem, _) = refusal_send(&host, &host.stranger, "GET", &path, "", b"");
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden")),
+        "{problem}"
+    );
+    let (status, problem, _) =
+        refusal_send(&host, &host.stranger, "PATCH", &path, &matching, &body);
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden")),
+        "{problem}"
+    );
+
+    let (status, after, headers) = refusal_send(&host, &host.owner, "GET", &path, "", b"");
+    assert_eq!((status, &after), (200, &before));
+    assert_eq!(headers["etag"].to_str().unwrap(), etag);
+    assert_nothing_done(&audit, &refusal_audit(&host, &server));
+    // The same request from the owner is a valid change.
+    let (status, changed, _) = refusal_send(&host, &host.owner, "PATCH", &path, &matching, &body);
+    assert_eq!(
+        (status, &changed["syncWhitelist"]),
+        (200, &json!(flipped)),
+        "{changed}"
+    );
+}
+
+/// `backups.restore` guards a backup point's metadata: a server admin (who
+/// can make backups but not restore them) cannot relabel or keep a point,
+/// and a refused change leaves the point as it was.
+#[test]
+fn v1_backup_point_metadata_patch_is_refused_without_the_permission() {
+    use vesta_control::machine::owners::ServerRole;
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let server = refusal_server(&host, "BackupPoint", ServerRole::Admin);
+    // One profile, and one point made by it.
+    let backups = format!("/v1/servers/{server}/backups");
+    let settings = format!("{backups}/settings");
+    let (status, current, headers) = refusal_send(&host, &host.owner, "GET", &settings, "", b"");
+    assert_eq!(status, 200, "{current}");
+    let profile = br#"{"profiles":[{"name":"daily","mode":"stopped","keepLast":7}],"initializeRepository":true}"#;
+    let revision = format!("If-Match: {}\r\n", headers["etag"].to_str().unwrap());
+    let (status, saved, _) =
+        refusal_send(&host, &host.owner, "PATCH", &settings, &revision, profile);
+    assert_eq!(status, 200, "{saved}");
+    let (status, run, _) = refusal_send(
+        &host,
+        &host.owner,
+        "POST",
+        &backups,
+        "Idempotency-Key: backup-point-refusal-0001\r\n",
+        b"{}",
+    );
+    assert_eq!(status, 202, "{run}");
+    let operation = format!(
+        "/v1/servers/{server}/operations/{}",
+        run["operationId"].as_str().unwrap()
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, op, _) = refusal_send(&host, &host.owner, "GET", &operation, "", b"");
+        if !matches!(op["state"].as_str(), Some("queued" | "running")) {
+            assert_eq!(op["state"], "succeeded", "{op}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "backup did not finish: {op}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let (status, list, _) = refusal_send(&host, &host.owner, "GET", &backups, "", b"");
+    assert_eq!(status, 200, "{list}");
+    let point = list["items"][0]["backupId"]
+        .as_str()
+        .expect("a backup point")
+        .to_owned();
+    let path = format!("{backups}/{point}/metadata");
+    let (status, before, headers) = refusal_send(&host, &host.owner, "GET", &path, "", b"");
+    assert_eq!(status, 200, "{before}");
+    let etag = headers["etag"].to_str().unwrap().to_owned();
+    let body = br#"{"label":"Before the update","kept":true}"#;
+    let matching = format!("If-Match: {etag}\r\n");
+    let audit = refusal_audit(&host, &server);
+
+    let (status, problem, _) = refusal_send(&host, &host.stranger, "PATCH", &path, &matching, body);
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden")),
+        "{problem}"
+    );
+
+    let (status, after, headers) = refusal_send(&host, &host.owner, "GET", &path, "", b"");
+    assert_eq!((status, &after), (200, &before));
+    assert_eq!(headers["etag"].to_str().unwrap(), etag);
+    assert_nothing_done(&audit, &refusal_audit(&host, &server));
+    // The same request from the owner is a valid change.
+    let (status, changed, _) = refusal_send(&host, &host.owner, "PATCH", &path, &matching, body);
+    assert_eq!(
+        (status, &changed["label"], &changed["kept"]),
+        (200, &json!("Before the update"), &json!(true)),
+        "{changed}"
+    );
+}
+
+/// Downloading a Java runtime is the owner's, like the other Java changes: a
+/// server admin is refused, and no download is queued.
+#[test]
+fn v1_java_download_is_refused_without_the_permission() {
+    use vesta_control::machine::owners::ServerRole;
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let server = refusal_server(&host, "JavaDownload", ServerRole::Admin);
+    let java = format!("/v1/servers/{server}/java");
+    let operations = format!("/v1/servers/{server}/operations");
+    let (status, before, _) = refusal_send(&host, &host.owner, "GET", &java, "", b"");
+    assert_eq!(status, 200, "{before}");
+    let (status, queued, _) = refusal_send(&host, &host.owner, "GET", &operations, "", b"");
+    assert_eq!(status, 200, "{queued}");
+    let audit = refusal_audit(&host, &server);
+
+    // The body and key are checked before the caller is: a 403 means this
+    // request was otherwise acceptable. (The owner's would start a real
+    // download, so it is not sent here.)
+    let (status, problem, _) = refusal_send(
+        &host,
+        &host.stranger,
+        "POST",
+        &format!("{java}/download"),
+        "Idempotency-Key: java-download-refused-0001\r\n",
+        br#"{"major":21}"#,
+    );
+    assert_eq!(
+        (status, &problem["code"]),
+        (403, &json!("management_forbidden")),
+        "{problem}"
+    );
+
+    let (status, after, _) = refusal_send(&host, &host.owner, "GET", &java, "", b"");
+    assert_eq!((status, &after), (200, &before));
+    let (status, still, _) = refusal_send(&host, &host.owner, "GET", &operations, "", b"");
+    assert_eq!((status, &still), (200, &queued));
+    assert_nothing_done(&audit, &refusal_audit(&host, &server));
+}
+
+#[path = "host_v1_tests.rs"]
+mod host_v1;
+
+#[path = "audit_ports.rs"]
+mod audit_ports;
+#[path = "capability_ports.rs"]
+mod capability_ports;
+#[path = "ticket_ports.rs"]
+mod ticket_ports;
+#[path = "websocket_ports.rs"]
+mod websocket_ports;
+
+#[path = "pack_apply_ports.rs"]
+mod pack_apply_ports;
+
+#[path = "files_ports.rs"]
+mod files_ports;

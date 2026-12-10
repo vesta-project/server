@@ -33,7 +33,6 @@ pub(super) fn dispatch(
             return Err(failure(StatusCode::BAD_REQUEST, "invalid_request"));
         }
         let state = &router.identity.state;
-        let actor = Actor::Account(device.account_id);
         if method == Method::GET && bytes.is_empty() {
             let role = state
                 .effective_role(device.account_id, server)
@@ -58,78 +57,93 @@ pub(super) fn dispatch(
         }
         let input: Patch = parse(bytes)?;
         let expected = version(&input.expected_version)?;
-        state
-            .authorize_enablement(actor, server, expected)
-            .map_err(access_error)?;
-        let entry = state
-            .server(server)
-            .map_err(access_error)?
-            .ok_or_else(|| failure(StatusCode::NOT_FOUND, "not_found"))?;
-        let enabled = entry.state != ServerState::Disabled;
-        if router.is_stopping() || removed::has_pending(state, server).map_err(|_| unavailable())? {
-            return Err(busy("server_busy"));
-        }
-
-        if enabled && !input.enabled {
-            let owners = router.owned.lock().map_err(|_| unavailable())?;
-            if let Some(worker) = owners
-                .iter()
-                .find(|worker| worker.handle().server_id() == server)
-            {
-                let _automation = worker.disable_guard().map_err(busy)?;
-                if let Some(code) = worker.disable_blocker().map_err(|_| unavailable())? {
-                    return Err(busy(code));
-                }
-                state
-                    .set_server_enabled(actor, server, false, Some(expected))
-                    .map_err(access_error)?;
-                if worker.mark_disabled().is_err() {
-                    let _ = state.set_server_enabled(Actor::LocalRecovery, server, true, None);
-                    return Err(unavailable());
-                }
-                worker
-                    .request_system_shutdown()
-                    .map_err(|_| unavailable())?;
-            } else {
-                if router
-                    .workers
-                    .lock()
-                    .map_err(|_| unavailable())?
-                    .iter()
-                    .any(|worker| worker.server_id() == server)
-                {
-                    return Err(unavailable());
-                }
-                state
-                    .set_server_enabled(actor, server, false, Some(expected))
-                    .map_err(access_error)?;
-            }
-        }
-        if !input.enabled || !enabled {
-            finish_worker(router, server, Duration::from_secs(3))?;
-        }
-        if input.enabled && !enabled {
-            let factory = router.worker_factory(server).map_err(|_| unavailable())?;
-            state
-                .set_server_enabled(actor, server, true, Some(expected))
-                .map_err(access_error)?;
-            match factory(server, true) {
-                Ok(worker) => {
-                    router.adopt_worker(worker);
-                }
-                Err(error) => {
-                    let _ = state.set_server_enabled(Actor::LocalRecovery, server, false, None);
-                    let _ = state.record_startup_open_failure(server, error.code());
-                    return Err(unavailable());
-                }
-            }
-        }
+        apply(router, device, server, expected, input.enabled)?;
         let revision = state.snapshot().map_err(access_error)?.revision;
         Ok(crate::manage::ok(
             json!({"version":revision.to_string(),"enabled":input.enabled}),
         ))
     })();
     result.unwrap_or_else(|reply| reply)
+}
+
+/// Turn a server on or off for `device`, if the Host is still at `expected`.
+/// The caller holds the host's server admission lock.
+pub(super) fn apply(
+    router: &HostRouter,
+    device: &Device,
+    server: Uuid,
+    expected: u64,
+    turn_on: bool,
+) -> Result<(), Reply> {
+    let state = &router.identity.state;
+    let actor = Actor::Account(device.account_id);
+    state
+        .authorize_enablement(actor, server, expected)
+        .map_err(access_error)?;
+    let entry = state
+        .server(server)
+        .map_err(access_error)?
+        .ok_or_else(|| failure(StatusCode::NOT_FOUND, "not_found"))?;
+    let enabled = entry.state != ServerState::Disabled;
+    if router.is_stopping() || removed::has_pending(state, server).map_err(|_| unavailable())? {
+        return Err(busy("server_busy"));
+    }
+
+    if enabled && !turn_on {
+        let owners = router.owned.lock().map_err(|_| unavailable())?;
+        if let Some(worker) = owners
+            .iter()
+            .find(|worker| worker.handle().server_id() == server)
+        {
+            let _automation = worker.disable_guard().map_err(busy)?;
+            if let Some(code) = worker.disable_blocker().map_err(|_| unavailable())? {
+                return Err(busy(code));
+            }
+            state
+                .set_server_enabled(actor, server, false, Some(expected))
+                .map_err(access_error)?;
+            if worker.mark_disabled().is_err() {
+                let _ = state.set_server_enabled(Actor::LocalRecovery, server, true, None);
+                return Err(unavailable());
+            }
+            worker
+                .request_system_shutdown()
+                .map_err(|_| unavailable())?;
+        } else {
+            if router
+                .workers
+                .lock()
+                .map_err(|_| unavailable())?
+                .iter()
+                .any(|worker| worker.server_id() == server)
+            {
+                return Err(unavailable());
+            }
+            state
+                .set_server_enabled(actor, server, false, Some(expected))
+                .map_err(access_error)?;
+        }
+    }
+    if !turn_on || !enabled {
+        finish_worker(router, server, Duration::from_secs(3))?;
+    }
+    if turn_on && !enabled {
+        let factory = router.worker_factory(server).map_err(|_| unavailable())?;
+        state
+            .set_server_enabled(actor, server, true, Some(expected))
+            .map_err(access_error)?;
+        match factory(server, true) {
+            Ok(worker) => {
+                router.adopt_worker(worker);
+            }
+            Err(error) => {
+                let _ = state.set_server_enabled(Actor::LocalRecovery, server, false, None);
+                let _ = state.record_startup_open_failure(server, error.code());
+                return Err(unavailable());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The caller holds the host's server admission lock. A timed-out worker
