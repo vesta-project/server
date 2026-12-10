@@ -1747,11 +1747,23 @@ fn interrupted_create_upload_releases_staging_and_leaves_host_reads_available() 
     upload.0.get_mut().flush().unwrap();
 
     let staged = host.temp.path().join("servers/.create-uploads");
+    let path = format!("/v1/host/uploads/{id}");
+    // The reservation already made the staging file. Wait until the chunk
+    // itself is streaming (it holds the upload, so a read is a conflict);
+    // dropping earlier can lose the request before the Host reads it.
     let until = std::time::Instant::now() + Duration::from_secs(5);
-    while std::fs::read_dir(&staged).map_or(true, |entries| entries.count() == 0) {
-        assert!(std::time::Instant::now() < until, "upload never staged");
+    loop {
+        let (status, view) = host.call("GET", &path, Value::Null, &host.owner);
+        if status == 409 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "chunk never started streaming: {status} {view}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(std::fs::read_dir(&staged).unwrap().count() > 0);
     assert_eq!(
         reads
             .request("GET", "/v1/host/discovery", Value::Null, None)
@@ -1761,7 +1773,6 @@ fn interrupted_create_upload_releases_staging_and_leaves_host_reads_available() 
     drop(upload);
 
     // What arrived stays staged for a resume, once the dropped chunk ended.
-    let path = format!("/v1/host/uploads/{id}");
     let until = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let (status, view) = host.call("GET", &path, Value::Null, &host.owner);
