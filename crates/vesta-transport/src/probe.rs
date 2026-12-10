@@ -107,7 +107,7 @@ impl Transport {
         if payload.len() > CONTROL_BODY_MAXIMUM {
             return Err(TransportError::Runtime);
         }
-        pending::start_small_application(
+        small_listener::start_small_application(
             listener,
             Some(expected_fingerprint),
             move |tls, config| {

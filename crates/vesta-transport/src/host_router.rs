@@ -468,7 +468,7 @@ struct HostStream {
 }
 impl Transport {
     pub fn start_host(router: HostRouter, listener: &TlsListener) -> Result<Self, TransportError> {
-        pending::start_small_application(listener, None, move |tls, config| {
+        small_listener::start_small_application(listener, None, move |tls, config| {
             let cpus = thread::available_parallelism().map_or(1, |n| n.get());
             let runtime = tokio::runtime::Handle::current();
             let app = Arc::new(Application {

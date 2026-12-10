@@ -63,12 +63,12 @@ use vesta_control::{
 mod file_body;
 mod manage;
 mod pack_sync;
-pub mod pending;
 mod probe;
 mod public_resource_packs;
 mod realtime;
 mod routes;
 mod standalone_storage;
+mod small_listener;
 pub mod worker;
 pub use probe::LocalUpdateProbe;
 pub mod host_identity;
