@@ -936,6 +936,9 @@ impl Call<'_> {
     /// may poll the game with console commands. `revision` is `"0"` until
     /// the first save.
     fn metrics_settings(&self) -> Reply {
+        if let Err(reply) = self.authorize(Capability::MetricsView) {
+            return reply;
+        }
         match self.metrics_settings_value() {
             Ok(value) => {
                 let tag = format!("\"{}\"", value["revision"].as_str().unwrap_or("0"));
@@ -951,6 +954,9 @@ impl Call<'_> {
     /// `PATCH metrics/settings {settings?, commandPolling?}` with `If-Match`.
     /// Each member given replaces its group's named fields.
     fn metrics_settings_patch(&self) -> Reply {
+        if let Err(reply) = self.authorize(Capability::MetricsView) {
+            return reply;
+        }
         let Some(Value::Object(patch)) = decode::<Value>(self.request.body) else {
             return invalid();
         };
