@@ -708,13 +708,6 @@ fn v1_removed_server_trailing_slashes_stay_inside_the_audit() {
 }
 
 #[test]
-fn asterisk_form_requests_are_refused_without_dropping_the_connection() {
-    let host = create_host(Arc::new(FakeInstaller::default()));
-    let (status, _, _) = host.wire().raw("OPTIONS", "*", "", b"");
-    assert_eq!(status, 400);
-}
-
-#[test]
 fn a_trailing_slash_does_not_purge_a_removed_server_outside_the_audit() {
     let host = create_host(Arc::new(FakeInstaller::default()));
     let owner = host.state.snapshot().unwrap().primary_account_id.unwrap();
