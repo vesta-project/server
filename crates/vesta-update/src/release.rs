@@ -402,31 +402,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if manifest.target != target {
         return Err("release target does not match this platform".into());
     }
-    #[cfg(target_os = "windows")]
-    let expected = [
-        "vesta-setup.exe",
-        "vesta-agent.exe",
-        "vesta-supervisor.exe",
-        "vesta.exe",
-        "vesta-updater.exe",
-    ];
-    #[cfg(not(target_os = "windows"))]
-    let expected = [
-        "vesta-setup",
-        "vesta-agent",
-        "vesta-supervisor",
-        "vesta",
-        "vesta-updater",
-    ];
-    // Existing signed three- and four-component bundles remain valid; new bundles may
-    // add the exact `vesta-updater` executable, covered by the same signature.
-    if !matches!(manifest.files.len(), 3..=5)
-        || manifest
-            .files
-            .iter()
-            .zip(expected)
-            .any(|(f, n)| f.name != n)
-    {
+    if !valid_artifact_list(target, &manifest.files) {
         return Err("manifest artifact list is invalid".into());
     }
     let mut total = 0u64;
@@ -444,6 +420,40 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         return Err("release is too large".into());
     }
     Ok(())
+}
+
+fn valid_artifact_list(target: &str, files: &[Artifact]) -> bool {
+    let expected: &[&str] = match target {
+        "windows-x86_64" => &[
+            "vesta-setup.exe",
+            "vesta-agent.exe",
+            "vesta-supervisor.exe",
+            "vesta.exe",
+            "vesta-updater.exe",
+        ],
+        "linux-x86_64" => &[
+            "vesta-setup",
+            "vesta-agent",
+            "vesta-supervisor",
+            "vesta",
+            "vesta-updater",
+            "vesta-sandbox-exec",
+        ],
+        "linux-aarch64" => &[
+            "vesta-setup",
+            "vesta-agent",
+            "vesta-supervisor",
+            "vesta",
+            "vesta-updater",
+        ],
+        _ => return false,
+    };
+    // Preserve the historical prefixes and accept exactly one Linux x86_64 extension.
+    (3..=expected.len()).contains(&files.len())
+        && files
+            .iter()
+            .zip(expected)
+            .all(|(file, name)| file.name == *name)
 }
 
 fn decode_hex_exact(value: &str, bytes: usize, error: &'static str) -> Result<Vec<u8>, String> {
@@ -788,6 +798,34 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 #[cfg(test)]
 mod redirect_tests {
     use super::*;
+    #[test]
+    fn sandbox_helper_extends_only_the_exact_linux_x86_64_artifact_list() {
+        let mut files: Vec<_> = [
+            "vesta-setup",
+            "vesta-agent",
+            "vesta-supervisor",
+            "vesta",
+            "vesta-updater",
+            "vesta-sandbox-exec",
+        ]
+        .into_iter()
+        .map(|name| Artifact {
+            name: name.into(),
+            size: 1,
+            sha256: "0".repeat(64),
+        })
+        .collect();
+        for length in 3..=5 {
+            assert!(valid_artifact_list("linux-x86_64", &files[..length]));
+            assert!(valid_artifact_list("linux-aarch64", &files[..length]));
+        }
+        assert!(valid_artifact_list("linux-x86_64", &files));
+        assert!(!valid_artifact_list("linux-aarch64", &files));
+        assert!(!valid_artifact_list("windows-x86_64", &files));
+        files.swap(4, 5);
+        assert!(!valid_artifact_list("linux-x86_64", &files));
+        assert!(!valid_artifact_list("linux-x86_64", &files[..5]));
+    }
     #[test]
     #[ignore = "opt-in bounded signed public artifact download; never executes binaries"]
     fn public_signed_artifact_copy_smoke() {

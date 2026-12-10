@@ -15,6 +15,7 @@ const optionalUpdaterFile = Object.freeze({
   'linux-x86_64': 'vesta-updater',
   'linux-aarch64': 'vesta-updater',
 });
+const sandboxHelperFile = 'vesta-sandbox-exec';
 
 const expected = {
   'windows-x86_64': { format: 'PE32+', machine: 0x8664 },
@@ -54,6 +55,12 @@ export async function verifyBinaries(directory, target, installerOnly = false, r
   const files = installerOnly ? targetFiles[target].slice(0, 1) : [...targetFiles[target]];
   if (!installerOnly && (requireUpdater || available.includes(optionalUpdaterFile[target]))) {
     files.push(optionalUpdaterFile[target]);
+  }
+  if (!installerOnly && available.includes(sandboxHelperFile)) {
+    if (target !== 'linux-x86_64' || !files.includes(optionalUpdaterFile[target])) {
+      throw new Error('Sandbox helper requires the Linux x86_64 server and updater binaries.');
+    }
+    files.push(sandboxHelperFile);
   }
   for (const name of files) {
     if (!available.includes(name)) throw new Error(`Missing required binary: ${name}`);

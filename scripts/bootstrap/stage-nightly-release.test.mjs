@@ -28,7 +28,7 @@ function executable(target, index) {
   return bytes;
 }
 
-async function fixture(t, target, installerOnly = false, withUpdater = false) {
+async function fixture(t, target, installerOnly = false, withUpdater = false, withSandboxHelper = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'vesta-stage-nightly-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const packageDir = path.join(root, 'package');
@@ -38,6 +38,7 @@ async function fixture(t, target, installerOnly = false, withUpdater = false) {
   const files = [];
   const names = installerOnly ? targetFiles[target].slice(0, 1) : [...targetFiles[target]];
   if (withUpdater) names.push(target.startsWith('windows-') ? 'vesta-updater.exe' : 'vesta-updater');
+  if (withSandboxHelper) names.push('vesta-sandbox-exec');
   for (const [index, name] of names.entries()) {
     const bytes = executable(target, index);
     await writeFile(path.join(packageDir, name), bytes);
@@ -67,6 +68,25 @@ async function fixture(t, target, installerOnly = false, withUpdater = false) {
   }
   return { root, packageDir, siteRoot: path.join(root, 'site'), target, publicKeyHex, privateKey, manifestHash, version };
 }
+
+test('stages a signed Linux x86_64 helper and rejects missing, corrupt or foreign helper artifacts', async t => {
+  const f = await fixture(t, 'linux-x86_64', false, true, true);
+  const options = { packageDir: f.packageDir, target: f.target, version: tag, publicKeyHex: f.publicKeyHex, siteRoot: f.siteRoot };
+  const destination = await stageNightlyRelease(options);
+  const helper = path.join(f.packageDir, 'vesta-sandbox-exec');
+  const bytes = await readFile(helper);
+  assert.deepEqual(await readFile(path.join(destination, 'vesta-sandbox-exec')), bytes);
+  await rm(helper);
+  await assert.rejects(stageNightlyRelease({ ...options, siteRoot: path.join(f.root, 'missing') }), /executable list/);
+  const changed = Buffer.from(bytes);
+  changed[100] ^= 1;
+  await writeFile(helper, changed);
+  await assert.rejects(stageNightlyRelease({ ...options, siteRoot: path.join(f.root, 'corrupt') }), /Manifest hash or size mismatch: vesta-sandbox-exec/);
+  await writeFile(helper, executable('linux-aarch64', 5));
+  await assert.rejects(stageNightlyRelease({ ...options, siteRoot: path.join(f.root, 'wrong-arch') }), /architecture mismatch: vesta-sandbox-exec/);
+  const arm = await fixture(t, 'linux-aarch64', false, true, true);
+  await assert.rejects(stageNightlyRelease({ ...options, ...arm }), /requires the Linux x86_64 server/);
+});
 
 test('independent installer publication verifies all target identities and rejects mixed server metadata', async t => {
   for (const target of Object.keys(targetFiles)) {
