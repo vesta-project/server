@@ -994,3 +994,45 @@ fn v1_unchanged_host_paths_answer_problem_details_with_the_same_bodies() {
         "{devices}"
     );
 }
+
+#[test]
+fn v1_link_errors_are_problem_details_with_a_minimal_shape_for_anonymous_callers() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let path = format!("/v1/host/links/{}", Uuid::new_v4());
+    // A caller holding only a PAKE capability: a code and a generic title.
+    let (status, error, headers) = host.raw_json(
+        "GET",
+        &path,
+        "Authorization: Pake not-a-capability\r\n",
+        b"",
+    );
+    assert!(status == 401 || status == 403, "{status} {error}");
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "application/problem+json"
+    );
+    let mut fields: Vec<_> = error.as_object().unwrap().keys().cloned().collect();
+    fields.sort();
+    assert_eq!(fields, ["code", "title"], "{error}");
+    assert_eq!(error["title"], "Request failed");
+    // So does a caller with no credentials at all.
+    let (status, error, _) = host.raw_json("GET", &path, "", b"");
+    assert_eq!(status, 401, "{error}");
+    let mut fields: Vec<_> = error.as_object().unwrap().keys().cloned().collect();
+    fields.sort();
+    assert_eq!(fields, ["code", "title"], "{error}");
+    // A signed-in caller gets the full problem for the same route.
+    let (status, error, headers) = host.raw_json(
+        "GET",
+        "/v1/host/links/not-a-uuid",
+        &format!("Authorization: {}\r\n", host.owner),
+        b"",
+    );
+    assert_eq!((status, code(&error)), (400, "invalid_request"), "{error}");
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "application/problem+json"
+    );
+    assert_eq!(error["status"], 400);
+    assert!(error["type"].is_string() && error["requestId"].is_string());
+}

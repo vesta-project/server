@@ -876,8 +876,14 @@ impl Application {
 
     async fn route(self: &Arc<Self>, request: Request<Incoming>, peer: SocketAddr) -> Reply {
         let route = route_table::lookup(request.method(), request.uri().path());
+        // A link status read without a session (over PAKE, or with nothing at
+        // all) is anonymous: its errors name only a code.
+        let anonymous =
+            matches!(route.handler, Handler::Links) && routes::bearer(request.headers()).is_none();
         let reply = self.route_request(route, request, peer).await;
-        if route.problem_errors() {
+        if anonymous {
+            problem::anonymous(reply)
+        } else if route.problem_errors() {
             problem::normalize(reply)
         } else {
             reply

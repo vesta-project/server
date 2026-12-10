@@ -274,9 +274,11 @@ impl Route {
         )
     }
     /// Rows whose errors are problem details: the native routes, and the
-    /// Host's unchanged owner, ownership, device and link-code paths (their
-    /// success bodies are unchanged). Link status is left alone: an enrolling
-    /// device reads it over PAKE, whose bytes stay as they are.
+    /// Host's unchanged owner, ownership, device, link-code and link-status
+    /// paths (their success bodies are unchanged: an enrolling device reads
+    /// link status over PAKE and its bytes stay as they are). Only errors
+    /// change, and a PAKE caller, who has no session, gets just the `code` and
+    /// a generic `title` (`problem::anonymous`, applied by the router).
     pub fn problem_errors(&self) -> bool {
         self.native()
             || matches!(self.handler, Handler::Stream(_))
@@ -289,6 +291,7 @@ impl Route {
                     | Handler::Devices
                     | Handler::RevokeDevice
                     | Handler::LinkCodes
+                    | Handler::Links
             )
     }
     /// The audit action for this call. Some rows decide from the body: power

@@ -34,6 +34,40 @@ pub(super) fn with(
     )
 }
 
+/// The title an anonymous caller gets, whatever the status.
+const ANONYMOUS_TITLE: &str = "Request failed";
+
+/// An error for a caller without a session (a PAKE link capability, or no
+/// credentials at all): only the `code` and a generic `title`, so the reply
+/// names no type, status, request or detail. Headers such as `Retry-After`
+/// and a success are kept.
+pub(super) fn anonymous(reply: Reply) -> Reply {
+    let status = reply.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return reply;
+    }
+    let mut headers = reply.headers().clone();
+    let full = normalize(reply);
+    let code = match full.body() {
+        ReplyBody::Bytes(bytes) => serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .and_then(|body| body.get("code")?.as_str().map(str::to_owned)),
+        _ => None,
+    }
+    .unwrap_or_else(|| "request_failed".to_owned());
+    headers.remove(http::header::CONTENT_TYPE);
+    headers.remove(http::header::CONTENT_LENGTH);
+    let mut problem = response(
+        status,
+        serde_json::to_vec(&json!({"code": code, "title": ANONYMOUS_TITLE})).expect("problem JSON"),
+        MEDIA_TYPE,
+    );
+    for (name, value) in &headers {
+        problem.headers_mut().insert(name, value.clone());
+    }
+    problem
+}
+
 pub(super) fn normalize(reply: Reply) -> Reply {
     let status = reply.status();
     if !status.is_client_error() && !status.is_server_error()

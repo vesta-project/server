@@ -1670,9 +1670,11 @@ its `revision`). The call record keeps the newest 10,000.
 
 Devices, link codes, owners and ownership keep their paths and success
 bodies. Their errors are now problem details (the old
-`{"error":{"code"}}` envelope's fields become extension members). Link
-status (`/v1/host/links/*`), sessions, PAKE, accounts, claim, invites,
-sign-in, discovery, `/v1/here` and updates are unchanged.
+`{"error":{"code"}}` envelope's fields become extension members).
+Link status errors (`/v1/host/links/*`) are problem details too; a caller
+without a session (a PAKE link capability, or nothing) gets just `code` and
+a generic `title`. Sessions, PAKE, accounts, claim, invites, sign-in,
+discovery, `/v1/here` and updates are unchanged.
 
 ## Host events: GET /v1/events
 
