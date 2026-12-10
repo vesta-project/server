@@ -29,6 +29,57 @@ const KEY: &[u8] = include_bytes!("fixtures/test-only-server-key.pem");
 const CA: &[u8] = include_bytes!("fixtures/test-only-ca.pem");
 const PASSWORD: &str = "transport test password only";
 
+const PROBE_PATH: &str = "/v1/setup/update-health";
+
+#[test]
+fn update_probe_replayed_nonce_is_refused_after_first_success() {
+    let (f, pin) = probe_fixture();
+    let first = f.request("GET", PROBE_PATH, b"", None);
+    assert_eq!(first.status, 200);
+    assert_eq!(first.json()["health"]["scope"]["tls_sha256"], pin);
+    for _ in 0..2 {
+        let replay = f.request("GET", PROBE_PATH, b"", None);
+        assert_eq!(replay.status, 410);
+        assert_eq!(replay.json()["error"], "probe_consumed");
+    }
+}
+
+/// Starts the update probe on the fixture's TLS material and returns its pin.
+fn probe_fixture() -> (Fixture, String) {
+    let mut f = Fixture::new("minecraft", 8, 8192, 5);
+    let pin = f.transport.as_ref().unwrap().tls_fingerprint().unwrap();
+    let ListenerDescription::Tls(listener) = f.host().configuration().listener() else {
+        panic!("TLS fixture")
+    };
+    let listener = listener.on_ephemeral_port();
+    let data = vesta_transport::LocalUpdateProbe {
+        protocol: 1,
+        nonce: "1".repeat(32),
+        manifest_sha256: "2".repeat(64),
+        tls_sha256: pin.clone(),
+        observation: vesta_control::onboarding::consumer::Observation {
+            installation_id: "3".repeat(32),
+            server_id: f.host().database().server_id().into(),
+            state_schema: vesta_state::CURRENT_SCHEMA_VERSION,
+            supervisor_ipc: 1,
+            configuration_sha256: "4".repeat(64),
+            launch_sha256: "5".repeat(64),
+        },
+    };
+    let transport = Transport::start_local_probe(data, &listener, &pin).unwrap();
+    assert!(matches!(
+        f.transport
+            .take()
+            .unwrap()
+            .shutdown(Duration::from_secs(5))
+            .unwrap(),
+        TransportShutdown::Complete
+    ));
+    f.address = transport.local_addr();
+    f.transport = Some(transport);
+    (f, pin)
+}
+
 #[test]
 fn update_probe_is_pinned_loopback_tls_and_has_no_management_or_mutation_routes() {
     let mut f = Fixture::new("minecraft", 8, 8192, 5);
@@ -63,7 +114,7 @@ fn update_probe_is_pinned_loopback_tls_and_has_no_management_or_mutation_routes(
     ));
     f.address = transport.local_addr();
     f.transport = Some(transport);
-    let reply = f.request("GET", "/api/v3/update-health", b"", None);
+    let reply = f.request("GET", PROBE_PATH, b"", None);
     assert_eq!(reply.status, 200);
     assert_eq!(reply.json()["nonce"], "1".repeat(32));
     assert_eq!(reply.json()["health"]["scope"]["tls_sha256"], pin);
@@ -76,13 +127,12 @@ fn update_probe_is_pinned_loopback_tls_and_has_no_management_or_mutation_routes(
         assert_eq!(f.request("POST", path, b"{}", None).status, 404);
     }
     assert_eq!(
-        f.request("GET", "/api/v3/update-health?unexpected=1", b"", None)
+        f.request("GET", "/v1/setup/update-health?unexpected=1", b"", None)
             .status,
         400
     );
     assert_eq!(
-        f.request("GET", "/api/v3/update-health", b"unexpected", None)
-            .status,
+        f.request("GET", PROBE_PATH, b"unexpected", None).status,
         400
     );
     assert!(

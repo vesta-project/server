@@ -383,7 +383,7 @@ pub(crate) fn pinned_local_json(
     if !address.ip().is_loopback()
         || !matches!(
             path,
-            "/api/v3/setup" | "/api/v3/update-health" | "/api/v3/status"
+            "/api/v3/setup" | "/v1/setup/update-health" | "/api/v3/status"
         )
     {
         return Err("setup_probe_target_refused".into());

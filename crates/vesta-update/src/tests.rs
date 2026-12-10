@@ -18,6 +18,7 @@ struct ActivationHooks {
     scope: activation::Scope,
     trials: usize,
     fail_hash: Option<String>,
+    fail_code: &'static str,
     stopped: bool,
 }
 impl activation::ActivationHost for ActivationHooks {
@@ -32,7 +33,7 @@ impl activation::ActivationHost for ActivationHooks {
         self.trials += 1;
         payload.recheck()?;
         if self.fail_hash.as_deref() == Some(payload.manifest_sha256()) {
-            return Err("owned_fixture_probe_failure".into());
+            return Err(self.fail_code.into());
         }
         Ok(activation::Health {
             manifest_sha256: payload.manifest_sha256().into(),
@@ -71,6 +72,7 @@ impl ActivationFixture {
             },
             trials: 0,
             fail_hash: None,
+            fail_code: "owned_fixture_probe_failure",
             stopped: true,
         };
         store
@@ -166,6 +168,31 @@ fn activation_trial_failure_keeps_prior_payload_and_never_lowers_download_floor(
         .payload_for_start(&mut f.host, NOW + 7 * 86400000)
         .unwrap();
     assert!(intent.is_none());
+    assert_eq!(payload.manifest_sha256(), f.original);
+    assert_eq!(f.store.trust().unwrap(), trust);
+}
+#[test]
+fn activation_missed_probe_deadline_rolls_back_to_exact_prior_selection() {
+    let mut f = ActivationFixture::new();
+    let (_, m) = f.stage(2, true);
+    let trust = f.store.trust().unwrap();
+    // The native trial reports a missed probe/start deadline as an error.
+    f.host.fail_hash = Some(m.manifest_sha256.clone());
+    f.host.fail_code = "update_probe_start_timeout";
+    let status = f
+        .store
+        .prepare_activation(
+            &m.manifest_sha256,
+            "owned-missed-deadline",
+            &mut f.host,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(status.state, "recovered");
+    assert_eq!(status.previous, f.original);
+    assert_eq!(status.error.as_deref(), Some("update_trial_failed"));
+    let (intent, payload) = f.store.payload_for_start(&mut f.host, NOW).unwrap();
+    assert!(intent.is_none(), "no pending candidate after rollback");
     assert_eq!(payload.manifest_sha256(), f.original);
     assert_eq!(f.store.trust().unwrap(), trust);
 }

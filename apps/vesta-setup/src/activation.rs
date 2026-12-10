@@ -140,7 +140,7 @@ impl ActivationHost for NativeHost<'_> {
                 return Err("update_probe_target_refused".into());
             }
             let receipt = engine::read_receipt(&self.root)?;
-            let response = host::pinned_local_json(&receipt, address, "/api/v3/update-health")?;
+            let response = host::pinned_local_json(&receipt, address, "/v1/setup/update-health")?;
             if response["nonce"] != nonce || response["protocol"] != ACTIVATION_PROTOCOL {
                 return Err("update_probe_response_invalid".into());
             }
