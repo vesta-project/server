@@ -8,6 +8,33 @@ use vesta_control::{
 use vesta_state::SystemClock;
 use vesta_transport::{Transport, TransportShutdown};
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Internal, undocumented launch grammar for per-server agents that the installer,
+/// installed per-server services and dev tooling still start as
+/// `[agent] serve <host.toml> [--local-only|--allow-local]`. It is deliberately not
+/// part of `cli::parse`, USAGE or `manage`. Group 5 removes it with the standalone
+/// listener. `None` means the arguments are not a serve invocation.
+pub fn internal_invocation(
+    args: &[std::ffi::OsString],
+) -> Option<Result<(std::path::PathBuf, bool, bool), ()>> {
+    let args = match args.first() {
+        Some(first) if first == "agent" => &args[1..],
+        _ => args,
+    };
+    if args.first()? != "serve" {
+        return None;
+    }
+    let source = match args.get(1) {
+        Some(v) if !v.is_empty() && !v.to_string_lossy().starts_with('-') => v.into(),
+        _ => return Some(Err(())),
+    };
+    let flag = |name: &str| args.len() == 3 && args[2] == name;
+    let (local_only, allow_local) = (flag("--local-only"), flag("--allow-local"));
+    if args.len() != 2 && !local_only && !allow_local {
+        return Some(Err(()));
+    }
+    Some(Ok((source, local_only, allow_local)))
+}
 pub async fn run(source: &Path, base: &Path, local_only: bool, allow_local: bool) -> ExitCode {
     let mut signals = match crate::shutdown_signal::ShutdownSignal::register() {
         Ok(s) => s,
@@ -383,5 +410,43 @@ fn shutdown_host(mut host: Host, sessions: crate::sessions::Sessions) -> ExitCod
                 return ExitCode::FAILURE;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::internal_invocation;
+    use std::ffi::OsString;
+
+    fn args(text: &[&str]) -> Vec<OsString> {
+        text.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn internal_serve_grammar_is_closed_and_not_a_public_command() {
+        for text in [
+            vec!["serve", "host.toml"],
+            vec!["serve", "host.toml", "--local-only"],
+            vec!["agent", "serve", "host.toml", "--allow-local"],
+        ] {
+            assert!(matches!(internal_invocation(&args(&text)), Some(Ok(_))));
+        }
+        for text in [
+            vec!["serve"],
+            vec!["serve", "--local-only"],
+            vec!["serve", "host.toml", "--remote"],
+            vec!["serve", "host.toml", "--local-only", "--allow-local"],
+        ] {
+            assert!(matches!(internal_invocation(&args(&text)), Some(Err(()))));
+        }
+        for text in [vec!["status", "host.toml"], vec!["pair", "owned"], vec![]] {
+            assert!(internal_invocation(&args(&text)).is_none());
+        }
+        let Some(Ok((_, local_only, allow_local))) =
+            internal_invocation(&args(&["serve", "x", "--local-only"]))
+        else {
+            panic!("expected local-only serve");
+        };
+        assert!(local_only && !allow_local);
     }
 }

@@ -281,7 +281,7 @@ pub async fn create(options: Create, base: &Path) -> Result<()> {
         );
     } else {
         println!(
-            "Agent startup: manual. Start it with vesta agent serve <host_config> --allow-local. Minecraft remains stopped."
+            "Agent startup: manual. Per-server agents are no longer started from the CLI; use vesta-agent host. Minecraft remains stopped."
         );
     }
     Ok(())
@@ -395,6 +395,8 @@ pub fn managed_lease(directory: &Path) -> Option<PathBuf> {
     }
     Some(directory.with_extension("operator-lock"))
 }
+/// Typed-name delete has no CLI entry; only `uninstall` reaches `delete_guarded`.
+#[cfg(test)]
 pub fn delete(root: &Path, name: &str, confirm: &str) -> Result<PathBuf> {
     let _registry = local_files::lock(&root.join("registry.lock"))?;
     delete_guarded(root, name, confirm)

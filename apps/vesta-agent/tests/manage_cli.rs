@@ -84,6 +84,8 @@ fn scope_escape_and_bad_quoting_refuse_without_echoing_input_or_running_effects(
         vec!["manage", ID, "start", "fixture-secret"],
         vec!["manage", ID, "manage", "other"],
         vec!["manage", ID, "serve", "fixture-secret"],
+        vec!["manage", ID, "pair", "--role", "owner"],
+        vec!["manage", ID, "delete", "--confirm", ID],
     ] {
         let output = run(root.path(), &args, "");
         assert_eq!(output.status.code(), Some(2));

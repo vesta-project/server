@@ -3,7 +3,7 @@ use crate::{
     cli::{Command, NamedOp},
     control, editor, local_files,
     output::Format,
-    serve, servers, status,
+    servers, status,
 };
 use std::{path::Path, process::ExitCode};
 use vesta_control::config::HostConfiguration;
@@ -100,30 +100,11 @@ pub async fn run_with_format(command: Command, base: &Path, format: Format) -> E
             };
         }
         Command::Status(source) => return status::run(&source, base),
-        Command::Serve {
-            source,
-            local_only,
-            allow_local,
-        } => {
-            return serve::run(&source, base, local_only, allow_local).await;
-        }
         Command::AgentStartup { name, root, choice } => {
             crate::agent_startup::command(&root, &name, choice)
         }
         Command::AgentStart { name, root } => crate::agent_startup::start(&root, &name),
         Command::Create(options) => servers::create(options, base).await,
-        Command::Delete {
-            name,
-            confirm,
-            root,
-        } => servers::root(root.as_deref(), base)
-            .and_then(|root| servers::delete(&root, &name, &confirm))
-            .map(|recovery| {
-                println!(
-                    "deleted_by_recoverable_move; no_files_erased; recovery={}",
-                    recovery.display()
-                );
-            }),
         Command::ResolveLaunch {
             name,
             confirm,

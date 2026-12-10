@@ -6,7 +6,7 @@ use std::{
 };
 use vesta_server_install::Software;
 
-pub const USAGE: &str = "Vesta Server\n\n  vesta servers removed\n  vesta servers restore <serverId>\n  vesta host-status [--json] [--state <host-state>]\n  vesta setup-code [--json] [--state <host-state>]\n  vesta link [--json] [--state <host-state>]\n  vesta link --approve [<link-id> [<request-hash>]] [--json] [--state <host-state>]\n  vesta link --recover <account-uuid> <device-key> <device-name> [--revoke-all] [--json] [--state <host-state>]\n  vesta import prepare <absolute Minecraft server path>\n  vesta import-root add <path> [--root <data-dir>] [--yes] [--json]\n  vesta import-root list [--root <data-dir>] [--json]\n  vesta import-root remove <path> [--root <data-dir>] [--yes] [--json]\n  vesta uninstall --keep-data|--remove-data [--root <data-dir>]\n  vesta version | update\n\nTerminal replies are formatted for people. Append --json for scripts.\n\nAdvanced\n\n  vesta list [--json] [--install-root <root>]\n  vesta manage <server_id|name> [command ...] [--install-root <root>]\n  vesta manage --help\n  vesta create <name> --install-root <root> --minecraft-version <version> --java <path> [--agent-startup manual|boot] [install flags]\n  vesta serve <host.toml> [--local-only|--allow-local]\n  vesta check-config|status <host.toml>\n\nUse manage without a command to enter the server terminal.\nThe vesta-agent executable supports the same commands.";
+pub const USAGE: &str = "Vesta Server\n\n  vesta servers removed\n  vesta servers restore <serverId>\n  vesta host-status [--json] [--state <host-state>]\n  vesta setup-code [--json] [--state <host-state>]\n  vesta link [--json] [--state <host-state>]\n  vesta link --approve [<link-id> [<request-hash>]] [--json] [--state <host-state>]\n  vesta link --recover <account-uuid> <device-key> <device-name> [--revoke-all] [--json] [--state <host-state>]\n  vesta import prepare <absolute Minecraft server path>\n  vesta import-root add <path> [--root <data-dir>] [--yes] [--json]\n  vesta import-root list [--root <data-dir>] [--json]\n  vesta import-root remove <path> [--root <data-dir>] [--yes] [--json]\n  vesta uninstall --keep-data|--remove-data [--root <data-dir>]\n  vesta version | update\n\nTerminal replies are formatted for people. Append --json for scripts.\n\nAdvanced\n\n  vesta list [--json] [--install-root <root>]\n  vesta manage <server_id|name> [command ...] [--install-root <root>]\n  vesta manage --help\n  vesta create <name> --install-root <root> --minecraft-version <version> --java <path> [--agent-startup manual|boot] [install flags]\n  vesta check-config|status <host.toml>\n\nUse manage without a command to enter the server terminal.\nThe vesta-agent executable supports the same commands.";
 #[derive(Debug)]
 pub enum Command {
     Help,
@@ -32,11 +32,6 @@ pub enum Command {
     Update(Vec<String>),
     Check(PathBuf),
     Status(PathBuf),
-    Serve {
-        source: PathBuf,
-        local_only: bool,
-        allow_local: bool,
-    },
     AgentStartup {
         name: String,
         root: PathBuf,
@@ -51,11 +46,6 @@ pub enum Command {
         name: String,
         root: Option<PathBuf>,
         op: crate::control::Op,
-    },
-    Delete {
-        name: String,
-        confirm: String,
-        root: Option<PathBuf>,
     },
     ResolveLaunch {
         name: String,
@@ -204,7 +194,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ()> {
             }
             if !matches!(
                 args.get(1).and_then(|s| s.to_str()),
-                Some("serve" | "status" | "check-config" | "shutdown" | "version" | "update")
+                Some("status" | "check-config" | "shutdown" | "version" | "update")
             ) {
                 return Err(());
             }
@@ -226,32 +216,25 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ()> {
                     .collect::<Result<Vec<_>, _>>()?,
             ));
         }
-        "status" | "check-config" | "serve" | "shutdown" => {
+        "status" | "check-config" | "shutdown" => {
             let mut at = 0;
             let source = PathBuf::from(value(&args, &mut at)?);
-            let local_only = command == "serve" && args.len() == 3 && args[2] == "--local-only";
-            let allow_local = command == "serve" && args.len() == 3 && args[2] == "--allow-local";
-            if args.len() != 2 && !local_only && !allow_local {
+            if args.len() != 2 {
                 return Err(());
             }
             return Ok(match command {
                 "status" => Command::Status(source),
                 "shutdown" => Command::Shutdown(source),
-                "check-config" => Command::Check(source),
-                _ => Command::Serve {
-                    source,
-                    local_only,
-                    allow_local,
-                },
+                _ => Command::Check(source),
             });
         }
         "superadmin" => return parse_superadmin(&args),
         "owner" => return parse_owner(&args),
         "access" => return parse_access(&args),
-        "pair" | "devices" => return parse_management(&args),
+        "devices" => return parse_management(&args),
         "recovery-export" | "recovery-import" | "backup-resolve" => return parse_recovery(&args),
-        "create" | "delete" | "resolve-launch" | "reset-restarts" | "backup-init" | "config"
-        | "start" | "stop" | "restart" => {}
+        "create" | "resolve-launch" | "reset-restarts" | "backup-init" | "config" | "start"
+        | "stop" | "restart" => {}
         _ => return Err(()),
     }
     let name = args.get(1).and_then(|v| v.to_str()).ok_or(())?.to_owned();
@@ -274,7 +257,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ()> {
         }
         match flag {
             "--install-root" => root = Some(PathBuf::from(value(&args, &mut at)?)),
-            "--confirm" if command == "delete" || command == "resolve-launch" => {
+            "--confirm" if command == "resolve-launch" => {
                 confirm = Some(text(value(&args, &mut at)?)?)
             }
             "--minecraft-version" if command == "create" => {
@@ -341,11 +324,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ()> {
                 legacy,
             })
         }
-        "delete" => Command::Delete {
-            name,
-            confirm: confirm.ok_or(())?,
-            root,
-        },
         "resolve-launch" => Command::ResolveLaunch {
             name,
             confirm: confirm.ok_or(())?,
@@ -379,18 +357,31 @@ mod tests {
             vec!["update", "--force"],
             vec!["stop", "s", "--force"],
             vec!["create", "s"],
-            vec!["delete", "s"],
             vec!["status", "--secret"],
-            vec!["serve", "x", "--remote"],
             vec!["config", "../s"],
             vec!["start", "s", "--install-root", "x", "--install-root", "y"],
         ] {
             assert!(p(&args).is_err(), "{args:?}");
         }
-        assert!(p(&["delete", "s", "--confirm", "s"]).is_ok());
-        assert!(p(&["serve", "x", "--local-only"]).is_ok());
-        assert!(p(&["serve", "x", "--allow-local"]).is_ok());
-        assert!(p(&["serve", "x", "--local-only", "--allow-local"]).is_err());
+        assert!(p(&["resolve-launch", "s", "--confirm", "s"]).is_ok());
+        assert!(p(&["reset-restarts", "s"]).is_ok());
+        assert!(p(&["status", "x"]).is_ok());
+        assert!(p(&["check-config", "x"]).is_ok());
+    }
+    #[test]
+    fn per_server_serve_pair_and_typed_name_delete_are_not_cli_commands() {
+        for args in [
+            vec!["serve", "x"],
+            vec!["serve", "x", "--local-only"],
+            vec!["serve", "x", "--allow-local"],
+            vec!["agent", "serve", "x", "--allow-local"],
+            vec!["pair", "owned"],
+            vec!["pair", "owned", "--role", "admin", "--expires", "60"],
+            vec!["delete", "s", "--confirm", "s"],
+            vec!["delete", "s"],
+        ] {
+            assert!(p(&args).is_err(), "{args:?}");
+        }
         for command in ["version", "update", "--help"] {
             assert!(p(&[command]).is_ok());
         }
@@ -456,22 +447,15 @@ pub fn pair_role(role: &str) -> Option<vesta_control::identity::BuiltinRole> {
 }
 fn parse_management(args: &[OsString]) -> Result<Command, ()> {
     use crate::control::Op;
-    let mut role = "owner".to_owned();
-    let mut minutes = vesta_control::identity::management::DEFAULT_PAIR_MINUTES;
     let mut root = None;
-    let pairing = args[0] == "pair";
-    let (name_at, mut at, device) = if pairing {
-        (1, 2, None)
-    } else {
-        match args.get(1).and_then(|v| v.to_str()) {
-            Some("list") => (2, 3, None),
-            Some("revoke") => (
-                3,
-                4,
-                Some(args.get(2).and_then(|v| v.to_str()).ok_or(())?.to_owned()),
-            ),
-            _ => return Err(()),
-        }
+    let (name_at, mut at, device) = match args.get(1).and_then(|v| v.to_str()) {
+        Some("list") => (2, 3, None),
+        Some("revoke") => (
+            3,
+            4,
+            Some(args.get(2).and_then(|v| v.to_str()).ok_or(())?.to_owned()),
+        ),
+        _ => return Err(()),
     };
     let name = args
         .get(name_at)
@@ -492,23 +476,11 @@ fn parse_management(args: &[OsString]) -> Result<Command, ()> {
         }
         match flag {
             "--install-root" => root = Some(PathBuf::from(value(args, &mut at)?)),
-            "--role" if pairing => {
-                role = text(value(args, &mut at)?)?;
-                pair_role(&role).ok_or(())?;
-            }
-            "--expires" if pairing => {
-                minutes = text(value(args, &mut at)?)?.parse().map_err(|_| ())?;
-                if !(1..=vesta_control::identity::management::MAX_PAIR_MINUTES).contains(&minutes) {
-                    return Err(());
-                }
-            }
             _ => return Err(()),
         }
         at += 1;
     }
-    let op = if pairing {
-        Op::Pair { role, minutes }
-    } else if let Some(device) = device {
+    let op = if let Some(device) = device {
         Op::DevicesRevoke { device }
     } else {
         Op::DevicesList
@@ -573,10 +545,8 @@ mod management_grammar_tests {
         parse(args.iter().map(OsString::from))
     }
     #[test]
-    fn pair_devices_and_owner_links_have_strict_bounded_grammar() {
+    fn devices_and_owner_links_have_strict_bounded_grammar() {
         for args in [
-            vec!["pair", "owned"],
-            vec!["pair", "owned", "--role", "admin", "--expires", "60"],
             vec!["devices", "list", "owned"],
             vec!["devices", "revoke", "device-id", "owned"],
             vec![
@@ -599,15 +569,21 @@ mod management_grammar_tests {
             assert!(p(&args).is_ok(), "{args:?}");
         }
         for role in vesta_control::identity::BuiltinRole::ALL {
-            assert!(p(&["pair", "owned", "--role", role.id()]).is_ok());
+            assert!(
+                p(&[
+                    "owner",
+                    "link",
+                    "owned",
+                    "--minecraft-uuid",
+                    "11111111-2222-4333-8444-555555555555",
+                    "--role",
+                    role.id()
+                ])
+                .is_ok()
+            );
         }
         for args in [
-            vec!["pair", "owned", "--expires", "0"],
-            vec!["pair", "owned", "--expires", "61"],
-            vec!["pair", "owned", "--expires", "-1"],
-            vec!["pair", "owned", "--role", "root"],
-            vec!["pair", "owned", "--role", "owner", "--role", "admin"],
-            vec!["pair", "owned", "--password", "pack"],
+            vec!["devices", "list", "owned", "--role", "owner"],
             vec!["devices", "list"],
             vec!["devices", "revoke", "../id", "owned"],
             vec!["owner", "link", "owned"],

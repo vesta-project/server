@@ -12,7 +12,7 @@ use std::{
     process::ExitCode,
 };
 
-pub const USAGE: &str = "Server management\n\n  vesta manage <server_id|name> [command ...] [--install-root <root>]\n\n  start | stop | restart       Minecraft lifecycle\n  status                      Live agent and Minecraft status\n  agent start | stop          Agent lifecycle, separate from Minecraft\n  agent startup status|boot|manual\n                              Per-server agent startup policy\n  player_list                 Fresh bounded player query; unavailable stays unknown\n  config                      Open this server's configuration\n  pair [--role role] [--expires minutes]\n  devices list | revoke <device-id>\n  owner list | link --minecraft-uuid <uuid> [--role role]\n  owner unlink --minecraft-uuid <uuid> [--revoke-devices]\n  access show | set [access flags]\n  superadmin grant|revoke <user-id>\n  backup init | resolve [<job-id> --confirm <job-id>]\n  recovery export --output <file> [--passphrase-file <file>]\n  recovery import --input <file> --confirm <identity-id> [--passphrase-file <file>]\n  resolve-launch --confirm <server_id>\n  reset-restarts\n  delete --confirm <server_id>\n\n  help                        Show these commands\n  exit | quit | back           Return to your terminal\n\nThe prompt stays bound to one server. Exit/EOF does not stop it.\nCtrl+C and Ctrl+D leave a supported line-editor terminal.\nQuote paths containing spaces; backslashes remain literal. No OS shell expansion.\nCommands are not saved to history. Direct commands return their normal exit code.";
+pub const USAGE: &str = "Server management\n\n  vesta manage <server_id|name> [command ...] [--install-root <root>]\n\n  start | stop | restart       Minecraft lifecycle\n  status                      Live agent and Minecraft status\n  agent start | stop          Agent lifecycle, separate from Minecraft\n                              (start needs boot startup; otherwise use vesta-agent host)\n  agent startup status|boot|manual\n                              Per-server agent startup policy\n  player_list                 Fresh bounded player query; unavailable stays unknown\n  config                      Open this server's configuration\n  devices list | revoke <device-id>\n  owner list | link --minecraft-uuid <uuid> [--role role]\n  owner unlink --minecraft-uuid <uuid> [--revoke-devices]\n  access show | set [access flags]\n  superadmin grant|revoke <user-id>\n  backup init | resolve [<job-id> --confirm <job-id>]\n  recovery export --output <file> [--passphrase-file <file>]\n  recovery import --input <file> --confirm <identity-id> [--passphrase-file <file>]\n  resolve-launch --confirm <server_id>\n  reset-restarts\n\n  help                        Show these commands\n  exit | quit | back           Return to your terminal\n\nThe prompt stays bound to one server. Exit/EOF does not stop it.\nCtrl+C and Ctrl+D leave a supported line-editor terminal.\nQuote paths containing spaces; backslashes remain literal. No OS shell expansion.\nCommands are not saved to history. Direct commands return their normal exit code.";
 
 pub fn parse_list(args: &[OsString]) -> Result<Command, ()> {
     let mut root = None;
@@ -162,9 +162,8 @@ impl Scope {
         }
         let position = match op {
             "uninstall" => 1,
-            "config" | "start" | "stop" | "restart" | "pair" | "backup-init" | "backup-resolve"
-            | "recovery-export" | "recovery-import" | "delete" | "resolve-launch"
-            | "reset-restarts" => 1,
+            "config" | "start" | "stop" | "restart" | "backup-init" | "backup-resolve"
+            | "recovery-export" | "recovery-import" | "resolve-launch" | "reset-restarts" => 1,
             "access" | "owner" => 2,
             "devices" => {
                 if args.get(1).is_some_and(|s| s == "revoke") {
@@ -179,7 +178,7 @@ impl Scope {
         if position > args.len() {
             return Err(());
         }
-        if matches!(op, "delete" | "resolve-launch") {
+        if op == "resolve-launch" {
             let at = args.iter().position(|s| s == "--confirm").ok_or(())? + 1;
             if args.get(at).and_then(|s| s.to_str()) != Some(&self.id) {
                 return Err(());
@@ -472,7 +471,6 @@ mod tests {
             vec!["config"],
             vec!["status"],
             vec!["player_list"],
-            vec!["pair", "--role", "viewer"],
             vec!["devices", "list"],
             vec!["devices", "revoke", "device"],
             vec!["owner", "list"],
@@ -500,12 +498,20 @@ mod tests {
             vec!["start", "--install-root", "other"],
             vec!["status", "x"],
             vec!["delete", "--confirm", "owned"],
+            vec!["delete", "--confirm", &scope.id],
+            vec!["pair"],
+            vec!["pair", "--role", "viewer", "--expires", "10"],
+            vec!["resolve-launch", "--confirm", "owned"],
         ] {
-            assert!(scope.command(&args(&text)).is_err());
+            assert!(scope.command(&args(&text)).is_err(), "{text:?}");
         }
         assert!(
-            matches!(scope.command(&args(&["delete", "--confirm", &scope.id])).unwrap(), Command::Delete { name, confirm, .. } if name == "owned" && confirm == "owned")
+            matches!(scope.command(&args(&["resolve-launch", "--confirm", &scope.id])).unwrap(), Command::ResolveLaunch { name, confirm, .. } if name == "owned" && confirm == "owned")
         );
+        assert!(matches!(
+            scope.command(&args(&["reset-restarts"])).unwrap(),
+            Command::ResetRestarts { .. }
+        ));
     }
     #[test]
     fn terminal_quoting_preserves_windows_and_unix_paths_without_shell_expansion() {

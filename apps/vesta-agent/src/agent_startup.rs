@@ -144,56 +144,10 @@ pub fn start(root: &Path, name: &str) -> Result<()> {
         );
         return Ok(());
     }
-    let lease = local_files::lock(
-        &servers::managed_lease(&server.directory).ok_or("local_record_invalid")?,
-    )?;
-    let executable = std::env::current_exe()
-        .map_err(|_| "local_executable_unavailable")?
-        .with_file_name(format!("vesta-agent{}", std::env::consts::EXE_SUFFIX));
-    local_files::guard(&executable)?;
-    if !executable.is_file() {
-        return Err("local_agent_executable_unavailable");
-    }
-    let mut command = std::process::Command::new(executable);
-    command
-        .args(["agent", "serve"])
-        .arg(&server.config)
-        .arg("--allow-local")
-        .current_dir(&server.directory)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x00000008 | 0x08000000);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    drop(lease);
+    // Per-server `agent serve` is no longer a supported CLI entry point. A server
+    // agent that is not registered for boot startup cannot be launched from here.
     drop(registry);
-    // An independent management agent, not a game process owned by this terminal.
-    let child = command.spawn().map_err(|_| "local_agent_launch_failed")?;
-    // A long-lived management terminal must also reap a manually started agent
-    // if it exits later. A small detached OS thread does not block CLI shutdown.
-    #[cfg(unix)]
-    std::thread::Builder::new()
-        .name("agent-reaper".into())
-        .stack_size(64 * 1024)
-        .spawn(move || {
-            let mut child = child;
-            let _ = child.wait();
-        })
-        .map_err(|_| "local_agent_started_reaper_unavailable_check_status")?;
-    #[cfg(not(unix))]
-    drop(child);
-    println!(
-        "Agent start requested. Use status to check readiness. Minecraft startup is unchanged."
-    );
-    Ok(())
+    Err("per_server_agent_start_unavailable_use_vesta_agent_host")
 }
 
 /// Caller holds the server lease and has proved all game/runtime processes quiescent.
