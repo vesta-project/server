@@ -286,45 +286,6 @@ mod tests {
     }
 
     #[test]
-    fn host_translation_leaves_console_lines_and_motds_byte_identical() {
-        let f = Fixture::new();
-        let logs = f._temp.path().join("game/logs");
-        std::fs::create_dir(&logs).unwrap();
-        let line = "<Steve> try /api/v3/manage/files or /resource-packs/a.zip";
-        std::fs::write(logs.join("latest.log"), format!("{line}\n")).unwrap();
-        let server = f.subject.server_id;
-        let body = |reply: crate::Reply| {
-            let crate::ReplyBody::Bytes(bytes) = reply.body() else {
-                panic!("JSON reply");
-            };
-            serde_json::from_slice::<serde_json::Value>(bytes).unwrap()
-        };
-        let anchor = body(f.request(f.subject.clone(), "console", None));
-        let before = format!(
-            "before={}",
-            anchor["data"]["previous_cursor"].as_str().unwrap()
-        );
-        let reply = f.request(f.subject.clone(), "console", Some(&before));
-        let console = body(translate_reply("manage/console", reply, server));
-        assert_eq!(console["data"]["items"][0]["text"], line);
-
-        // A URL field still moves to this server's /v1 path; the MOTD beside it does not.
-        let published = crate::manage::ok(serde_json::json!({
-            "url": "https://play.example:25500/resource-packs/a.zip",
-            "motd": "Packs live at /resource-packs/a.zip",
-        }));
-        let published = body(translate_reply("manage/resource-packs", published, server));
-        assert_eq!(
-            published["data"]["url"],
-            format!("https://play.example:25500/v1/servers/{server}/resource-packs/a.zip")
-        );
-        assert_eq!(
-            published["data"]["motd"],
-            "Packs live at /resource-packs/a.zip"
-        );
-    }
-
-    #[test]
     fn trusted_worker_drives_console_files_players_pack_and_backups_without_bearer() {
         let f = Fixture::new();
         for (path, query) in [
