@@ -232,8 +232,14 @@ fn host_streams_close_on_revoke_role_removal_and_disable() {
         &host.owner,
     );
     assert_eq!(status, 200, "{reply}");
+    // Disabling also shuts the server's worker down, so a stream's next read
+    // can fail (1011) before the access poll closes it; either way it closes,
+    // and a new upgrade is refused below.
     for mut peer in peers {
-        expect_close(&mut peer, &[CloseCode::Policy, CloseCode::Away]);
+        expect_close(
+            &mut peer,
+            &[CloseCode::Policy, CloseCode::Away, CloseCode::Error],
+        );
     }
     let err = open_stream(
         &host,
