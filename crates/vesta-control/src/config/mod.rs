@@ -1172,6 +1172,18 @@ impl HostConfiguration {
         };
         let mut protected = self.host_protected_paths().to_vec();
         protected.push(self.state.clone());
+        #[cfg(target_os = "linux")]
+        {
+            if self.game != self.base.join("game") {
+                return Err(vesta_game_runtime::process::RuntimeError::IsolationUnavailable);
+            }
+            let default_backups = BackupSettings::for_instance(&self.base);
+            let backups = self.backups.as_ref().unwrap_or(&default_backups);
+            if let BackupRepository::Local(path) = &backups.repository {
+                protected.push(path.clone());
+            }
+            protected.extend(backups.restore_root.iter().cloned());
+        }
         spec.with_isolation(vesta_game_runtime::isolation::ServerIsolation::new(
             settings.runtime_directories.clone(),
             protected,

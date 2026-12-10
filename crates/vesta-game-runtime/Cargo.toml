@@ -10,9 +10,7 @@ getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
-# Isolated development consumes the existing versioned crate from its separate
-# repository. Release packaging must replace this path with an approved published
-# version or immutable repository revision; no sandbox implementation is copied.
+# CI and nightly place the exact launcher-revision checkout at this path.
 vesta-sandbox = { version = "=0.1.0-alpha.31", path = "../../../launcher/crates/vesta-sandbox" }
 
 [target.'cfg(unix)'.dependencies]
@@ -23,6 +21,16 @@ windows-sys = { workspace = true, features = ["Win32_System_JobObjects", "Win32_
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+build-linux-sandbox-helper = []
+
+[[bin]]
+name = "vesta-sandbox-exec"
+path = "src/bin/vesta-sandbox-exec.rs"
+required-features = ["build-linux-sandbox-helper"]
+test = false
+bench = false
 
 # Inert integration fixture, not a supervisor or application entrypoint.
 [[bin]]

@@ -1365,17 +1365,25 @@ fn stopped_launch_replacement_requires_hold_and_updates_real_process_owner() {
 }
 
 #[test]
+#[ignore = "requires a disposable native lab and a verified sandbox helper"]
 fn isolated_stopped_replacement_retains_policy_and_rejects_another_runtime() {
-    if std::env::var_os("VESTA_RUN_NATIVE_SERVER_SANDBOX_TEST").is_none() {
-        eprintln!("native sandbox replacement test not requested");
-        return;
-    }
+    assert_eq!(
+        std::env::var("VESTA_RUN_NATIVE_SERVER_SANDBOX_TEST").as_deref(),
+        Ok("1")
+    );
     let fixture = Fixture::new();
     let unrestricted = fixture.launch();
-    let runtime = fixture.root.path().join("runtime");
-    fs::create_dir(&runtime).unwrap();
-    let program = runtime.join(if cfg!(windows) { "owned.exe" } else { "owned" });
-    fs::copy(unrestricted.literal_program(), &program).unwrap();
+    #[cfg(target_os = "linux")]
+    let program = PathBuf::from(std::env::var_os("VESTA_NATIVE_SERVER_SANDBOX_SUPERVISOR_FIXTURE")
+        .expect("root-owned copy of this supervisor test executable outside the game and test-driver directories"));
+    #[cfg(not(target_os = "linux"))]
+    let program = {
+        let runtime = fixture.root.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let program = runtime.join(format!("owned{}", std::env::consts::EXE_SUFFIX));
+        fs::copy(unrestricted.literal_program(), &program).unwrap();
+        program
+    };
     let launch = LaunchSpec::new(
         program.clone(),
         unrestricted.literal_args().to_vec(),
@@ -1385,7 +1393,7 @@ fn isolated_stopped_replacement_retains_policy_and_rejects_another_runtime() {
     .unwrap()
     .with_isolation(
         vesta_game_runtime::isolation::ServerIsolation::new(
-            vec![runtime],
+            vec![program.parent().unwrap().to_owned()],
             vec![fixture.state.path().into()],
         )
         .unwrap(),

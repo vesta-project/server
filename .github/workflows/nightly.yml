@@ -127,6 +127,21 @@ jobs:
           node-version: '22'
       - name: Install native Rust target
         run: rustup toolchain install 1.96.0 --profile minimal --target '${{ matrix.rust_target }}'
+      - name: Build pinned Linux sandbox helper for compatibility verification
+        if: matrix.target == 'linux-x86_64' && needs.prepare.outputs.server_release == 'true'
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          test "$(git -C ../launcher rev-parse HEAD)" = "$LAUNCHER_REVISION"
+          rustup run 1.96.0 cargo build --locked --release --target x86_64-unknown-linux-gnu \
+            -p vesta-game-runtime --features build-linux-sandbox-helper --bin vesta-sandbox-exec
+          helper="$PWD/target/x86_64-unknown-linux-gnu/release/vesta-sandbox-exec"
+          echo "VESTA_BUILD_SANDBOX_HELPER=$helper" >> "$GITHUB_ENV"
+          (
+            cd "$(dirname "$helper")"
+            printf 'launcher-revision %s\n' "$LAUNCHER_REVISION"
+            sha256sum vesta-sandbox-exec
+          ) > target/x86_64-unknown-linux-gnu/release/sandbox-helper-build.txt
       - name: Build the release executables
         env:
           CARGO_INCREMENTAL: '0'
@@ -159,6 +174,17 @@ jobs:
             server/target/${{ matrix.rust_target }}/release/vesta-supervisor${{ matrix.suffix }}
             server/target/${{ matrix.rust_target }}/release/vesta${{ matrix.suffix }}
             server/target/${{ matrix.rust_target }}/release/vesta-updater${{ matrix.suffix }}
+          if-no-files-found: error
+          retention-days: 2
+      # The currently published update clients require the old artifact list.
+      - name: Upload sandbox helper candidate outside the release package
+        if: matrix.target == 'linux-x86_64' && needs.prepare.outputs.server_release == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sandbox-helper-candidate-linux-x86_64
+          path: |
+            server/target/x86_64-unknown-linux-gnu/release/vesta-sandbox-exec
+            server/target/x86_64-unknown-linux-gnu/release/sandbox-helper-build.txt
           if-no-files-found: error
           retention-days: 2
 

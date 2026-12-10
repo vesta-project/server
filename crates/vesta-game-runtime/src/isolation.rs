@@ -11,6 +11,9 @@ use vesta_sandbox::{
     PathAccess, RunPlan, SandboxPolicy, SandboxPreset, SandboxedSpawn, WrapperNesting,
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 /// Local-administrator-selected runtime directories, never remote file grants.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ServerIsolation {
@@ -114,6 +117,38 @@ impl ServerIsolation {
         game: &Path,
     ) -> Result<PreparedCommand, RuntimeError> {
         let (program, policy) = self.policy(program, game)?;
+        #[cfg(target_os = "linux")]
+        let (tools, visible, protected) = {
+            let unavailable = |_| RuntimeError::IsolationUnavailable;
+            let system: Vec<_> = vesta_sandbox::headless_system_paths()
+                .into_iter()
+                .filter(|path| path.exists())
+                .collect();
+            let system = vesta_sandbox::canonicalize_allowlist(&system).map_err(unavailable)?;
+            let mut paths = self.protected.clone();
+            paths.extend(
+                ["/run/vesta-updater", "/var/lib/vesta-updater"]
+                    .into_iter()
+                    .map(PathBuf::from),
+            );
+            let protected = vesta_sandbox::canonicalize_allowlist(&paths).map_err(unavailable)?;
+            let mut visible = system.clone();
+            visible.extend(
+                policy
+                    .filesystem_allowlist
+                    .iter()
+                    .map(|access| access.path.clone()),
+            );
+            if protected
+                .iter()
+                .any(|path| visible.iter().any(|root| overlaps(path, root)))
+            {
+                return Err(RuntimeError::IsolationUnavailable);
+            }
+            let tools = linux::Tools::resolve(&visible, &protected)?;
+            linux::validate_roots(game, &self.runtime_directories, &system)?;
+            (tools, visible, protected)
+        };
         let run = RunPlan::new(&program, args.to_vec(), game, HashMap::new());
         let (spawn, _) = vesta_sandbox::prepare_headless(&run, &policy)
             .map_err(|_| RuntimeError::IsolationUnavailable)?;
@@ -132,6 +167,11 @@ impl ServerIsolation {
         let lifetime = IsolationLifetime {
             paths: cleanup_paths,
         };
+        #[cfg(target_os = "linux")]
+        {
+            tools.validate_spawn(&helper, &args)?;
+            linux::validate_temp(&lifetime.paths, &visible, &protected)?;
+        }
         // Both shared placements wrap this direct game invocation. The durable
         // Vesta supervisor itself is never inside the restricted child.
         match placement {
@@ -148,6 +188,8 @@ impl ServerIsolation {
         }
         let mut command = Command::new(helper);
         command.args(args).current_dir(cwd).env_clear().envs(env);
+        #[cfg(target_os = "linux")]
+        linux::close_ambient_descriptors(&mut command);
         #[cfg(windows)]
         for name in [
             "SystemRoot",

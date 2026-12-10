@@ -73,6 +73,37 @@ fn main() {
             fs::write(read_only, b"unexpected").is_err(),
             "runtime was writable"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let runtime = read_only.parent().unwrap().to_str().unwrap();
+            let runtime = runtime
+                .replace('\\', "\\134")
+                .replace(' ', "\\040")
+                .replace('\t', "\\011");
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+            assert!(
+                mounts.lines().any(|line| {
+                    let mut fields = line.split_ascii_whitespace().skip(4);
+                    fields.next() == Some(runtime.as_str())
+                        && fields
+                            .next()
+                            .is_some_and(|flags| flags.split(',').any(|flag| flag == "ro"))
+                }),
+                "fixture runtime is not mounted read-only"
+            );
+            let tmp = std::path::PathBuf::from(env::var_os("TMPDIR").unwrap());
+            fs::write(tmp.join("canary"), b"private temporary data").unwrap();
+            assert!(fs::read(&args[4]).is_err(), "sibling witness was readable");
+            assert!(std::os::unix::net::UnixStream::connect(&args[5]).is_err());
+            assert!(!std::path::Path::new(&format!("/proc/self/fd/{}", args[6])).exists());
+            for (namespace, host_identity) in ["pid", "ipc"].into_iter().zip(&args[7..]) {
+                let identity = fs::read_link(format!("/proc/self/ns/{namespace}")).unwrap();
+                assert_ne!(identity.as_os_str(), host_identity.as_str());
+            }
+            assert!(std::path::Path::new(&args[3]).is_file());
+            let result = process::Command::new(&args[3]).arg("hold-pipes").output();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
         fs::write("isolation-verified", b"checked").unwrap();
         println!("isolation-verified");
         io::stdout().flush().unwrap();

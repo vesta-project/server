@@ -298,7 +298,12 @@ pub(crate) fn identity(
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        serde_json::to_vec(&("shared-headless-v1", values)).expect("string-only isolation identity")
+        let policy = if cfg!(target_os = "linux") {
+            "linux-headless-phase1"
+        } else {
+            "shared-headless-v1"
+        };
+        serde_json::to_vec(&(policy, values)).expect("string-only isolation identity")
     });
     if let Some(tag) = &isolation {
         parts.push(tag);
