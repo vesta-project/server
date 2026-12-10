@@ -12,7 +12,7 @@ All new mutations require `Idempotency-Key` (UUID); persist actor+method+route+b
 
 | Method/path | Request -> response; authority |
 |---|---|
-| GET `/v1/host/discovery` | Anonymous `{hostId,fingerprint,protocol:"host-v1",name}`; add `claimState:"unclaimed"|"claimed"` only to directly connected LAN/loopback peers. Do not trust forwarded headers. Outside LAN omit name and claimState. No registry. |
+| GET `/v1/host/discovery` | Anonymous `{hostId,fingerprint,protocol:"host-v1",name}`; add `claimState:"unclaimed"|"claimed"` only to directly connected LAN/loopback peers. Do not trust forwarded headers. Outside LAN omit name and claimState. No registry. A reverse proxy on the LAN or loopback is itself the direct peer, so every client it forwards counts as LAN; put a proxy in front only if that is acceptable, or block `/v1/host/discovery` at the proxy. |
 | POST `/v1/host/pake/start`, `/pake/finish` | Under the same `/v1/host` prefix; see identity. Claim starts are possible while unclaimed even outside LAN, but no separate public claim-state response. |
 | POST `/v1/host/accounts/challenge`, `/accounts/complete`, `/claim` | PAKE-bound account proof and atomic claim, identity.md. Without a Pake header the account routes accept only `purpose:"signin"`, bound to the connection's certificate fingerprint. |
 | POST `/v1/host/sign-in` | No code: signin account proof + device key -> `{state:"enrolled",hostId,fingerprint,accountId,deviceId,deviceName,session,expiresAt,authGeneration}` when the account already holds a role; 403 `account_has_no_access` / `device_approval_required`. identity.md "Account sign-in on a new device". |
