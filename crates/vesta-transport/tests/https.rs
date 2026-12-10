@@ -277,9 +277,11 @@ fn tls_reload_retains_identity_when_replacement_is_invalid() {
     let temp = TempDir::new().unwrap();
     let (transport, address) = start_host(temp.path());
     let before = transport.tls_fingerprint().unwrap();
+    // A half-installed pair: the rotated certificate with the old key.
+    // (ROTATED_KEY belongs to ROTATED_CERT, so that pair would be valid.)
     std::fs::write(temp.path().join("cert.pem"), ROTATED_CERT).unwrap();
-    std::fs::write(temp.path().join("key.pem"), ROTATED_KEY).unwrap();
-    assert!(transport.reload_tls().is_err() || transport.last_tls_reload_error().is_some());
+    assert!(transport.reload_tls().is_err());
+    assert!(transport.last_tls_reload_error().is_some());
     assert_eq!(transport.tls_fingerprint().unwrap(), before);
     let reply = request(address, "GET", "/v1/host/discovery", b"");
     assert_eq!(reply.status, 200);
