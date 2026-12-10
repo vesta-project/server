@@ -616,6 +616,15 @@ fn failure(status: StatusCode, code: &str) -> Reply {
     *reply.status_mut() = status;
     reply
 }
+/// Refuse further requests on this connection when the body was not fully read.
+fn failure_close(status: StatusCode, code: &str) -> Reply {
+    let mut reply = failure(status, code);
+    reply.headers_mut().insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("close"),
+    );
+    reply
+}
 fn output<T: Serialize>(result: vesta_control::machine::sessions::Result<T>) -> Reply {
     match result {
         Ok(value) => routes::json(serde_json::to_value(value).expect("wire response")),
@@ -934,7 +943,8 @@ impl Application {
         };
         let reserve = match hyper::body::Body::size_hint(request.body()).exact() {
             Some(size) if size > u64::from(maximum) => {
-                return failure(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+                // Unread body bytes must not be interpreted as a pipelined request.
+                return failure_close(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
             }
             Some(size) => size as u32,
             None => maximum,
@@ -960,7 +970,7 @@ impl Application {
             };
             if let Ok(data) = frame.into_data() {
                 if data.len() > reserve as usize - bytes.len() {
-                    return failure(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+                    return failure_close(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
                 }
                 bytes.extend_from_slice(&data);
             } else {
