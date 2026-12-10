@@ -1442,7 +1442,10 @@ impl Application {
                     Err(e) => failure(StatusCode::UNAUTHORIZED, e.0),
                 };
             }
-            Handler::Cards => return self.router.cards(device),
+            Handler::Cards => {
+                self.router.refresh_server_states();
+                return self.router.cards(device);
+            }
             Handler::ServerSummary => return self.router.server_summary(device, path),
             Handler::ServerList => {
                 self.router.refresh_server_states();
