@@ -1958,6 +1958,7 @@ impl Application {
                 }
                 _ => {}
             }
+            return self.router.storage.server_details(id);
         }
         let reply = crate::manage::settings_v1::dispatch(
             &host,
