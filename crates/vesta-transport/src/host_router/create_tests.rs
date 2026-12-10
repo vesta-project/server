@@ -6888,3 +6888,18 @@ fn v1_java_download_is_refused_without_the_permission() {
 
 #[path = "host_v1_tests.rs"]
 mod host_v1;
+
+#[path = "audit_ports.rs"]
+mod audit_ports;
+#[path = "capability_ports.rs"]
+mod capability_ports;
+#[path = "ticket_ports.rs"]
+mod ticket_ports;
+#[path = "websocket_ports.rs"]
+mod websocket_ports;
+
+#[path = "pack_apply_ports.rs"]
+mod pack_apply_ports;
+
+#[path = "files_ports.rs"]
+mod files_ports;
