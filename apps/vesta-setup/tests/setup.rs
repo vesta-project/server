@@ -299,6 +299,15 @@ fn real_agent() -> Vec<u8> {
         .get_or_init(|| {
             let setup = PathBuf::from(env!("CARGO_BIN_EXE_vesta-setup"));
             let profile_dir = setup.parent().unwrap().to_owned();
+            // CI test shards run this harness directly, without cargo or the
+            // launcher checkout a build needs; they carry the agent the same
+            // build produced. Under cargo, always rebuild so it is current.
+            let prebuilt = profile_dir.join(format!("vesta-agent{}", std::env::consts::EXE_SUFFIX));
+            if std::env::var_os("CARGO").is_none()
+                && let Ok(bytes) = fs::read(&prebuilt)
+            {
+                return bytes;
+            }
             let target_dir = profile_dir.parent().unwrap().to_owned();
             let mut build =
                 Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
