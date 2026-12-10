@@ -116,7 +116,19 @@ pub fn wait_owned_child(
     child: &mut std::process::Child,
     observer: &ShutdownObserver,
 ) -> std::process::ExitStatus {
+    wait_owned_child_with_local_stop(child, observer, || false)
+}
+
+/// Like [`wait_owned_child`], and additionally forwards one interrupt to the owned
+/// child the first time `local_stop` reports true (an explicit OS-local stop
+/// request that is not a process signal). The caller arms its own deadline.
+pub fn wait_owned_child_with_local_stop(
+    child: &mut std::process::Child,
+    observer: &ShutdownObserver,
+    mut local_stop: impl FnMut() -> bool,
+) -> std::process::ExitStatus {
     let mut forwarded = None;
+    let mut local_forwarded = false;
     let mut reported = false;
     loop {
         match child.try_wait() {
@@ -134,6 +146,13 @@ pub fn wait_owned_child(
             && notify_owned_child(child, request.reason)
         {
             forwarded = Some(request.reason);
+        }
+        if !local_forwarded
+            && forwarded.is_none()
+            && local_stop()
+            && notify_owned_child(child, ShutdownReason::Interrupt)
+        {
+            local_forwarded = true;
         }
         std::thread::sleep(Duration::from_millis(10));
     }

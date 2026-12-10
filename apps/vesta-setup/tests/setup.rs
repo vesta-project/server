@@ -346,6 +346,46 @@ fn uninstall_rejects_confirmation_bypasses_and_ambiguous_selection_without_side_
         assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
     }
 }
+/// The real `vesta-agent` the installed host launches as `vesta-agent host`. Cargo
+/// only provides binaries of this package, so build the sibling once (a no-op when
+/// current) into the same target directory and profile as this test run.
+fn real_agent() -> Vec<u8> {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
+            let setup = PathBuf::from(env!("CARGO_BIN_EXE_vesta-setup"));
+            let profile_dir = setup.parent().unwrap().to_owned();
+            let target_dir = profile_dir.parent().unwrap().to_owned();
+            let mut build =
+                Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+            build
+                .args([
+                    "build",
+                    "-p",
+                    "vesta-agent",
+                    "--bin",
+                    "vesta-agent",
+                    "--locked",
+                ])
+                .arg("--target-dir")
+                .arg(&target_dir);
+            if profile_dir
+                .file_name()
+                .is_some_and(|name| name == "release")
+            {
+                build.arg("--release");
+            }
+            let output = build.output().expect("cargo build of the real vesta-agent");
+            assert!(
+                output.status.success(),
+                "building vesta-agent failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            fs::read(profile_dir.join(format!("vesta-agent{}", std::env::consts::EXE_SUFFIX)))
+                .expect("built vesta-agent")
+        })
+        .clone()
+}
 impl Bundle {
     fn new(real_setup: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
@@ -359,6 +399,8 @@ impl Bundle {
             let name = format!("{stem}{suffix}");
             let bytes = if i == 0 && real_setup {
                 fs::read(env!("CARGO_BIN_EXE_vesta-setup")).unwrap()
+            } else if i == 1 && real_setup {
+                real_agent()
             } else {
                 format!("fixture component {stem}").into_bytes()
             };
@@ -860,11 +902,29 @@ impl Drop for RunningHost {
         {
             std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(150));
+        host_lock_released(&self.root);
+    }
+}
+/// The installed host holds `private/host.lock` for its whole life (setup process
+/// and Host child). Wait until that exact process tree has exited.
+fn host_lock_released(root: &std::path::Path) {
+    use fs2::FileExt;
+    let lock = root.join("private/host.lock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while lock.exists() && Instant::now() < deadline {
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .is_ok_and(|file| file.try_lock_exclusive().is_ok())
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 #[test]
-fn real_pending_host_verifies_tls_resumes_identity_and_rejects_wrong_identity() {
+fn real_host_verifies_tls_resumes_identity_and_rejects_wrong_identity() {
     let mut bundle = Bundle::new(true);
     let now = i64::try_from(
         std::time::SystemTime::now()
@@ -918,15 +978,96 @@ fn real_pending_host_verifies_tls_resumes_identity_and_rejects_wrong_identity() 
     assert!(!a.root.join("game").exists());
     let descriptor: serde_json::Value =
         serde_json::from_slice(&fs::read(a.root.join("private/handoff.json")).unwrap()).unwrap();
-    assert_eq!(descriptor["status"], "awaiting_app_onboarding");
+    assert_eq!(descriptor["status"], "awaiting_host_claim");
     assert_eq!(descriptor["tls_sha256"], receipt.tls_sha256);
+    assert_eq!(
+        descriptor["endpoint"],
+        format!("https://127.0.0.1:{}", a.port)
+    );
+    assert!(
+        descriptor["app_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("vesta://host?endpoint=")
+    );
     assert!(descriptor.get("pairing_code").is_none());
+    // A pinned identity that is not this installation's certificate is never ready.
     let mut impostor = receipt.clone();
-    impostor.installation_id = "a".repeat(32);
-    assert!(!host::ready(&impostor));
-    impostor = receipt.clone();
     impostor.tls_sha256 = "00".repeat(32);
     assert!(!host::ready(&impostor));
+
+    // First run published an absent-only machine Host configuration, loopback-only
+    // and relative to the installation root. The real Host loaded it (ready above).
+    let host_toml = a.root.join("host.toml");
+    let generated = fs::read_to_string(&host_toml).unwrap();
+    assert!(generated.contains("local-only = true"), "{generated}");
+    assert!(
+        generated.contains(&format!("port = {}", a.port)),
+        "{generated}"
+    );
+    assert!(generated.contains("state = 'private/host-state'"));
+    assert!(a.root.join("private/host-state").is_dir());
+    // An operator edit survives restarts; setup never regenerates this file.
+    let edited = format!("{generated}# operator edit\n");
+    fs::write(&host_toml, &edited).unwrap();
+
+    // The endpoint is the Host: unclaimed discovery on the pinned identity, and the
+    // claim code from the Host's own local channel opens a PAKE claim exchange bound
+    // to this TLS connection. Account proof and claim need a Minecraft profile.
+    let mut wire = host_wire::HostWire::connect(&receipt).unwrap();
+    let (status, discovery) = wire
+        .request("GET", "/v1/host/discovery", &serde_json::Value::Null, None)
+        .unwrap();
+    assert_eq!(status, 200, "{discovery}");
+    assert_eq!(discovery["protocol"], "host-v1");
+    assert_eq!(discovery["fingerprint"], receipt.tls_sha256);
+    assert_eq!(discovery["claimState"], "unclaimed");
+    let host_id = discovery["hostId"].as_str().unwrap().to_owned();
+    for legacy in [
+        "/api/v3/setup",
+        "/api/v3/status",
+        "/api/v3/setup/claim",
+        "/api/v3/setup/plan",
+    ] {
+        let (status, _) = wire
+            .request("GET", legacy, &serde_json::Value::Null, None)
+            .unwrap();
+        // Unknown paths are refused (the Host may ask for authorization first);
+        // none is a public pending-setup readiness answer any more.
+        assert!(
+            matches!(status, 401 | 404),
+            "{legacy} is not a Host route: {status}"
+        );
+    }
+    let output = Command::new(a.root.join("bin").join(&bundle.manifest.files[0].name))
+        .args(["setup-code", "--root"])
+        .arg(&a.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "setup-code failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let issued: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let code = issued["code"].as_str().unwrap();
+    let device = Ed25519KeyPair::from_seed_unchecked(&[71; 32]).unwrap();
+    let public: [u8; 32] = device.public_key().as_ref().try_into().unwrap();
+    // Claim steps share one dedicated connection (see protocol/host-v1 guide).
+    let mut claim = host_wire::HostWire::connect(&receipt).unwrap();
+    let (token, exchange) =
+        host_wire::pake_claim_exchange(&mut claim, &receipt, &host_id, code, public);
+    let (status, challenge) = claim
+        .request(
+            "POST",
+            "/v1/host/accounts/challenge",
+            &serde_json::json!({"accountId":"11111111-2222-4333-8444-555555555555","name":"OwnedFixture","deviceKey":host_wire::device_key_text(&public),"purpose":"claim","binding":exchange}),
+            Some(&format!("Pake {token}")),
+        )
+        .unwrap();
+    assert_eq!(status, 200, "{challenge}");
+    assert!(challenge["serverHash"].is_string());
+    drop((wire, claim));
     let mut newer = Bundle::new(false);
     newer.manifest.version = "0.2.0".into();
     newer.sign();
@@ -961,6 +1102,7 @@ fn real_pending_host_verifies_tls_resumes_identity_and_rejects_wrong_identity() 
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!host::ready(&receipt));
+    host_lock_released(&a.root);
     // OS-local configuration is picked up by the actual installed host on its
     // next startup, without requiring a manifest/artifact download or mutation.
     updates
@@ -984,6 +1126,23 @@ fn real_pending_host_verifies_tls_resumes_identity_and_rejects_wrong_identity() 
         host::ready(&receipt),
         "manual host restart must consume its previous stop request"
     );
+    assert_eq!(
+        fs::read_to_string(&host_toml).unwrap(),
+        edited,
+        "restart never regenerates an operator-edited host.toml"
+    );
+    // Same installation, same pinned certificate, same Host identity across restart.
+    let (status, again) = host_wire::host_json(
+        &receipt,
+        "GET",
+        "/v1/host/discovery",
+        &serde_json::Value::Null,
+        None,
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(again["hostId"], host_id);
+    assert_eq!(again["fingerprint"], receipt.tls_sha256);
     let deadline = Instant::now() + Duration::from_secs(5);
     while updates
         .last_startup_check()
@@ -1364,5 +1523,7 @@ fn paths_use_native_separators_without_reinterpreting_unix_names() {
         .is_err()
     );
 }
+#[path = "support/host_wire.rs"]
+mod host_wire;
 #[path = "support/native_activation.rs"]
 mod native_activation;

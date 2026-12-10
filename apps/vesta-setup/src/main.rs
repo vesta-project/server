@@ -110,7 +110,9 @@ fn run() -> Result<(), String> {
             values.get("--adoption-argfile").cloned(),
             flags.contains("--copied-export"),
         )?;
-        println!("Local server configuration saved. Restart the pending host to use it.");
+        println!(
+            "Local server configuration saved, but the Host now selects Java and creates servers itself; this setting is not used."
+        );
         return Ok(());
     }
     if command == Some("uninstall") {
@@ -137,22 +139,16 @@ fn run() -> Result<(), String> {
         }
         let root = PathBuf::from(&values["--root"]);
         return match command {
-            Some("setup-code") => {
-                let code = host::setup_code(&root)?;
-                // Explicit local credential output, never a public descriptor or log.
-                println!(
-                    "{}",
-                    serde_json::json!({"code":code.secret.expose(),"expires_at_ms":code.expires_at_ms,"scope":"first_server"})
-                );
-                Ok(())
-            }
+            // The running Host prints its own claim code through its protected local
+            // channel; never a public descriptor or log.
+            Some("setup-code") => host::setup_code(&root),
             Some("stop") => host::stop(&root),
             Some("activate") => host::activate(&root),
             Some("status") => {
                 let receipt = engine::read_receipt(&root)?;
                 println!(
                     "{}",
-                    serde_json::json!({"phase":receipt.phase,"installation_id":receipt.installation_id,"pending_host_ready":host::ready(&receipt),"external_access":receipt.external_status})
+                    serde_json::json!({"phase":receipt.phase,"installation_id":receipt.installation_id,"host_ready":host::ready(&receipt),"pending_host_ready":host::ready(&receipt),"external_access":receipt.external_status})
                 );
                 Ok(())
             }
