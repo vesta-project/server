@@ -650,6 +650,8 @@ impl HostUpdateController {
 
 /// Feed one SSE response: the initial status, then events and keep-alives
 /// until `lifetime` ends, the events close or the response is dropped.
+// Retain the retired stream's backpressure regression fixture without exposing a route.
+#[cfg(test)]
 async fn pump(
     initial: Bytes,
     mut rx: broadcast::Receiver<HostUpdateEvent>,
@@ -676,7 +678,10 @@ async fn pump(
             () = &mut deadline => break,
             () = tx.closed() => break,
             msg = rx.recv() => match msg {
-                Ok(event) => Some(event.sse_frame()),
+                Ok(event) => {
+                    let (name, data) = event.wire();
+                    Some(Bytes::from(format!("event: {name}\ndata: {data}\n\n")))
+                },
                 Err(broadcast::error::RecvError::Lagged(_)) => None,
                 Err(broadcast::error::RecvError::Closed) => break,
             },
