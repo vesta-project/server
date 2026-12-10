@@ -5,7 +5,7 @@ managed servers use `/v1/servers`, and first-run setup uses `/v1/setup`. Discove
 at `GET /v1/host/discovery` returns `contractId: "vesta-api-v1"` alongside the
 Host identity. Use advertised capabilities for features that are still rolling
 out. When a route is retired, document its replacement and serve `410 Gone`
-with problem code `legacy_endpoint_removed` during the transition.
+with problem code `legacy_endpoint_removed`.
 
 - Success responses are bare camelCase JSON. Lists have `items` and an opaque
   `next` cursor, null on the final page.
@@ -64,9 +64,10 @@ Content inventory, pack drafts, history and backup rows have their own reads.
 ## Server settings, power and operations
 
 The Host advertises `server-settings-v1`, `server-power-v1` and
-`server-operations-v1` in `GET /v1/host`. The old `manage/enabled`,
-`manage/startup`, `manage/default-access`, `manage/lifecycle/*` and
-`manage/operations` routes stay until older launchers are retired.
+`server-operations-v1` in `GET /v1/host`. The old `manage/lifecycle/*`
+and `manage/operations` routes answer `410 legacy_endpoint_removed`. The
+Host still answers the old `manage/enabled`, `manage/startup` and
+`manage/default-access` routes.
 Native errors are problem details. A refusal may carry a `reason`
 extension (for example `actor_mismatch`) and update refusals keep their
 `targetVersion` and `blockers`. A missing or inaccessible server is
@@ -167,8 +168,8 @@ automation jobs keep their own routes for now.
 ## Server files, trash and uploads
 
 The Host advertises `server-files-v1` in `GET /v1/host`. The old
-`manage/files*`, `manage/trash*` and `manage/files/uploads*` routes stay
-until older launchers are retired. File append streaming uses `GET
+`manage/files*`, `manage/trash*` and `manage/files/uploads*` routes
+answer `410 legacy_endpoint_removed`. File append streaming uses `GET
 files/follow?path=&cursor=` (see Per-server streams).
 
 A file is named by one `path` query parameter, a root-relative path with
@@ -310,7 +311,7 @@ shape above does not change.
 
 The Host advertises `server-backups-v1` in `GET /v1/host`. The old
 `manage/backups*`, `manage/backups/jobs/*` and `manage/restore*` routes
-stay until older launchers are retired. Capabilities are those of the old
+answer `410 legacy_endpoint_removed`. Capabilities are those of the old
 routes (`backups.view`, `backups.run`, `backups.restore`,
 `backups.configure`, `recovery.export`). Reads run in the read
 pool. Every change is refused with `409 host_update_preparing` while an
@@ -436,8 +437,8 @@ Changes need `If-Match` with the active world's `revision` and an
 The Host advertises `server-software-v1` in `GET /v1/host`. The old
 `manage/software*` routes (`plan`, `apply`, `rollback/plan`, `rollback`,
 `custom-jar/plan`, `custom-jar/apply`, `restore-managed/plan`, `versions`,
-`releases`, `jobs`) and their confirmation tokens stay until older launchers
-are retired. Software belongs to the Host owner: every route needs the owner
+`releases`, `jobs`) and their confirmation tokens answer `410 legacy_endpoint_removed`.
+Software belongs to the Host owner: every route needs the owner
 role and `content.install` (`403 management_forbidden` otherwise). Plans and
 applies are refused with `409 host_update_preparing` while an update
 prepares. A server whose launch Vesta does not manage answers `GET software`
@@ -550,7 +551,7 @@ and `custom-jar/apply` are now audited too (`software.apply`,
 
 The Host advertises `server-pack-v1` in `GET /v1/host`. The routes live
 under `/v1/servers/{id}/pack`. The old `manage/pack*` routes and their
-confirmation tokens stay until older launchers are retired. Anonymous
+confirmation tokens answer `410 legacy_endpoint_removed`. Anonymous
 Minecraft resource packs keep `/v1/servers/{id}/resource-packs/*`.
 
 Capabilities are the old ones. The summary needs `status.view`, and its
@@ -788,8 +789,8 @@ The Host advertises `server-resource-packs-v1` in `GET /v1/host`. The
 hosted resource pack is the pack Minecraft itself offers players when they
 join, named in `server.properties`. The routes live under
 `/v1/servers/{id}/resource-packs` and need a session. The old
-`manage/resource-packs*` routes and their confirmation token stay until
-older launchers are retired.
+`manage/resource-packs*` routes and their confirmation token
+answer `410 legacy_endpoint_removed`.
 
 The anonymous player download is unchanged:
 `GET`/`HEAD /v1/servers/{id}/resource-packs/{sha256}.zip`, with no
@@ -1038,7 +1039,8 @@ still recorded as `sftp.key.revoke`, and so is the old route's.
 | `audit` | `GET audit` |
 | `storage` | `GET storage` |
 
-The old routes keep working.
+The old routes answer `410 legacy_endpoint_removed`, except the old
+`storage` route, which the Host still answers.
 
 ## Players, moderation, console and metrics
 
@@ -1201,7 +1203,9 @@ reply carries the new `revision`.
 | `devices`, `users/{id}/devices` | `devices`, `members/{id}/devices` |
 | `access-sources` | `GET`/`PATCH access-sources` with `If-Match` (revision) |
 
-The old routes keep working.
+The old routes answer `410 legacy_endpoint_removed`, except the old
+`users`, `roles`, `invitations` and `devices` routes, which the Host still
+answers.
 
 ### Per-server streams
 
@@ -1376,7 +1380,7 @@ errorCode, startedAtMs, finishedAtMs}`. A suspended run is
 | `GET notifications/delivery` | `GET notifications/settings` |
 | `POST notifications/acknowledge {ids}` | retired on the Host (`410 legacy_endpoint_removed`); mark-read covers the inbox |
 
-The old routes keep working.
+The old routes answer `410 legacy_endpoint_removed`.
 
 ## Removed servers
 
@@ -1628,7 +1632,7 @@ For whoever may create servers (`host.servers.create`).
 ## Host people and roles
 
 The Host advertises `host-people-v1`. Same permissions as the old
-`/v1/host/manage/*` routes, which stay until older launchers are retired:
+`/v1/host/manage/*` routes, which now answer `410 legacy_endpoint_removed`:
 the handler checks Host access (`host.view`, `host.access.manage`,
 `host.presets.manage`), and a refusal is `403 management_forbidden`. A
 query is `400 invalid_request`.
