@@ -1912,22 +1912,28 @@ impl Application {
         }
         // Changing server-port in the server's settings: the port must be free on this
         // machine (no other server holds it, nothing is listening), and the registry,
-        // which allocates ports for new servers, follows the change.
+        // which allocates ports for new servers, follows the committed properties.
         let properties_patch = *method == Method::PATCH && suffix == "properties";
-        let new_port = properties_patch
-            .then(|| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-            .flatten()
-            .and_then(|body| {
-                let value = &body["values"]["server-port"];
-                value
-                    .as_u64()
-                    .or_else(|| value.as_str()?.trim().parse().ok())
-            })
-            .and_then(|port| u16::try_from(port).ok())
-            .filter(|port| *port > 0);
-        let new_port = match new_port {
-            Some(port) => match state.server(id) {
-                Ok(Some(entry)) if entry.game_port == port => None,
+        let host = match worker.authorize(subject) {
+            Ok(host) => host,
+            Err(error) => return crate::manage::management_error(error),
+        };
+        // Java inventory and SFTP restarts run on the host transport runtime.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            host.sftp().set_owner_runtime(runtime);
+        }
+        // Port preflight runs only after If-Match and config.edit admission.
+        let requested_port = if properties_patch {
+            match crate::manage::settings_v1::admit_properties_port(&host, h("if-match"), bytes) {
+                Ok(port) => port,
+                Err(reply) => return reply,
+            }
+        } else {
+            None
+        };
+        if let Some(port) = requested_port {
+            match state.server(id) {
+                Ok(Some(entry)) if entry.game_port == port => {}
                 Ok(Some(_)) => {
                     if state.game_port_taken(id, port).unwrap_or(true) {
                         return port_conflict("game_port_in_use");
@@ -1938,22 +1944,13 @@ impl Application {
                         &std::collections::BTreeSet::new(),
                     );
                     match probe.state {
-                        "free" => Some(port),
+                        "free" => {}
                         "occupied" => return port_conflict("game_port_in_use"),
                         _ => return port_conflict("port_state_unknown"),
                     }
                 }
-                _ => None,
-            },
-            None => None,
-        };
-        let host = match worker.authorize(subject) {
-            Ok(host) => host,
-            Err(error) => return crate::manage::management_error(error),
-        };
-        // Java inventory and SFTP restarts run on the host transport runtime.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            host.sftp().set_owner_runtime(runtime);
+                _ => {}
+            }
         }
         let reply = crate::manage::settings_v1::dispatch(
             &host,
@@ -1968,13 +1965,32 @@ impl Application {
                 body: bytes,
             },
         );
-        if let Some(port) = new_port
+        // Sync the registry from the committed document, never from a replayed body.
+        let requested_port_in_body = properties_patch
+            && serde_json::from_slice::<serde_json::Value>(bytes)
+                .ok()
+                .is_some_and(|body| !body["values"]["server-port"].is_null());
+        if requested_port_in_body
             && reply.status() == StatusCode::OK
+            && let Some(port) = committed_properties_port(&reply)
         {
             let _ = state.observe_game_port(id, port);
         }
         reply
     }
+}
+
+/// `server-port` from a successful properties document body.
+fn committed_properties_port(reply: &Reply) -> Option<u16> {
+    let crate::ReplyBody::Bytes(bytes) = reply.body() else {
+        return None;
+    };
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let port = &value["values"]["server-port"];
+    port.as_u64()
+        .or_else(|| port.as_str()?.trim().parse().ok())
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port > 0)
 }
 fn lan(ip: std::net::IpAddr) -> bool {
     // A dual-stack listener reports IPv4 peers as IPv4-mapped IPv6 addresses.

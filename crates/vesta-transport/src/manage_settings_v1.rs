@@ -779,6 +779,79 @@ impl Call<'_> {
             .map_err(file_problem)?;
         Ok(json!({"values": read["values"], "revision": read["sha256"]}))
     }
+}
+
+/// Enough properties PATCH admission for Host port preflight: body shape,
+/// `If-Match`, and `config.edit`. Returns the requested `server-port` only
+/// when the validator still matches the on-disk revision (a fresh write).
+/// Replays and stale validators skip preflight and leave that to `dispatch`.
+pub(crate) fn admit_properties_port(
+    host: &NetworkHost,
+    if_match: Option<&str>,
+    body: &[u8],
+) -> Result<Option<u16>, Reply> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Patch {
+        values: BTreeMap<String, Value>,
+    }
+    let Some(patch) = decode::<Patch>(body) else {
+        return Err(invalid());
+    };
+    if patch.values.is_empty() || patch.values.len() > 32 {
+        return Err(invalid());
+    }
+    let subject = match host.management().authenticate(TRUSTED) {
+        Ok(subject) => subject,
+        Err(e) => return Err(management_error(e)),
+    };
+    let method = Method::PATCH;
+    let server = Uuid::parse_str(host.management().server_id()).unwrap_or(Uuid::nil());
+    let request = Request {
+        server,
+        method: &method,
+        path: "properties",
+        query: None,
+        idempotency_key: None,
+        if_match,
+        if_none_match: None,
+        body,
+    };
+    let call = Call {
+        host,
+        subject: &subject,
+        request: &request,
+    };
+    let revision = call.if_match()?;
+    if !super::files::hash(&revision) {
+        return match call.properties_value() {
+            Ok(value) => Err(stale(value["revision"].as_str().map(str::to_owned))),
+            Err(reply) => Err(reply),
+        };
+    }
+    call.authorize(Capability::ConfigEdit)?;
+    let Some(port) = patch
+        .values
+        .get("server-port")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str()?.trim().parse().ok())
+        })
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port > 0)
+    else {
+        return Ok(None);
+    };
+    let current = call.properties_value()?;
+    if current["revision"].as_str() != Some(revision.as_str()) {
+        // Stale or replayed validator: do not probe; `dispatch` decides.
+        return Ok(None);
+    }
+    Ok(Some(port))
+}
+
+impl Call<'_> {
     /// `GET properties`: the typed values Vesta shows (secrets and unknown
     /// keys are not sent) and the file's SHA-256 as `revision`.
     fn properties(&self) -> Reply {

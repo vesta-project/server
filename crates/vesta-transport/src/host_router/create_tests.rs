@@ -5334,6 +5334,179 @@ fn v1_settings_documents_take_their_revisions() {
     }
 }
 
+/// Replaying a successful properties port change must not push the Host
+/// registry back to the older port once a later write has committed.
+#[test]
+fn v1_properties_port_replay_keeps_registry_at_committed_port() {
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let port_a = free_port();
+    let port_b = free_port();
+    let job = host.create_plan(new_body("PortReplay", Some(port_a), Some(1024)));
+    let (status, accepted) = host.create_apply(&job, "port-replay-create-key", json!({}));
+    assert_eq!(status, 202, "{accepted}");
+    let id = accepted["operationId"].as_str().unwrap().to_owned();
+    let ready = host.create_wait(&id, Duration::from_secs(60), |j| {
+        !matches!(j["state"].as_str(), Some("applying" | "starting"))
+    });
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let server = accepted["serverId"].as_str().unwrap().to_owned();
+    let server_id: Uuid = server.parse().unwrap();
+    host.router.import_worker(server_id).expect("worker");
+    assert_eq!(
+        host.state.server(server_id).unwrap().unwrap().game_port,
+        port_a
+    );
+
+    let properties = format!("/v1/servers/{server}/properties");
+    let send = |auth: &str, method: &str, path: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, headers_out) = wire.raw(
+                method,
+                path,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return (status, value, headers_out);
+        }
+    };
+    let matching = |revision: &str| format!("If-Match: \"{revision}\"\r\n");
+
+    let (status, doc, _) = send(&host.owner, "GET", &properties, "", b"");
+    assert_eq!(status, 200, "{doc}");
+    let rev0 = doc["revision"].as_str().unwrap().to_owned();
+    let change_a = json!({"values": {"server-port": port_a}});
+    let body_a = serde_json::to_vec(&change_a).unwrap();
+    // First intent: keep port A (same as create). Establishes the receipt.
+    let (status, saved_a, _) = send(&host.owner, "PATCH", &properties, &matching(&rev0), &body_a);
+    assert_eq!(status, 200, "{saved_a}");
+    let rev_a = saved_a["revision"].as_str().unwrap().to_owned();
+
+    let change_b = json!({"values": {"server-port": port_b}});
+    let (status, saved_b, _) = send(
+        &host.owner,
+        "PATCH",
+        &properties,
+        &matching(&rev_a),
+        &serde_json::to_vec(&change_b).unwrap(),
+    );
+    assert_eq!(status, 200, "{saved_b}");
+    assert_eq!(saved_b["values"]["server-port"], port_b);
+    assert_eq!(
+        host.state.server(server_id).unwrap().unwrap().game_port,
+        port_b
+    );
+
+    // Replay the first intent while both ports are free: file and registry stay at B.
+    let (status, again, _) = send(&host.owner, "PATCH", &properties, &matching(&rev0), &body_a);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["values"]["server-port"], port_b);
+    assert_eq!(
+        host.state.server(server_id).unwrap().unwrap().game_port,
+        port_b,
+        "replay must not roll the registry back to the older request port"
+    );
+    let on_disk = std::fs::read_to_string(
+        host.temp
+            .path()
+            .join("servers")
+            .join(&server)
+            .join("game/server.properties"),
+    )
+    .unwrap();
+    assert!(
+        on_disk.contains(&format!("server-port={port_b}")),
+        "{on_disk}"
+    );
+}
+
+/// Viewer and Pack User must be refused before Host port occupancy is probed.
+#[test]
+fn v1_properties_port_preflight_waits_for_config_edit() {
+    use vesta_control::machine::owners::{Actor, ServerRole as HostServerRole};
+    let host = create_host(Arc::new(FakeInstaller::default()));
+    let server = refusal_server(&host, "PortGuard", HostServerRole::Viewer);
+    let server_id: Uuid = server.parse().unwrap();
+    let hold = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let occupied = hold.local_addr().unwrap().port();
+    let properties = format!("/v1/servers/{server}/properties");
+    let send = |auth: &str, headers: &str, body: &[u8]| {
+        let until = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let mut wire = host.wire();
+            let (status, bytes, _) = wire.raw(
+                "PATCH",
+                &properties,
+                &format!("Authorization: {auth}\r\n{headers}"),
+                body,
+            );
+            if status == 429 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            return (status, value);
+        }
+    };
+    let (status, doc) = host.call("GET", &properties, Value::Null, &host.owner);
+    assert_eq!(status, 200, "{doc}");
+    let headers = format!("If-Match: \"{}\"\r\n", doc["revision"].as_str().unwrap());
+    let body = serde_json::to_vec(&json!({"values": {"server-port": occupied}})).unwrap();
+    let before = host.state.server(server_id).unwrap().unwrap().game_port;
+
+    let (status, problem) = send(&host.stranger, &headers, &body);
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (403, Some("management_forbidden")),
+        "{problem}"
+    );
+
+    let revision_host = host.state.snapshot().unwrap().revision;
+    let account = host
+        .state
+        .device(host.devices.1)
+        .unwrap()
+        .unwrap()
+        .account_id;
+    host.state
+        .set_server_role(
+            Actor::LocalRecovery,
+            server_id,
+            account,
+            Some(HostServerRole::PackUser),
+            revision_host,
+        )
+        .unwrap();
+    let (status, problem) = send(&host.stranger, &headers, &body);
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (403, Some("management_forbidden")),
+        "{problem}"
+    );
+
+    // Owner still sees the occupancy conflict after the authority checks.
+    let (status, problem) = send(&host.owner, &headers, &body);
+    assert_eq!(status, 409, "{problem}");
+    assert!(
+        problem["code"] == "game_port_in_use"
+            || problem["reason"] == "game_port_in_use"
+            || problem["code"] == "conflict",
+        "{problem}"
+    );
+    assert_eq!(problem["reason"], "game_port_in_use");
+    assert_eq!(
+        host.state.server(server_id).unwrap().unwrap().game_port,
+        before
+    );
+    drop(hold);
+}
+
 /// v1 players, the moderation lists, console, metrics and members: each list
 /// takes its own precondition, moderation is one request bound to the
 /// running game (an operator grant too), and a stranger finds nothing.
